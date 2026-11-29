@@ -1,8 +1,8 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import * as os from 'node:os';
 import { tmpdir, homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { validateCwd } from '../../apps/wb-bot/src/security/cwd-guard.js';
 
 let root = '';
@@ -70,7 +70,17 @@ describe('cwd guard', () => {
 });
 
 describe('cwd guard — macOS production denylist defaults', () => {
-  const home = homedir();
+  // Fake HOME so the protected dirs exist on any CI host, not only on a developer Mac.
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'wb-cwd-home-')));
+  for (const dir of ['.ssh', '.weaverbird', 'Library/Keychains']) mkdirSync(join(home, dir), { recursive: true });
+  beforeAll(() => {
+    vi.stubEnv('HOME', home);
+    expect(homedir()).toBe(home);
+  });
+  afterAll(() => {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  });
 
   it('rejects ~/Library/Keychains/ (macOS Keychain)', () => {
     const keychainPath = join(home, 'Library', 'Keychains');

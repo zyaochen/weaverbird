@@ -1,7 +1,7 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ClaudeCodeAgent } from '../../packages/core/src/agent/claude-code.js';
 import { createBotAgentRegistry } from '../../apps/wb-bot/src/agent-registry.js';
 import { readEnv } from '../../apps/wb-bot/src/config/env.js';
@@ -142,11 +142,19 @@ describe('env whitelist', () => {
   });
 
   it('marks wrapper agent commands as available when they exist on PATH', async () => {
-    const registry = createBotAgentRegistry({ dataDir: '/tmp/wb-bot', claudeCommand: 'claude-w', codexCommand: 'codex-w' });
-    expect(registry.lookup('claude-code')).not.toBeNull();
-    expect(registry.lookup('codex')).not.toBeNull();
-    expect(await registry.isAvailable('claude-code')).toBe(true);
-    expect(await registry.isAvailable('codex')).toBe(true);
+    const binDir = mkdtempSync(join(tmpdir(), 'wb-wrapper-bin-'));
+    try {
+      for (const name of ['claude-w', 'codex-w']) writeFileSync(join(binDir, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      vi.stubEnv('PATH', `${binDir}:${process.env['PATH'] ?? ''}`);
+      const registry = createBotAgentRegistry({ dataDir: '/tmp/wb-bot', claudeCommand: 'claude-w', codexCommand: 'codex-w' });
+      expect(registry.lookup('claude-code')).not.toBeNull();
+      expect(registry.lookup('codex')).not.toBeNull();
+      expect(await registry.isAvailable('claude-code')).toBe(true);
+      expect(await registry.isAvailable('codex')).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(binDir, { recursive: true, force: true });
+    }
   });
 
   it('maps codex wrapper model selection into -c args', () => {

@@ -92,7 +92,8 @@ export async function finalizeRun(
   // produced_doc_urls 并回写 store (caller 已持久化 entry, via onFinalized).
   if (!options.skipDocSink) {
     try {
-      const config = loadRunRegistryConfig({ env: options.larkEnv });
+      // Read the registry config from the same dataDir the doc-sink writes to.
+      const config = loadRunRegistryConfig({ env: { ...(options.larkEnv ?? process.env), WB_DATA_DIR: options.dataDir } });
       const sinkStatus = entry.status as 'succeeded' | 'failed' | 'cancelled';
       const result = await ensureRunDoc({
         dataDir: options.dataDir,

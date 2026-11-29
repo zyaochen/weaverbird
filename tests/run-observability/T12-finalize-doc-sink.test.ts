@@ -47,7 +47,7 @@ function writeRegistryConfig(root: string): void {
     app_secret: 's',
     lark_domain: 'https://example.com',
     run_finalize_grace_ms: 1000,
-  }));
+  }), { mode: 0o600 });
 }
 
 describe('T12-M11-C finalize auto doc-sink', () => {
