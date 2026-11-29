@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { approvalGateDir, approvalRequestsPath, approvalResolutionPath, resolveDataDir } from '@weaverbird/core';
+import { approvalGateDir, approvalRequestsPath, approvalResolutionPath, resolveDataDir } from '../../../../packages/core/src/index.js';
 
 export type ApprovalListFilter = {
   all?: boolean;

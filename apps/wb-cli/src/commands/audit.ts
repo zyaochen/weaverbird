@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { auditMirrorPath, resolveDataDir } from '@weaverbird/core';
+import { auditMirrorPath, resolveDataDir } from '../../../../packages/core/src/index.js';
 
 export type AuditListOptions = {
   cwd?: string;

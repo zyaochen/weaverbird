@@ -86,6 +86,8 @@
    LARK_VERIFICATION_TOKEN=
    ```
 
+   Alternatively, skip steps 2 and 3: `npm run wb-bot:dev -- init` generates the config interactively, `npm run wb-bot:dev -- doctor` checks it, and `--bot <id>` starts the bot with it. See [`apps/wb-bot/README.md`](apps/wb-bot/README.md#用-init--doctor-生成和检查配置).
+
 4. **Start the bot**
 
    ```bash
@@ -97,6 +99,27 @@
    - DM or mention the bot with `@bot /help`
    - Then send `/list-agents`
    - If you get an agent capability card back, the path is working
+
+### Install from npm
+
+You can also install the commands without cloning the repo:
+
+```bash
+npm i -g @zyaochen/weaverbird
+wb-bot init                    # interactively writes ~/.weaverbird/configs/.env.default
+wb-bot doctor --bot default    # checks config, Feishu credentials, agent commands and data dir
+wb-bot --bot default           # start the bot
+```
+
+This installs three commands: `wb-bot` for a single bot, `wb-bot-multi` for several bots, and `wb-cli` for debugging agents locally.
+
+Limitations:
+
+- Requires Node 22 or later. `better-sqlite3` is a native module and needs its install script; on platforms without a prebuilt binary it must also compile locally. If npm blocks install scripts, reinstall with `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird`.
+- You create the Feishu app yourself. Scopes and event subscriptions are listed in [`apps/wb-bot/README.md`](apps/wb-bot/README.md); `init` and `doctor` print the same checklist.
+- `claude` or `codex` must already be installed and logged in; wb-bot only drives them.
+- It does not daemonize. Use launchd, systemd or pm2 if you want it to start at boot.
+- This is a personal tool. Config keys and commands may change between versions.
 
 ### 30-second local smoke without Feishu credentials
 

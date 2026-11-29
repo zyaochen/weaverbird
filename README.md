@@ -86,6 +86,8 @@
    LARK_VERIFICATION_TOKEN=
    ```
 
+   也可以跳过第 2、3 步，用 `npm run wb-bot:dev -- init` 问答式生成配置、`npm run wb-bot:dev -- doctor` 自检，再用 `--bot <id>` 启动，见 [`apps/wb-bot/README.md`](apps/wb-bot/README.md#用-init--doctor-生成和检查配置)。
+
 4. **启动 bot**
 
    ```bash
@@ -97,6 +99,27 @@
    - DM 或群里 `@bot /help`
    - 再发 `/list-agents`
    - 看到卡片返回 agent 能力摘要，就算跑通
+
+### 通过 npm 安装
+
+不想 clone 仓库，也可以直接装命令：
+
+```bash
+npm i -g @zyaochen/weaverbird
+wb-bot init                    # 问答式生成 ~/.weaverbird/configs/.env.default
+wb-bot doctor --bot default    # 检查配置、飞书凭证、agent 命令和数据目录
+wb-bot --bot default           # 启动
+```
+
+装好后有三个命令：`wb-bot` 是单 bot，`wb-bot-multi` 是多 bot，`wb-cli` 用来在本机调试 agent。
+
+限制：
+
+- 需要 Node 22 或更高版本。`better-sqlite3` 是原生模块，安装时要跑它的 install 脚本；没有预编译包的平台还要能在本机编译。如果 npm 拦下了安装脚本，用 `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird` 重装。
+- 飞书应用要自己建。权限和事件订阅见 [`apps/wb-bot/README.md`](apps/wb-bot/README.md)，`init` 和 `doctor` 也会打印这份清单。
+- 本机要先装好并登录 `claude` 或 `codex`，wb-bot 只负责调用它们。
+- 不会自己常驻后台。开机自启请用 launchd、systemd 或 pm2 自行配置。
+- 这是个人工具，版本之间不保证配置项和命令兼容。
 
 ### 没有飞书凭证时的 30 秒本机 smoke
 

@@ -1,4 +1,4 @@
-import { IpcClient, ReverseChannelError, type IpcSessionConnection } from '@weaverbird/core';
+import { IpcClient, ReverseChannelError, type IpcSessionConnection } from '../../../../packages/core/src/index.js';
 
 export type WatchCommandOptions = {
   sessionId?: string;

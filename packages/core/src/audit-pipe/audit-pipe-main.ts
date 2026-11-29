@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { startAuditPipe } from './index.js';
+import { isEntryModule } from '../util/entry-module.js';
 
 export function resolveAuditPipeCommand(argv: string[]): { once: boolean; intervalMs?: number } {
   const parsed = parseArgs({
@@ -32,7 +32,7 @@ async function main(): Promise<void> {
   });
 }
 
-const isEntry = process.argv[1] !== undefined && process.argv[1] === fileURLToPath(import.meta.url);
+const isEntry = isEntryModule(import.meta.url);
 if (isEntry) {
   void main().catch((error: unknown) => {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);

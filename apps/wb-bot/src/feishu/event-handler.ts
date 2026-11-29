@@ -67,6 +67,7 @@ import {
   defaultMuteRegistryPath,
 } from '../../../../packages/core/src/reverse-channel/index.js';
 import { errorSerializers } from './log-redact.js';
+import { siblingEntry } from '../boot/entry-path.js';
 import { feishuErrorCode } from './card-transport.js';
 
 const PREFERRED_AGENT_ORDER = ['claude-code', 'codex'] as const;
@@ -580,7 +581,7 @@ export class EventHandler {
     });
     this.approvalHookFiles = this.runnerConfig ? prepareApprovalHookFiles({
       dataDir: this.alertDataDir,
-      hookScriptPath: new URL('../approval-gate/hook-main.ts', import.meta.url).pathname,
+      hookScriptPath: siblingEntry(import.meta.url, '../approval-gate/hook-main'),
     }) : undefined;
     if (this.runnerConfig) {
       this.staleRunSweepTimer = setInterval(() => {

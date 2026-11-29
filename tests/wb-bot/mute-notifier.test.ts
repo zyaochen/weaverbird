@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createCardApprovalNotifier } from '../../apps/wb-bot/src/approval-gate/notifier.js';
 import { MuteRegistry } from '../../packages/core/src/reverse-channel/index.js';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -24,6 +24,15 @@ function mkRequest(overrides: Partial<ApprovalRequestRecord> = {}): ApprovalRequ
 }
 
 describe('createCardApprovalNotifier + MuteRegistry', () => {
+  // 静音记录写在 2026-08-13 10:00, 有效期 1h; notifier 按当前时间判断是否过期, 所以把时钟固定在有效期内.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-08-13T10:30:00.000Z'));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('命中 mute → skip sendCard (卡片本身仍在, 但不再额外 ping owner)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wb-notify-mute-'));
     try {

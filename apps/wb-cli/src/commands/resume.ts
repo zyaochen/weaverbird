@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createRunRegistryWriter, RUN_REGISTRY_ERROR_CODES, type RunRecord } from '@weaverbird/core/run-registry';
+import { createRunRegistryWriter, RUN_REGISTRY_ERROR_CODES, type RunRecord } from '../../../../packages/core/src/run-registry/index.js';
 
 export const CLI_INHERIT_FIELDS = ['project', 'cwd', 'scope', 'agent', 'home_group_id', 'entry_form'] as const;
 export type CliInheritField = typeof CLI_INHERIT_FIELDS[number];

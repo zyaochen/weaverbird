@@ -1,4 +1,4 @@
-import { createRunRegistryWriter, type RunRecord } from '@weaverbird/core/run-registry';
+import { createRunRegistryWriter, type RunRecord } from '../../../../packages/core/src/run-registry/index.js';
 
 export type ListCommandOptions = {
   cwd?: string;

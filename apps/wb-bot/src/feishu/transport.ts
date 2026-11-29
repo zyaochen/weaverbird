@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { captainSocketPath, captainStatePath, resolveDataDir } from '../../../../packages/core/src/paths.js';
 import type { AgentRegistry } from '../../../../packages/core/src/index.js';
 import { createGuardedCliCalendarTransport, createMockCalendarTransport, loadCalendarHookConfig, startCalendarScheduler, type CalendarCommandReceived } from '../../../../packages/core/src/calendar-hook/index.js';
@@ -37,23 +38,26 @@ import { ConcurrencyQueueEntryStatus } from '../../../../packages/core/src/capta
 import { IpcServer } from '../../../../packages/core/src/reverse-channel/index.js';
 import { wireUpReverseChannel } from '../server/wire-up.js';
 import { errorSerializers } from './log-redact.js';
+import { siblingEntry } from '../boot/entry-path.js';
 
 /**
- * 决定 wb-runner main path. 优先 build dist (.js · 走原生 node 跑); 没 build 就
- * fallback src .ts (走 tsx loader · wb-runner-spawner 自动 detect 后缀).
+ * 决定 wb-runner main path. 用 `WB_RUNNER_MAIN` env override 显式指定 (e.g. e2e test 用 specific path).
  *
- * 用 `WB_RUNNER_MAIN` env override 显式指定 (e.g. e2e test 用 specific path).
+ * - 编译运行 (仓库 dist/ 或 npm 安装, 本模块是 .js): runner 就在同一棵树里, 直接用兄弟 .js.
+ * - 源码运行 (tsx, 本模块是 .ts): 优先 build 过的 dist (.js · 走原生 node 跑); 没 build 就
+ *   fallback src .ts (走 tsx loader · wb-runner-spawner 自动 detect 后缀).
  *
  * 背景: W2.5-G.B 实施时 hard-code 指向 src `.ts`, 真 spawn 时父 tsx loader 不传给
  * child node → child 报 ERR_MODULE_NOT_FOUND. 现在 dist 优先, 走 build-once 模式.
  */
-function resolveWbRunnerMainPath(): string {
-  const override = process.env['WB_RUNNER_MAIN'];
+export function resolveWbRunnerMainPath(moduleUrl: string = import.meta.url, env: NodeJS.ProcessEnv = process.env): string {
+  const override = env['WB_RUNNER_MAIN'];
   if (override) return override;
-  const distPath = new URL('../../../../dist/packages/core/src/runner/wb-runner-main.js', import.meta.url).pathname;
+  const runnerEntry = '../../../../packages/core/src/runner/wb-runner-main';
+  if (!moduleUrl.endsWith('.ts')) return siblingEntry(moduleUrl, runnerEntry);
+  const distPath = fileURLToPath(new URL('../../../../dist/packages/core/src/runner/wb-runner-main.js', moduleUrl));
   if (existsSync(distPath)) return distPath;
-  // Dev mode: 没 build, 走 src .ts (wb-runner-spawner 会用 tsx loader 起 child)
-  return new URL('../../../../packages/core/src/runner/wb-runner-main.ts', import.meta.url).pathname;
+  return siblingEntry(moduleUrl, runnerEntry);
 }
 
 export type WsClientStatus = WsClientStatusSnapshot;

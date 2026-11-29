@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { existsSync, readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { createDefaultAgentRegistry, type AgentEvent, type ConsentLevel } from '../../../packages/core/src/index.js';
 import { logsCommand } from './commands/logs.js';
@@ -16,6 +15,7 @@ import { auditCommand } from './commands/audit.js';
 import { approvalCommand } from './commands/approval.js';
 import { watchCommand } from './commands/watch.js';
 import { COMMAND_CATALOG, type CommandCatalogEntry } from '../../../packages/core/src/captain/index.js';
+import { isEntryModule } from '../../../packages/core/src/util/entry-module.js';
 
 // M12-B (2026-08-04 owner-authorized): wb-cli 的命令面应该来自 COMMAND_CATALOG
 // 单源 (bot/cli/both 三态)。resolveCommand 当 catalog 条目可见时直接通道;
@@ -82,7 +82,9 @@ Examples:
 }
 
 function readVersion(): string {
-  const pkgUrl = new URL('../../../package.json', import.meta.url);
+  // 源码运行时 package.json 在上三层; 编译后多一层 dist/.
+  const candidates = ['../../../package.json', '../../../../package.json'].map((rel) => new URL(rel, import.meta.url));
+  const pkgUrl = candidates.find((url) => existsSync(url)) ?? candidates[0]!;
   const raw = readFileSync(pkgUrl, 'utf8');
   const parsed = JSON.parse(raw) as { version?: string };
   return parsed.version ?? '0.0.0';
@@ -309,7 +311,7 @@ async function main(): Promise<void> {
   process.exit(exitCode);
 }
 
-const isEntry = process.argv[1] !== undefined && process.argv[1] === fileURLToPath(import.meta.url);
+const isEntry = isEntryModule(import.meta.url);
 if (isEntry) {
   void main().catch((error: unknown) => {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);

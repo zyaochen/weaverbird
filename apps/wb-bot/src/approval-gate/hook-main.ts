@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { matchApprovalGate } from '../../../../packages/core/src/approval-gate/matcher.js';
 import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { ApprovalRequestStore, readApprovalResolution } from './store.js';
 import { writeApprovalAudit } from './audit.js';
 import { loadApprovalCodeOwnerConfig, resolveConfiguredCodeOwners } from '../config/approval-code-owners.js';
+import { isEntryModule } from '../../../../packages/core/src/util/entry-module.js';
 
 type HookPayload = {
   cwd?: string;
@@ -168,6 +168,6 @@ export function runApprovalHook(
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isEntryModule(import.meta.url)) {
   runApprovalHook();
 }

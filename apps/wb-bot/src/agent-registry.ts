@@ -29,12 +29,12 @@ type BotRegistryOptions = {
  * 与 wb-runner 路径 (event-handler) 的拆分规则一致; 不拆的话可用性检查找不到 `claude-w --model X`
  * 这个文件, 所有 agent 都被判为不可用.
  */
-function splitCommand(command: string): { head: string; prepend: string[] } {
+export function splitCommand(command: string): { head: string; prepend: string[] } {
   const [head, ...prepend] = command.trim().split(/\s+/);
   return { head: head ?? command, prepend };
 }
 
-function commandExists(command: string): boolean {
+export function commandExists(command: string): boolean {
   return command.includes('/') ? existsSync(command) : isCommandOnPath(command);
 }
 

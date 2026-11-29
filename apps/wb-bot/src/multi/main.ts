@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { fileURLToPath } from 'node:url';
 import pino from 'pino';
 import { resolveConfigDir } from '../config/config-paths.js';

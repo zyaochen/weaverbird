@@ -12,6 +12,21 @@ npm run wb-bot:dev
 
 在 `.env` 里至少填：`LARK_APP_ID`、`LARK_APP_SECRET`，并按你的运行环境选择 agent 凭证来源；如果日常使用的是包装命令，可额外设置 `WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND`（例如 `claude-w` / `codex-w`）。
 
+### 用 init / doctor 生成和检查配置
+
+不想手改 `.env` 时，可以让 wb-bot 问答式生成配置：
+
+```bash
+npm run wb-bot:dev -- init --bot mybot     # 生成 ~/.weaverbird/configs/.env.mybot
+npm run wb-bot:dev -- doctor --bot mybot   # 自检
+npm run wb-bot:dev -- --bot mybot          # 用这份配置启动
+```
+
+- `init` 依次问 bot id、App ID、App Secret（不回显）、agent 默认工作目录、claude / codex 命令；会在 PATH 上探测两个命令，只把找得到的写进 `AGENT_ALLOWED`。文件权限 600；目标文件已存在时要加 `--force` 才覆盖。只能在交互式终端里运行。
+- `doctor` 逐项输出 ✅ / ⚠️ / ❌：Node ≥ 22、配置文件能通过校验、用 App ID / Secret 实际取一次 bot 信息、agent 命令在 PATH 上、默认工作目录合法、数据目录（默认 `~/.weaverbird`，`WB_DATA_DIR` 可改）可写且 better-sqlite3 可用。有 ❌ 时退出码为 1。
+- 权限和事件订阅没有接口可查，两个命令都只打印下面「飞书平台配置」的清单，需要你在开放平台上自己核对。
+- 配置目录默认 `~/.weaverbird/configs/`，可用 `WB_CONFIG_DIR` 改；不带 `--bot` 时仍读 `apps/wb-bot/.env` 和环境变量。
+
 ## 飞书平台配置 (6 步)
 
 1. 创建企业自建应用。

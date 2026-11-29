@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import pino from 'pino';
 import { botDbPath, resolveDataDir } from '../../../packages/core/src/paths.js';
 import { BindingStore } from './binding/store.js';
@@ -9,7 +10,10 @@ import { ensureDataDirIntegrity } from './boot/integrity.js';
 import { createLogger } from './boot/logger.js';
 import { TaskIndex } from './binding/task-index.js';
 import { sendAdminAlert } from './feishu/admin-alert.js';
-import { parseArgs } from './cli/parse-args.js';
+import { USAGE, parseArgs } from './cli/parse-args.js';
+import { runInitCommand } from './cli/init.js';
+import { runDoctorCommand } from './cli/doctor.js';
+import { MISSING_CREDENTIALS_HINT, lacksLarkCredentials } from './cli/preflight.js';
 import { assertValidBotId } from './security/bot-id-validator.js';
 import { resolveConfigDir, botEnvPath } from './config/config-paths.js';
 import { loadBotEnvFromFile } from './config/bot-env.js';
@@ -24,8 +28,14 @@ const DRAIN_MARKER = '__WB_DRAINED__';
 async function main(): Promise<void> {
   const cliArgs = parseArgs(process.argv.slice(2));
   if (cliArgs.help) {
-    console.log('Usage: wb-bot [--bot <botId>] [--help]');
+    console.log(USAGE);
     process.exit(0);
+  }
+  if (cliArgs.command === 'init') {
+    process.exit(await runInitCommand({ ...(cliArgs.botId ? { botId: cliArgs.botId } : {}), force: cliArgs.force === true }, resolveConfigDir()));
+  }
+  if (cliArgs.command === 'doctor') {
+    process.exit(await runDoctorCommand(assertValidBotId(cliArgs.botId ?? 'default', 'CLI --bot'), resolveConfigDir()));
   }
 
   const isMultiBot = cliArgs.botId !== undefined || process.env['WB_MODE'] === 'multi-bot';
@@ -56,6 +66,10 @@ async function main(): Promise<void> {
     process.env['WB_MODE'] = 'multi-bot';
   }
 
+  if (!isMultiBot && lacksLarkCredentials(process.env)) {
+    console.error(MISSING_CREDENTIALS_HINT);
+    process.exit(1);
+  }
   const env = readEnv();
   if (env.WB_APPROVAL_CODE_OWNER_CONFIG_PATH) {
     loadApprovalCodeOwnerConfig({ configPath: env.WB_APPROVAL_CODE_OWNER_CONFIG_PATH });

@@ -1,17 +1,47 @@
 {
-  "name": "weaverbird",
+  "name": "@zyaochen/weaverbird",
   "version": "0.1.0",
-  "private": true,
+  "description": "Feishu (Lark) bot that runs Claude Code / Codex CLI on your own machine",
+  "license": "MIT",
+  "author": "Ziyao Chen",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zyaochen/weaverbird.git"
+  },
+  "homepage": "https://github.com/zyaochen/weaverbird#readme",
+  "bugs": {
+    "url": "https://github.com/zyaochen/weaverbird/issues"
+  },
+  "keywords": [
+    "feishu",
+    "lark",
+    "bot",
+    "claude-code",
+    "codex",
+    "agent"
+  ],
   "type": "module",
   "workspaces": [
     "packages/*",
     "apps/*"
   ],
   "bin": {
-    "wb-cli": "./apps/wb-cli/dist/main.js"
+    "wb-bot": "./dist/apps/wb-bot/src/main.js",
+    "wb-bot-multi": "./dist/apps/wb-bot/src/multi/main.js",
+    "wb-cli": "./dist/apps/wb-cli/src/main.js"
   },
+  "files": [
+    "dist/apps/**/*.js",
+    "dist/packages/**/*.js",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "apps/wb-bot/README.md"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "build:pkg": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\" && tsc -p tsconfig.build.json",
+    "prepack": "npm run build:pkg",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
@@ -40,5 +70,9 @@
   },
   "engines": {
     "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }
