@@ -115,7 +115,7 @@ wb-bot --bot default           # 启动
 
 限制：
 
-- 需要 Node 22 或更高版本。`better-sqlite3` 是原生模块，安装时要跑它的 install 脚本；没有预编译包的平台还要能在本机编译。如果 npm 拦下了安装脚本，用 `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird` 重装。
+- 需要 Node 22 或更高版本。`better-sqlite3` 是原生模块，安装时要跑它的 install 脚本；没有预编译包的平台还要能在本机编译。如果 npm 拦下了安装脚本，用 `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird` 重装。原生模块和安装时的 Node 主版本绑定，换了 Node 主版本要重装。
 - 飞书应用要自己建。权限和事件订阅见 [`apps/wb-bot/README.md`](apps/wb-bot/README.md)，`init` 和 `doctor` 也会打印这份清单。
 - 本机要先装好并登录 `claude` 或 `codex`，wb-bot 只负责调用它们。
 - 不会自己常驻后台。开机自启请用 launchd、systemd 或 pm2 自行配置。

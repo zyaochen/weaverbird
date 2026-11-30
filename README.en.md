@@ -115,7 +115,7 @@ This installs three commands: `wb-bot` for a single bot, `wb-bot-multi` for seve
 
 Limitations:
 
-- Requires Node 22 or later. `better-sqlite3` is a native module and needs its install script; on platforms without a prebuilt binary it must also compile locally. If npm blocks install scripts, reinstall with `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird`.
+- Requires Node 22 or later. `better-sqlite3` is a native module and needs its install script; on platforms without a prebuilt binary it must also compile locally. If npm blocks install scripts, reinstall with `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird`. The native module is tied to the Node major version it was installed with; reinstall after switching Node majors.
 - You create the Feishu app yourself. Scopes and event subscriptions are listed in [`apps/wb-bot/README.md`](apps/wb-bot/README.md); `init` and `doctor` print the same checklist.
 - `claude` or `codex` must already be installed and logged in; wb-bot only drives them.
 - It does not daemonize. Use launchd, systemd or pm2 if you want it to start at boot.
