@@ -29,7 +29,7 @@ import { parseInboundMessage, type InboundResource, type ParseInboundOptions } f
 import { InboundDebouncer, debounceMsFromEnv } from './pending-queue.js';
 import { FeishuCardTransport, cardStreamingEnabled, createCardKitApi } from './card-transport.js';
 import { withoutStreaming } from './card-renderer.js';
-import { ChatModeCache, shouldReplyInThread } from './chat-mode-cache.js';
+import { ChatModeCache, groupRepliesInThread, shouldReplyInThread } from './chat-mode-cache.js';
 import { Keepalive, httpProbe } from './keepalive.js';
 import { uploadKind } from './artifacts.js';
 import { DocCommentChannel, createDocCommentApi } from './doc-comment.js';
@@ -450,8 +450,9 @@ export async function startTransport(
     async (chatId) => (await client.im.v1.chat.get({ path: { chat_id: chatId } })).data,
     (chatId, error) => logger.warn({ chatId, error: extractErrorDetails(error) }, 'chat mode lookup failed, treating as normal group'),
   );
-  // 需要挂进话题回复的源消息 (话题里的消息 / 话题群消息), 回复时带 reply_in_thread.
+  // 需要挂进话题回复的源消息 (群消息; WB_GROUP_REPLY_IN_THREAD=0 时只有话题里的消息 / 话题群消息), 回复时带 reply_in_thread.
   const threadedReplies = new BoundedSet(2000);
+  const groupThreadDefault = groupRepliesInThread();
   const handler = new EventHandler(registry, store, {
     async replyCard(messageId, card) {
       try {
@@ -660,7 +661,7 @@ export async function startTransport(
       setImmediate(() => {
         void (async () => {
           const parsed = await readSender(raw, botOpenId, fetchSubMessages);
-          if (await shouldReplyInThread({ chatType: parsed.chatType, chatId: parsed.chatId, threadId: parsed.larkThreadId }, chatModes)) {
+          if (await shouldReplyInThread({ chatType: parsed.chatType, chatId: parsed.chatId, threadId: parsed.larkThreadId }, chatModes, groupThreadDefault)) {
             threadedReplies.add(parsed.messageId);
           }
           logger.info({

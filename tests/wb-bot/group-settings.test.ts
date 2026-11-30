@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BindingStore } from '../../apps/wb-bot/src/binding/store.js';
-import { ChatModeCache, shouldReplyInThread } from '../../apps/wb-bot/src/feishu/chat-mode-cache.js';
+import { ChatModeCache, groupRepliesInThread, shouldReplyInThread } from '../../apps/wb-bot/src/feishu/chat-mode-cache.js';
 import { EventHandler } from '../../apps/wb-bot/src/feishu/event-handler.js';
 import { parseLarkMessagePayload, readSender, shouldDispatchMessageForBot } from '../../apps/wb-bot/src/feishu/transport.js';
 import { DefaultAgentRegistry } from '../../packages/core/src/agent/registry.js';
@@ -55,12 +55,21 @@ describe('ChatModeCache', () => {
     expect(onError).toHaveBeenCalledTimes(2);
   });
 
-  it('threads replies for messages already in a topic and for topic groups, never for p2p', async () => {
+  it('threads every group reply by default without looking up the chat mode, never p2p', async () => {
+    const cache = { resolve: vi.fn(async () => 'group' as const) };
+    expect(await shouldReplyInThread({ chatType: 'p2p', chatId: 'oc_plain' }, cache)).toBe(false);
+    expect(await shouldReplyInThread({ chatType: 'group', chatId: 'oc_plain' }, cache)).toBe(true);
+    expect(cache.resolve).not.toHaveBeenCalled();
+    expect(groupRepliesInThread({})).toBe(true);
+    expect(groupRepliesInThread({ WB_GROUP_REPLY_IN_THREAD: '0' })).toBe(false);
+  });
+
+  it('with WB_GROUP_REPLY_IN_THREAD=0 threads only topic messages and topic groups', async () => {
     const cache = { resolve: vi.fn(async (chatId: string) => (chatId === 'oc_topic' ? 'topic' as const : 'group' as const)) };
-    expect(await shouldReplyInThread({ chatType: 'p2p', chatId: 'oc_topic' }, cache)).toBe(false);
-    expect(await shouldReplyInThread({ chatType: 'group', chatId: 'oc_plain', threadId: 'omt_1' }, cache)).toBe(true);
-    expect(await shouldReplyInThread({ chatType: 'group', chatId: 'oc_topic' }, cache)).toBe(true);
-    expect(await shouldReplyInThread({ chatType: 'group', chatId: 'oc_plain' }, cache)).toBe(false);
+    expect(await shouldReplyInThread({ chatType: 'p2p', chatId: 'oc_topic' }, cache, false)).toBe(false);
+    expect(await shouldReplyInThread({ chatType: 'group', chatId: 'oc_plain', threadId: 'omt_1' }, cache, false)).toBe(true);
+    expect(await shouldReplyInThread({ chatType: 'group', chatId: 'oc_topic' }, cache, false)).toBe(true);
+    expect(await shouldReplyInThread({ chatType: 'group', chatId: 'oc_plain' }, cache, false)).toBe(false);
   });
 });
 

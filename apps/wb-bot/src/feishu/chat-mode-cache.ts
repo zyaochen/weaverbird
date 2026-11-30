@@ -31,13 +31,22 @@ export class ChatModeCache {
   }
 }
 
-/** 回复要挂进话题: 消息本身在话题里, 或者所在群是话题群. */
+/**
+ * 回复要挂进话题: 群消息默认都挂 (每条顶层群消息本来就是独立会话, 话题里追问仍落在同一个 root scope);
+ * groupDefault=false (WB_GROUP_REPLY_IN_THREAD=0) 时只有话题里的消息和话题群消息才挂. 单聊从不挂.
+ */
 export async function shouldReplyInThread(
   message: { chatType?: string; chatId?: string; threadId?: string },
   cache: Pick<ChatModeCache, 'resolve'>,
+  groupDefault = true,
 ): Promise<boolean> {
   if (message.chatType === 'p2p') return false;
   if (message.threadId) return true;
   if (!message.chatType || !message.chatId) return false;
+  if (groupDefault) return true;
   return (await cache.resolve(message.chatId)) === 'topic';
+}
+
+export function groupRepliesInThread(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env['WB_GROUP_REPLY_IN_THREAD'] !== '0';
 }
