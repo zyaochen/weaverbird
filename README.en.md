@@ -6,6 +6,10 @@ Weaverbird lets you @ a bot in Feishu (Lark) and have Claude Code or Codex do th
 
 I wrote it as a personal tool: one computer, one Feishu app, and the `claude` / `codex` commands you already have. It does not host models, it is not a shared multi-user service, and it is not an SDK.
 
+![A Feishu message reaches wb-bot on your computer over a persistent connection; wb-bot spawns claude or codex in the working directory and sends card updates back to Feishu](docs/images/how-it-works.en.svg)
+
+*Everything runs on your own computer; Feishu only carries messages. All figures here are illustrations; card text is copied from the real UI, which is in Chinese.*
+
 ## Quick start
 
 You need three things first:
@@ -41,6 +45,10 @@ Create hello.txt in the current directory containing hello, then cat it
 
 Within a few seconds you get a run card. It shows the `Bash` tool while it runs, then `hello`, the usage, and the Continue / Retry / New session buttons.
 
+![Left: a running card with reasoning, the Bash tool and the queue count. Right: the finished card with output, usage, the changed file and three buttons](docs/images/run-card.en.svg)
+
+*The same card goes from running to finished: the process folds away, the result and next actions stay. `#6110a170` in the header is the run id and `00:12` the elapsed time; the footer shows this run's tokens (1.4k in / 136 out) and cost ($0.010). These values are examples.*
+
 ## Create the Feishu app
 
 On the [Feishu Open Platform](https://open.feishu.cn/app):
@@ -64,6 +72,10 @@ The following are optional; without them only the listed feature is affected:
 
 **Run a task.** Message the bot directly, or @ it in a group. The run card shows the latest reasoning, the last 3 tool calls, the phase and elapsed time; when the run ends it shows tokens and cost (if the agent reports them). In groups the reply goes into a thread rooted at your message; @ the bot again inside that thread to continue the same session.
 
+![A teammate @s the bot in a group; the reply appears in that message's thread, and a second @ in the thread continues the same session](docs/images/group-thread.en.svg)
+
+*One question in a group gets one thread, and the thread is the session boundary.*
+
 **Continue or start over.** A session keeps its context by default. On the final card, Continue sends "继续" (continue), Retry resends the original message, and New session clears the context. Only the person who started the run can press these buttons.
 
 **Switch agent and directory.**
@@ -81,7 +93,11 @@ By default `/cwd` only accepts directories under `~/projects`, `~/code`, `~/work
 
 **Get the outputs back.** Files created or changed in the working directory during the run (up to 20 MB each, at most 3) are listed on the final card. They are only uploaded when you press Send.
 
-**Approve risky actions.** When the agent is about to push to the main branch, change or read environment variables, or upgrade an external dependency, an approval card pops up in Feishu. Approve to continue; deny to end the run.
+**Approve risky actions.** When the agent is about to push to the main branch, change or read environment variables, or upgrade an external dependency, an approval card pops up in Feishu. Approve to continue; deny to end the run. If nobody answers, the three kinds are denied after 10, 30 and 60 minutes respectively.
+
+![Approval card titled 'about to push to main', with the run, directory, command, time left, and Approve / Deny / Reassign buttons](docs/images/approval.en.svg)
+
+*The approval card only covers these three kinds of action; other commands run without asking, see [Limitations](#limitations).*
 
 **Ask in cloud-doc comments.** @ the bot in a comment on a doc, docx or sheet, and the answer goes into the same comment thread.
 
