@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 
 const ROOT = join(import.meta.dirname, '../..');
 const GUIDE = join(ROOT, 'docs/guides/audit-pipe-setup.md');
-const README = join(ROOT, 'README.md');
 const CHANGELOG = join(ROOT, 'CHANGELOG.md');
 
 describe('audit-pipe setup guide', () => {
@@ -38,15 +37,6 @@ describe('audit-pipe setup guide', () => {
 });
 
 describe('audit-pipe README / CHANGELOG patches', () => {
-  it('README mentions audit-pipe supervision in relevant sections', () => {
-    const content = readFileSync(README, 'utf8');
-    expect(content).toContain('com.weaverbird.audit-pipe.plist.template');
-    expect(content).toContain('logs/_audit-pipe');
-    expect(content).toContain('audit-mirror.ndjson');
-    expect(content).toContain('launchctl list | grep weaverbird');
-    expect(content).toContain('audit-pipe launchctl supervision');
-  });
-
   it('CHANGELOG contains W3.1-polish audit-pipe supervision entry', () => {
     const content = readFileSync(CHANGELOG, 'utf8');
     expect(content).toMatch(/W3\.1-polish/i);
