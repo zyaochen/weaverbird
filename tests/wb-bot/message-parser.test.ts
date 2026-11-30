@@ -23,8 +23,22 @@ describe('parseInboundMessage', () => {
         { key: '@_user_2', name: '张三', id: { open_id: 'ou_zhang' } },
       ],
     }), { botOpenId: BOT });
-    expect(parsed.text.trim()).toBe('帮 @张三 看下日志');
+    expect(parsed.text.trim()).toBe('帮 @张三 看下日志\n\n提到的人:\n- 张三 (open_id: ou_zhang)');
     expect(parsed.resources).toEqual([]);
+  });
+
+  it('adds no people block for bot-only mentions or slash commands', async () => {
+    const botOnly = await parseInboundMessage(message('text', { text: '@_user_1 看下日志' }, {
+      mentions: [{ key: '@_user_1', name: 'wb', id: { open_id: BOT } }],
+    }), { botOpenId: BOT });
+    expect(botOnly.text).not.toContain('提到的人');
+    const command = await parseInboundMessage(message('text', { text: '@_user_1 /status @_user_2' }, {
+      mentions: [
+        { key: '@_user_1', name: 'wb', id: { open_id: BOT } },
+        { key: '@_user_2', name: '张三', id: { open_id: 'ou_zhang' } },
+      ],
+    }), { botOpenId: BOT });
+    expect(command.text).not.toContain('提到的人');
   });
 
   it('flattens post rich text including inline images', async () => {

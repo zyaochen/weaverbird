@@ -118,6 +118,18 @@ function toRawEvent(message: RawLarkMessage, senderOpenId: string | undefined): 
   };
 }
 
+/** 正文里的 @ 只剩名字; 附上 open_id, agent 才能用飞书工具查到是谁. bot 自己不算. */
+function mentionedPeople(mentions: ReadonlyArray<{ openId?: string; name?: string; isBot?: boolean }>, botOpenId: string): string {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const mention of mentions) {
+    if (!mention.openId || mention.isBot || mention.openId === botOpenId || seen.has(mention.openId)) continue;
+    seen.add(mention.openId);
+    lines.push(`- ${mention.name ?? '?'} (open_id: ${mention.openId})`);
+  }
+  return lines.length > 0 ? `提到的人:\n${lines.join('\n')}` : '';
+}
+
 export async function parseInboundMessage(message: RawLarkMessage, opts: ParseInboundOptions): Promise<ParsedInbound> {
   const msgType = message.message_type ?? 'text';
   const content = message.content ?? '';
@@ -134,6 +146,9 @@ export async function parseInboundMessage(message: RawLarkMessage, opts: ParseIn
   let text = normalized.content;
   if (msgType === 'text') text = stripParagraphTags(text);
   if (msgType === 'interactive' && (!text.trim() || text.trim() === INTERACTIVE_PLACEHOLDER)) text = interactiveText(content) || text;
+  const people = mentionedPeople(normalized.mentions, opts.botOpenId);
+  // `/` 命令按整段文本解析参数, 不追加.
+  if (people && !text.trimStart().startsWith('/')) text = `${text}\n\n${people}`;
   return {
     text,
     msgType,
