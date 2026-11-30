@@ -16,6 +16,11 @@ process.on('SIGTERM', () => {
   setTimeout(() => process.exit(0), termDelayMs);
 });
 
+// process.exit() drops pipe writes still queued by libuv; wait for both streams to flush first.
+function exitAfterFlush(code) {
+  process.stdout.write('', () => process.stderr.write('', () => process.exit(code)));
+}
+
 function buildPrefixEvents() {
   const prefix = [];
   if (emitCwd) prefix.push({ type: 'text', delta: `cwd:${process.cwd()}` });
@@ -29,7 +34,7 @@ function startEventStream(stdinText = '') {
 
   function writeEvent(index) {
     if (index >= allEvents.length) {
-      if (!keepAlive) process.exit(exitCode);
+      if (!keepAlive) exitAfterFlush(exitCode);
       return;
     }
     process.stdout.write(`${JSON.stringify(allEvents[index])}\n`);
