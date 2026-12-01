@@ -95,6 +95,12 @@ describe('F16-b L1 harness', () => {
     (handler as any).activeSessions.set(session.scopeKey, session);
     (handler as any).activeSessionsByMessageId.set('r1', session);
 
+    // The hook only records the request; the bot's sweep posts the card under the run reply.
+    expect(request?.status).toBe('pending_dispatch');
+    await (handler as any).sweepApprovalRequests();
+    expect(feishu.replyCard).toHaveBeenCalledWith('r1', expect.anything());
+    expect(new ApprovalRequestStore(root).get(request!.requestId)).toMatchObject({ status: 'pending_approval', carrierMessageId: 'reply-approval' });
+
     const approved = await handler.handleCardAction({
       eventId: 'evt-approve-l1',
       userOpenId: 'ou_code_owner_1',

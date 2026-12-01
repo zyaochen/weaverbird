@@ -33,12 +33,15 @@ import { ChatModeCache, groupRepliesInThread, shouldReplyInThread } from './chat
 import { Keepalive, httpProbe } from './keepalive.js';
 import { uploadKind } from './artifacts.js';
 import { DocCommentChannel, createDocCommentApi } from './doc-comment.js';
+import { UserNameCache } from './user-names.js';
 import { CaptainService, createCaptainConcurrencyContainer, createCaptainSessionStore, type CaptainConcurrencyContainer } from '../../../../packages/core/src/captain/index.js';
 import { ConcurrencyQueueEntryStatus } from '../../../../packages/core/src/captain/concurrency-queue-store.js';
 import { IpcServer } from '../../../../packages/core/src/reverse-channel/index.js';
 import { wireUpReverseChannel } from '../server/wire-up.js';
 import { errorSerializers } from './log-redact.js';
 import { siblingEntry } from '../boot/entry-path.js';
+import { DenialThrottle, denialNotice, senderAllowlistFromEnv } from '../security/sender-allowlist.js';
+import { logSink } from '../boot/log-sink.js';
 
 /**
  * 决定 wb-runner main path. 用 `WB_RUNNER_MAIN` env override 显式指定 (e.g. e2e test 用 specific path).
@@ -137,7 +140,7 @@ export function parseLarkCardActionPayload(data: unknown): LarkCardActionPayload
   return CardActionSchema.parse(data);
 }
 
-const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info', serializers: errorSerializers });
+const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info', serializers: errorSerializers }, logSink);
 class BoundedSet {
   private readonly items = new Set<string>();
   constructor(private readonly limit: number) {}
@@ -192,7 +195,12 @@ type ParsedSender = {
   larkThreadId: string;
 };
 
-export async function readSender(data: LarkMessagePayload, botOpenId: string, fetchSubMessages?: ParseInboundOptions['fetchSubMessages']): Promise<ParsedSender> {
+export async function readSender(
+  data: LarkMessagePayload,
+  botOpenId: string,
+  fetchSubMessages?: ParseInboundOptions['fetchSubMessages'],
+  userNames?: ParseInboundOptions['userNames'],
+): Promise<ParsedSender> {
   const message = data.message ?? data.event?.message;
   const sender = data.sender ?? data.event?.sender;
   const messageId = asString(message?.message_id);
@@ -205,7 +213,7 @@ export async function readSender(data: LarkMessagePayload, botOpenId: string, fe
     chatType: typeof message?.chat_type === 'string' ? message.chat_type : null,
   });
   const openId = asString(sender?.sender_id?.open_id);
-  const parsed = await parseInboundMessage(message ?? {}, { botOpenId, senderOpenId: openId, fetchSubMessages });
+  const parsed = await parseInboundMessage(message ?? {}, { botOpenId, senderOpenId: openId, fetchSubMessages, ...(userNames ? { userNames } : {}) });
   // 话题里的每条消息 parent_id 都指向话题根, 那是结构不是引用; 只有显式回复别的消息才算引用.
   const larkThreadId = asString(message?.thread_id);
   const parentId = parsed.parentId && !(larkThreadId && parsed.parentId === rootId) ? parsed.parentId : undefined;
@@ -373,6 +381,11 @@ export async function startTransport(
   let wsClient = createWsClient();
   const client = new Lark.Client({ appId: env.LARK_APP_ID, appSecret: env.LARK_APP_SECRET });
   const identityFetcher = createLarkBotIdentityFetcher(client);
+  const userNames = new UserNameCache(async (openIds) => {
+    const result = await client.contact.v3.user.batch({ params: { user_ids: openIds, user_id_type: 'open_id' } });
+    if (result.code !== 0) throw new Error(`contact.v3.user.batch code ${result.code}: ${result.msg ?? ''}`);
+    return new Map((result.data?.items ?? []).flatMap((user) => (user.open_id && user.name ? [[user.open_id, user.name] as const] : [])));
+  }, (error) => logger.info({ error: extractErrorDetails(error) }, 'cannot resolve user names (needs contact:user.base:readonly); forwarded senders show as open_id'));
   const fetchSubMessages = async (messageId: string): Promise<ApiMessageItem[]> => {
     const result = await client.im.v1.message.get({ path: { message_id: messageId } });
     return (result.data?.items ?? []) as ApiMessageItem[];
@@ -446,6 +459,7 @@ export async function startTransport(
     save: (messageId, entity) => store.saveCardEntity(options.botId, messageId, entity),
   }, { streaming: cardStreamingEnabled(), logger });
   store.pruneCardEntities(CARD_ENTITY_TTL_MS);
+  store.pruneRunCards(CARD_ENTITY_TTL_MS);
   const chatModes = new ChatModeCache(
     async (chatId) => (await client.im.v1.chat.get({ path: { chat_id: chatId } })).data,
     (chatId, error) => logger.warn({ chatId, error: extractErrorDetails(error) }, 'chat mode lookup failed, treating as normal group'),
@@ -453,6 +467,9 @@ export async function startTransport(
   // 需要挂进话题回复的源消息 (群消息; WB_GROUP_REPLY_IN_THREAD=0 时只有话题里的消息 / 话题群消息), 回复时带 reply_in_thread.
   const threadedReplies = new BoundedSet(2000);
   const groupThreadDefault = groupRepliesInThread();
+  const senders = senderAllowlistFromEnv();
+  const denials = new DenialThrottle();
+  if (!senders.enabled) logger.warn('WB_ALLOWED_OPEN_IDS is not set: anyone who can message this bot can run commands on this computer');
   const handler = new EventHandler(registry, store, {
     async replyCard(messageId, card) {
       try {
@@ -660,7 +677,17 @@ export async function startTransport(
       // 解析 (含 merge_forward 子消息拉取) 也放进异步段, 不占 ack 窗口.
       setImmediate(() => {
         void (async () => {
-          const parsed = await readSender(raw, botOpenId, fetchSubMessages);
+          const parsed = await readSender(raw, botOpenId, fetchSubMessages, userNames);
+          if (!senders.allows(parsed.openId)) {
+            logger.warn({ eventId, userOpenId: parsed.openId, chatId: parsed.chatId }, 'ignored message from a sender outside WB_ALLOWED_OPEN_IDS');
+            if (parsed.openId && denials.shouldNotify(parsed.openId)) {
+              await client.im.v1.message.reply({
+                path: { message_id: parsed.messageId },
+                data: { msg_type: 'text', content: JSON.stringify({ text: denialNotice(parsed.openId) }) },
+              });
+            }
+            return;
+          }
           if (await shouldReplyInThread({ chatType: parsed.chatType, chatId: parsed.chatId, threadId: parsed.larkThreadId }, chatModes, groupThreadDefault)) {
             threadedReplies.add(parsed.messageId);
           }
@@ -697,6 +724,10 @@ export async function startTransport(
       if (!docComments) return;
       const evt = Lark.normalizeComment(data as Parameters<typeof Lark.normalizeComment>[0]);
       if (!evt) return;
+      if (!senders.allows(evt.operator.openId)) {
+        logger.warn({ userOpenId: evt.operator.openId, fileType: evt.fileType, commentId: evt.commentId }, 'ignored doc comment from a sender outside WB_ALLOWED_OPEN_IDS');
+        return;
+      }
       setImmediate(() => {
         docComments.handle(evt).catch((error: unknown) => {
           logger.error({ fileType: evt.fileType, commentId: evt.commentId, error: extractErrorDetails(error) }, 'doc comment handling failed');
@@ -726,6 +757,10 @@ export async function startTransport(
         messageId: parsed.messageId,
         action: parsed.action,
       }, 'received lark card action');
+      if (!senders.allows(parsed.openId)) {
+        logger.warn({ userOpenId: parsed.openId, action: parsed.action }, 'ignored card action from a sender outside WB_ALLOWED_OPEN_IDS');
+        return { toast: { type: 'error', content: '你不在这个机器人的使用名单里' } };
+      }
       return handler.handleCardAction({
         eventId: asString(raw.header?.event_id),
         userOpenId: parsed.openId,
@@ -759,7 +794,7 @@ export async function startTransport(
         header: { title: { tag: 'plain_text', content: `🚀 Echo · ${payload.run_id.slice(0, 12)}` } },
         body: {
           elements: [
-            { tag: 'markdown', content: `run_id: ${payload.run_id}\ncmd: ${payload.cmd_preview}\ncwd: ${payload.cwd}\ncreated_at: ${payload.created_at}\nstatus: ${payload.status}\noperator: <at user_id="${payload.operator_open_id}" />` },
+            { tag: 'markdown', content: `run_id: ${payload.run_id}\ncmd: ${payload.cmd_preview}\ncwd: ${payload.cwd}\ncreated_at: ${payload.created_at}\nstatus: ${payload.status}\noperator: <at id="${payload.operator_open_id}"></at>` },
           ],
         },
       };

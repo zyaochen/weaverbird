@@ -2,7 +2,7 @@ import type { ApprovalRequestRecord } from '../../../../packages/core/src/approv
 
 function mentionApproversContent(request: ApprovalRequestRecord): string | null {
   if (!request.allowedApproverOpenIds.length) return null;
-  return request.allowedApproverOpenIds.map((openId) => `<at user_id="${openId}" />`).join(' ');
+  return request.allowedApproverOpenIds.map((openId) => `<at id="${openId}"></at>`).join(' ');
 }
 
 export function renderApprovalCountdownText(request: ApprovalRequestRecord, nowMs: number): string {
@@ -20,6 +20,7 @@ const ANCHOR_HEADLINE: Record<string, { emoji: string; verb: string; explanation
   writeToMainBranch: { emoji: '🚀', verb: '准备往 main 提交代码', explanation: '批准 = 放行这次 push · 拒绝 = 终止这个 run' },
   envVarChange: { emoji: '🔧', verb: '准备修改 / 读取环境变量', explanation: '批准 = 放行这次 env 变更 · 拒绝 = 终止这个 run' },
   externalDepUpgrade: { emoji: '📦', verb: '准备升级外部依赖', explanation: '批准 = 放行升级 · 拒绝 = 终止这个 run' },
+  deleteOutsideCwd: { emoji: '🗑️', verb: '准备删除工作目录外的文件', explanation: '批准 = 放行这次删除 · 拒绝 = 终止这个 run' },
 };
 
 function anchorCallout(request: ApprovalRequestRecord): { emoji: string; verb: string; explanation: string } {

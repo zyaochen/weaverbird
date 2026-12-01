@@ -43,7 +43,7 @@ export function loadCalendarHookConfig(options: { configPath?: string; env?: Nod
 
   if (existsSync(configPath)) {
     validateMode(configPath);
-    return CalendarHookConfigSchema.parse(loadConfig(dataDir, 'calendar-hook', CalendarHookConfigSchema, {}));
+    return CalendarHookConfigSchema.parse(loadConfig(dataDir, 'calendar-hook', CalendarHookConfigSchema, CalendarHookConfigSchema.parse({})));
   }
 
   if (existsSync(legacyPath)) {

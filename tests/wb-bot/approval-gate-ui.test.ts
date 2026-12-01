@@ -27,6 +27,7 @@ describe('approval gate card actions', () => {
     const dataDir = mkRoot();
     process.env['WB_DATA_DIR'] = dataDir;
     const store = new BindingStore(join(dataDir, 'wb-bot.db'));
+    const updateCard = vi.fn(async () => undefined);
     const handler = new EventHandler({
       register() {},
       lookup() { return null; },
@@ -34,7 +35,7 @@ describe('approval gate card actions', () => {
       async isAvailable() { return null; },
     }, store, {
       async replyCard() { return 'reply-approval'; },
-      async updateCard() {},
+      updateCard,
       async replyText() { return 'msg-1'; },
     });
 
@@ -89,6 +90,9 @@ describe('approval gate card actions', () => {
       requestId: request.requestId,
     });
     expect((approved as { toast?: { content?: string } }).toast?.content).toBe('已批准');
+    // Feishu locks the clicked card during the callback: the resolved card goes back in the response, not as a patch.
+    expect(approved).toMatchObject({ card: { type: 'raw', data: { header: { title: { content: expect.stringContaining('已批准') } } } } });
+    expect(updateCard).not.toHaveBeenCalled();
 
     const deniedRequest = approvalStore.create({
       runId: 'run-approval-2',

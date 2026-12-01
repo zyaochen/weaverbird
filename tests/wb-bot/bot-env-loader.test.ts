@@ -67,6 +67,23 @@ describe('HP-W2.5-2 config paths + bot env loader', () => {
     expect(config.consentLevel).toBe('auto');
   });
 
+  it('loadBotEnvFromFile: other WB_* settings are passed through as extraEnv', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-botenv-'));
+    roots.push(dir);
+    const filePath = join(dir, '.env.claude');
+    writeFileSync(filePath, [
+      'BOT_ID=claude',
+      'LARK_APP_ID=cli_test_id',
+      'LARK_APP_SECRET=secret_test',
+      'WB_DEFAULT_CWD=/home/user',
+      'WB_GROUP_REPLY_IN_THREAD=0',
+      'WB_DATA_DIR=/data/wb',
+      'UNRELATED=x',
+    ].join('\n'));
+
+    expect(loadBotEnvFromFile(filePath).extraEnv).toEqual({ WB_GROUP_REPLY_IN_THREAD: '0', WB_DATA_DIR: '/data/wb' });
+  });
+
   it('loadBotEnvFromFile: missing required field → throw', () => {
     const dir = mkdtempSync(join(tmpdir(), 'wb-botenv-'));
     roots.push(dir);

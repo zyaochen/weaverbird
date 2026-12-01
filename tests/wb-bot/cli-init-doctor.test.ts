@@ -39,7 +39,7 @@ describe('wb-bot init', () => {
   it('writes a 0600 bot env that the normal --bot loader accepts', async () => {
     const lines: string[] = [];
     const code = await runInit({}, {
-      prompter: scripted(['', 'cli_abc', 's3cret', workDir, 'claude-w --model gpt-5.4', '']),
+      prompter: scripted(['', 'cli_abc', 's3cret', workDir, 'claude-w --model gpt-5.4', '', 'plan-only', 'ou_me, ou_friend']),
       configDir,
       commandExists: (command) => command === 'claude-w',
       print: (line) => lines.push(line),
@@ -56,29 +56,36 @@ describe('wb-bot init', () => {
       claudeCommand: 'claude-w --model gpt-5.4',
       codexCommand: 'codex',
       agentAllowed: ['claude-code'],
+      consentLevel: 'plan-only',
+      extraEnv: { WB_ALLOWED_OPEN_IDS: 'ou_me,ou_friend' },
     });
+    expect(lines.join('\n')).not.toContain('WB_ALLOWED_OPEN_IDS');
     expect(lines.join('\n')).toContain('wb-bot --bot default');
     expect(lines.join('\n')).toContain('im.message.receive_v1');
   });
 
   it('re-asks on invalid input and refuses to overwrite without --force', async () => {
-    const prompter = scripted(['Bad_Id', 'mybot', 'not-an-app', 'cli_x', 'k', '/definitely/missing', workDir, '', '']);
+    const prompter = scripted(['Bad_Id', 'mybot', 'not-an-app', 'cli_x', 'k', '/definitely/missing', workDir, '', '', 'yolo', '', 'alice', '']);
     const lines: string[] = [];
     expect(await runInit({}, { prompter, configDir, commandExists: () => true, print: (l) => lines.push(l) })).toBe(0);
-    expect(lines.filter((line) => line.startsWith('  ✗'))).toHaveLength(3);
+    expect(lines.filter((line) => line.startsWith('  ✗'))).toHaveLength(5);
+    expect(lines.join('\n')).toContain('没有设置 WB_ALLOWED_OPEN_IDS');
+    const written = readFileSync(join(configDir, '.env.mybot'), 'utf8');
+    expect(written).toContain('WB_CLAUDE_CONSENT_LEVEL=auto');
+    expect(written).toContain('# WB_ALLOWED_OPEN_IDS=');
 
     const again = await runInit({ botId: 'mybot' }, { prompter: scripted(['']), configDir, commandExists: () => true, print: (l) => lines.push(l) });
     expect(again).toBe(1);
     expect(lines.at(-1)).toContain('--force');
     expect(await runInit({ botId: 'mybot', force: true }, {
-      prompter: scripted(['', 'cli_y', 'k2', workDir, '', '']), configDir, commandExists: () => true, print: () => {},
+      prompter: scripted(['', 'cli_y', 'k2', workDir, '', '', '', '']), configDir, commandExists: () => true, print: () => {},
     })).toBe(0);
     expect(readFileSync(join(configDir, '.env.mybot'), 'utf8')).toContain('LARK_APP_ID=cli_y');
   });
 
   it('quotes values with spaces so dotenv reads them back intact', () => {
     const env = renderBotEnv({
-      botId: 'b', appId: 'cli_1', appSecret: 'a#b', defaultCwd: '/tmp/my dir', claudeCommand: 'claude', codexCommand: 'codex -c model=x', agentAllowed: ['codex'],
+      botId: 'b', appId: 'cli_1', appSecret: 'a#b', defaultCwd: '/tmp/my dir', claudeCommand: 'claude', codexCommand: 'codex -c model=x', agentAllowed: ['codex'], consentLevel: 'auto', allowedOpenIds: [],
     });
     expect(env).toContain('LARK_APP_SECRET="a#b"');
     expect(env).toContain('WB_DEFAULT_CWD="/tmp/my dir"');
@@ -93,6 +100,7 @@ describe('wb-bot doctor', () => {
     dataDir: join(dir, 'data'),
     commandExists: () => true,
     fetchBotIdentity: async () => ({ openId: 'ou_bot', appName: 'Bear' }),
+    fetchGrantedScopes: async () => ['im:message.p2p_msg:readonly', 'im:message.group_at_msg:readonly', 'im:message:send_as_bot', 'im:resource', 'cardkit:card:write'],
     openSqlite: () => {},
   });
   const writeConfig = (extra = '') => {
@@ -105,6 +113,35 @@ describe('wb-bot doctor', () => {
     const results = await runDoctorChecks('default', baseDeps());
     expect(results.map((r) => r.status)).not.toContain('error');
     expect(renderDoctorReport(results)).toContain('✅ 飞书凭证: 应用「Bear」');
+    expect(results.find((r) => r.name === '使用名单')).toMatchObject({ status: 'warn' });
+    expect(results.find((r) => r.name === '应用权限')).toMatchObject({ status: 'ok', detail: expect.stringContaining('可选未开: 群里不 @ 也响应') });
+  });
+
+  it('reports missing scopes, and only warns when the scope list cannot be read', async () => {
+    writeConfig();
+    const missing = await runDoctorChecks('default', { ...baseDeps(), fetchGrantedScopes: async () => ['im:message', 'cardkit:card:write'] });
+    expect(missing.find((r) => r.name === '应用权限')).toMatchObject({ status: 'error', detail: expect.stringContaining('下载图片和文件 (im:resource)') });
+    const unreadable = await runDoctorChecks('default', { ...baseDeps(), fetchGrantedScopes: async () => { throw new Error('code 99991672'); } });
+    expect(unreadable.find((r) => r.name === '应用权限')).toMatchObject({ status: 'warn' });
+  });
+
+  it('turns a NODE_MODULE_VERSION failure into a reinstall hint', async () => {
+    writeConfig();
+    const results = await runDoctorChecks('default', { ...baseDeps(), openSqlite: () => {
+      throw new Error('The module was compiled against a different Node.js version using NODE_MODULE_VERSION 127. This version of Node.js requires NODE_MODULE_VERSION 137.');
+    } });
+    expect(results.find((r) => r.name === '数据目录')).toMatchObject({ status: 'error', detail: expect.stringContaining('npm rebuild better-sqlite3') });
+  });
+
+  it('checks WB_ALLOWED_OPEN_IDS and honours WB_DATA_DIR from the config file', async () => {
+    writeConfig(`WB_ALLOWED_OPEN_IDS=ou_a,ou_b\nWB_DATA_DIR=${join(dir, 'other-data')}\n`);
+    const results = await runDoctorChecks('default', baseDeps());
+    expect(results.find((r) => r.name === '使用名单')).toMatchObject({ status: 'ok', detail: expect.stringContaining('2 个人') });
+    expect(results.find((r) => r.name === '数据目录')?.detail).toContain('other-data');
+
+    writeConfig('WB_ALLOWED_OPEN_IDS=alice\n');
+    const bad = await runDoctorChecks('default', baseDeps());
+    expect(bad.find((r) => r.name === '使用名单')).toMatchObject({ status: 'error' });
   });
 
   it('reports a missing config with the init hint and still checks the data dir', async () => {

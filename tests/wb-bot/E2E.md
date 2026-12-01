@@ -667,5 +667,35 @@ codex             · agents=[...] · 在线 ✓
 已知未修：
 
 - 重启接管的 run 结束时 `meta.json` 仍是 `active`（`status` 文件正确；目前没有读者依赖它）
-- bot 重启后，旧卡上的「重试」「发送」按钮失效（上下文只在内存里），会提示重新发消息
-- 手机端产物按钮文字截断
+- ~~bot 重启后，旧卡上的「重试」「发送」按钮失效~~ → `293ddd9` 按钮上下文落库，见 D33
+- ~~手机端产物按钮文字截断~~ → `2e149c3` 一行一个文件 + 短按钮，见 D34
+
+## 0.1.1 manual acceptance (D30-D37)
+
+> 分支 `feat/feishu-ux-parity`。单测覆盖了名单判定、`/whoami`、删除审批的路径判断、service 文件渲染和 launchctl / systemctl 调用顺序、按钮上下文落库、doctor 的权限检查；下面这些要真机验。
+
+| # | 场景 | 步骤 | 预期 |
+|---|---|---|---|
+| D30 | 使用名单 | 不设 `WB_ALLOWED_OPEN_IDS` 启动，DM 发 `/whoami`；把 open_id 填进配置后重启；再让不在名单里的人 DM 一条 | `/whoami` 回出自己的 open_id；名单外的人收到一次带他 open_id 的提示，不起 run；10 分钟内再发不再提示 |
+| D31 | 名单外点按钮 | 名单外的人点名单内用户卡片上的「继续」 | toast「你不在这个机器人的使用名单里」 |
+| D32 | 删除审批 | 让 agent 执行 `rm -rf /tmp/wb-del-test`（cwd 不在 /tmp） | 弹「🗑️ 准备删除工作目录外的文件」审批卡；拒绝后 run 终止，目录还在 |
+| D33 | 重启后旧卡按钮 | 跑完一轮，重启 bot，点旧卡「重试」和产物「发送」 | 重试正常起 run；文件照常发出 |
+| D34 | 手机端产物按钮 | 让 agent 生成两个长文件名的产物，手机上看结束卡 | 一行一个文件，文件名完整（可折行），右边「发送」不截断 |
+| D35 | doctor 权限检查 | `wb-bot doctor --bot <id>` | 「应用权限」一行列出必需权限是否齐，以及没开的可选权限 |
+| D36 | 后台服务 | `wb-bot service install --bot <id>`，从一个设了 `ANTHROPIC_MODEL` 的 shell 里执行；DM 发一条需要工具的消息；`service uninstall` | 服务状态 running；run 正常完成（没有 403 model not allowed）；卸载后进程退出、plist 删除 |
+| D37 | 话题里追问 | 群里 @bot 一次，等结束后在同一话题里再 @bot 「刚才那个再说详细点」 | 回复在同一话题；agent 记得上一轮内容 |
+
+### 2026-11-30 结果（npm pack 出来的包，launchd 服务，claude-code + gpt-5.4）
+
+- D30 ✅ `/whoami` 回出 open_id；填进名单重装服务后照常处理。名单外的人 DM 没测（单测覆盖）。
+- D31 未测（单测覆盖）。
+- D32 ✅，测出并修了 4 个问题，审批门此前在 claude-code 上从没生效过：
+  - `9ccf8d3` 传给 Claude 的 `--bare` 会跳过 hooks，钩子从不触发，命令直接执行；
+  - `9953fb8` 钩子自己把请求标成已发卡，bot 只给待发卡的请求发卡，卡片永远不出来，agent 等到超时；
+  - `766d59f` 卡片 @ 写成 `<at user_id=… />` 显示为原文；点按钮后 patch 被点的卡报 `card action is lock`；额外 @ 用 `chat:oc_…` 当群 id 报 `invalid receive_id`。
+- D33 「发送」✅（重启后两个文件都发出）；「重试」未点。
+- D34 ✅ 手机上一行一个文件，长文件名折行，「发送」完整。
+- D35 ✅ D36 ✅（服务环境里没有 `ANTHROPIC_*`）。
+- D37 ✅ 群话题里第二问直接读了第一个文件。
+- 另修：服务模式下模块日志只进 stdout（被丢弃），日志文件里只有启动行（`c126ac8`）；agent 非零退出时卡片带 stderr 末尾几行（`5a8b890`）。
+- 已知未修：重启服务停掉的任务也显示 `stopped by user`（停止信号不带原因）。

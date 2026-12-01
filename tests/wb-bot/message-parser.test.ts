@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseApiMessageItem, parseInboundMessage } from '../../apps/wb-bot/src/feishu/message-parser.js';
 import { parseLarkMessagePayload, readSender } from '../../apps/wb-bot/src/feishu/transport.js';
+import { UserNameCache } from '../../apps/wb-bot/src/feishu/user-names.js';
 
 const BOT = 'ou_bot';
 
@@ -75,6 +76,20 @@ describe('parseInboundMessage', () => {
     expect(fetchSubMessages).toHaveBeenCalledWith('om_parent');
     expect(parsed.text).toContain('第一条');
     expect(parsed.text).toContain('第二条');
+  });
+
+  it('shows forwarded senders by name when a name resolver is available', async () => {
+    const fetchSubMessages = vi.fn(async () => [
+      { message_id: 'om_parent', msg_type: 'merge_forward', body: { content: '' } },
+      { message_id: 'om_a', upper_message_id: 'om_parent', msg_type: 'text', body: { content: JSON.stringify({ text: '第一条' }) }, sender: { id: 'ou_a' }, create_time: '1700000000000' },
+      { message_id: 'om_b', upper_message_id: 'om_parent', msg_type: 'text', body: { content: JSON.stringify({ text: '第二条' }) }, sender: { id: 'ou_b' }, create_time: '1700000001000' },
+    ]);
+    const fetchNames = vi.fn(async (ids: string[]) => new Map(ids.filter((id) => id === 'ou_a').map((id) => [id, '产品经理'] as [string, string])));
+    const userNames = new UserNameCache(fetchNames, () => {});
+    const parsed = await parseInboundMessage(message('merge_forward', {}, { message_id: 'om_parent' }), { botOpenId: BOT, fetchSubMessages, userNames });
+    expect(fetchNames).toHaveBeenCalledWith(['ou_a', 'ou_b']);
+    expect(parsed.text).toContain('产品经理');
+    expect(parsed.text).toContain('ou_b');
   });
 
   it('keeps parent_id for quoted replies', async () => {

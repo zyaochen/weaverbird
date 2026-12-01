@@ -43,7 +43,7 @@ export function loadPeriodicTasksConfig(options: { configPath?: string; env?: No
 
   if (existsSync(configPath)) {
     validateMode(configPath);
-    return PeriodicTasksConfigSchema.parse(loadConfig(dataDir, 'periodic-tasks', PeriodicTasksConfigSchema, {}));
+    return PeriodicTasksConfigSchema.parse(loadConfig(dataDir, 'periodic-tasks', PeriodicTasksConfigSchema, PeriodicTasksConfigSchema.parse({})));
   }
 
   if (existsSync(legacyPath)) {

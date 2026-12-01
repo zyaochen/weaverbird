@@ -335,6 +335,35 @@ export class BindingStore {
     return this.db.prepare('DELETE FROM card_entity WHERE updated_at < ?').run(Date.now() - olderThanMs).changes;
   }
 
+  /** 结束卡按钮的上下文; JSON 由 EventHandler 定义, 这里只存取. */
+  saveRunCard(botId: string, replyMessageId: string, originJson: string, inputJson: string | null): void {
+    if (this.readOnly) return;
+    this.db.prepare(
+      `INSERT INTO run_card (bot_id, reply_message_id, origin_json, input_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(bot_id, reply_message_id)
+       DO UPDATE SET origin_json = excluded.origin_json, input_json = excluded.input_json, updated_at = excluded.updated_at`,
+    ).run(botId, replyMessageId, originJson, inputJson, Date.now());
+  }
+
+  setRunCardArtifacts(botId: string, replyMessageId: string, artifactsJson: string): void {
+    if (this.readOnly) return;
+    this.db.prepare('UPDATE run_card SET artifacts_json = ?, updated_at = ? WHERE bot_id = ? AND reply_message_id = ?')
+      .run(artifactsJson, Date.now(), botId, replyMessageId);
+  }
+
+  getRunCard(botId: string, replyMessageId: string): { originJson: string; inputJson: string | null; artifactsJson: string | null } | null {
+    const row = this.db.prepare(
+      'SELECT origin_json, input_json, artifacts_json FROM run_card WHERE bot_id = ? AND reply_message_id = ?',
+    ).get(botId, replyMessageId) as { origin_json: string; input_json: string | null; artifacts_json: string | null } | undefined;
+    return row ? { originJson: row.origin_json, inputJson: row.input_json, artifactsJson: row.artifacts_json } : null;
+  }
+
+  pruneRunCards(olderThanMs: number): number {
+    if (this.readOnly) return 0;
+    return this.db.prepare('DELETE FROM run_card WHERE updated_at < ?').run(Date.now() - olderThanMs).changes;
+  }
+
   /** 群里是否必须 @bot 才响应; 没设置过默认 true. */
   getRequireMention(botId: string, chatId: string): boolean {
     const row = this.db.prepare(

@@ -1,5 +1,6 @@
 import pino, { type Logger } from 'pino';
 import { errorSerializers } from './log-redact.js';
+import { logSink } from '../boot/log-sink.js';
 
 export type PatchHandler = (card: Record<string, unknown>) => Promise<void>;
 
@@ -9,7 +10,7 @@ type CardPipelineOptions = {
   label?: string;
 };
 
-const defaultLogger = pino({ level: process.env['LOG_LEVEL'] ?? 'info', serializers: errorSerializers });
+const defaultLogger = pino({ level: process.env['LOG_LEVEL'] ?? 'info', serializers: errorSerializers }, logSink);
 
 function extractPatchErrorDetails(error: unknown): { message: string; code?: number; detail: string } {
   const message = error instanceof Error ? error.message : String(error);

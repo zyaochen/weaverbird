@@ -8,7 +8,9 @@ import { loadBotEnvFromFile, type BotConfig } from '../config/bot-env.js';
 import { botEnvPath } from '../config/config-paths.js';
 import { createLarkBotIdentityFetcher, type BotIdentity } from '../feishu/bot-identity.js';
 import { CWD_DENYLIST, validateCwd } from '../security/cwd-guard.js';
+import { parseAllowedOpenIds } from '../security/sender-allowlist.js';
 import { FEISHU_SETUP_CHECKLIST } from './setup-checklist.js';
+import { nativeModuleHint } from './preflight.js';
 
 export type CheckStatus = 'ok' | 'warn' | 'error';
 export interface CheckResult { name: string; status: CheckStatus; detail: string }
@@ -19,6 +21,8 @@ export interface DoctorDeps {
   dataDir: string;
   commandExists: (command: string) => boolean;
   fetchBotIdentity: (appId: string, appSecret: string) => Promise<BotIdentity>;
+  /** Tenant scopes the app has been granted (application/v6/scopes). */
+  fetchGrantedScopes: (appId: string, appSecret: string) => Promise<string[]>;
   openSqlite: () => void;
 }
 
@@ -51,7 +55,7 @@ function checkDataDir(dataDir: string, openSqlite: () => void): CheckResult {
     openSqlite();
     return { name: '数据目录', status: 'ok', detail: `${dataDir} 可写, better-sqlite3 可用` };
   } catch (error) {
-    return { name: '数据目录', status: 'error', detail: `${dataDir}: ${errorMessage(error)}` };
+    return { name: '数据目录', status: 'error', detail: nativeModuleHint(error) ?? `${dataDir}: ${errorMessage(error)}` };
   }
 }
 
@@ -65,6 +69,49 @@ function checkAgents(config: BotConfig, exists: (command: string) => boolean): C
     results.push({ name: 'agent', status: 'error', detail: '没有一个可用的 agent 命令, bot 收到消息只会回错误卡' });
   }
   return results;
+}
+
+/** Any one scope of a group is enough; Feishu has split the old im:message into finer scopes. */
+const REQUIRED_SCOPES: ReadonlyArray<{ label: string; anyOf: readonly string[] }> = [
+  { label: '收单聊消息', anyOf: ['im:message.p2p_msg:readonly', 'im:message.p2p_msg', 'im:message'] },
+  { label: '收群里 @ 机器人的消息', anyOf: ['im:message.group_at_msg:readonly', 'im:message.group_at_msg', 'im:message.group_at_msg.include_bot:readonly', 'im:message'] },
+  { label: '以机器人身份发消息', anyOf: ['im:message:send_as_bot', 'im:message'] },
+  { label: '下载图片和文件', anyOf: ['im:resource'] },
+];
+const OPTIONAL_SCOPES: ReadonlyArray<{ label: string; anyOf: readonly string[] }> = [
+  { label: '卡片逐字输出', anyOf: ['cardkit:card:write'] },
+  { label: '群里不 @ 也响应', anyOf: ['im:message.group_msg', 'im:message.group_msg:readonly', 'im:message.group_msg.include_bot:read'] },
+  { label: '合并转发里显示发送人名字', anyOf: ['contact:user.base:readonly'] },
+];
+
+async function checkScopes(config: BotConfig, fetchGrantedScopes: DoctorDeps['fetchGrantedScopes']): Promise<CheckResult> {
+  const name = '应用权限';
+  let granted: Set<string>;
+  try {
+    granted = new Set(await fetchGrantedScopes(config.larkAppId, config.larkAppSecret));
+  } catch (error) {
+    return { name, status: 'warn', detail: `读不到权限列表 (${errorMessage(error)}), 请按下面的清单人工核对` };
+  }
+  const has = (group: { anyOf: readonly string[] }) => group.anyOf.some((scope) => granted.has(scope));
+  const missing = REQUIRED_SCOPES.filter((group) => !has(group));
+  const optionalMissing = OPTIONAL_SCOPES.filter((group) => !has(group)).map((group) => `${group.label} (${group.anyOf[0]})`);
+  const optionalNote = optionalMissing.length > 0 ? `; 可选未开: ${optionalMissing.join('、')}` : '';
+  if (missing.length > 0) {
+    const list = missing.map((group) => `${group.label} (${group.anyOf[0]})`).join('、');
+    return { name, status: 'error', detail: `缺少 ${list}; 开通后要发布新版本才生效${optionalNote}` };
+  }
+  return { name, status: 'ok', detail: `必需权限都已开通${optionalNote}` };
+}
+
+function checkAllowlist(config: BotConfig): CheckResult {
+  const name = '使用名单';
+  try {
+    const ids = parseAllowedOpenIds(config.extraEnv['WB_ALLOWED_OPEN_IDS']);
+    if (ids.length > 0) return { name, status: 'ok', detail: `只响应 ${ids.length} 个人 (WB_ALLOWED_OPEN_IDS)` };
+    return { name, status: 'warn', detail: '没有设置 WB_ALLOWED_OPEN_IDS, 任何能给机器人发消息的人都能在这台电脑上执行命令; 私聊机器人发 /whoami 拿到 open_id 后填进配置文件' };
+  } catch (error) {
+    return { name, status: 'error', detail: errorMessage(error) };
+  }
 }
 
 export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<CheckResult[]> {
@@ -87,10 +134,12 @@ export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<
     try {
       const identity = await deps.fetchBotIdentity(config.larkAppId, config.larkAppSecret);
       results.push({ name: '飞书凭证', status: 'ok', detail: `应用「${identity.appName ?? '?'}」, bot open_id ${identity.openId}` });
+      results.push(await checkScopes(config, deps.fetchGrantedScopes));
     } catch (error) {
       results.push({ name: '飞书凭证', status: 'error', detail: `取 bot 信息失败: ${errorMessage(error)} (检查 App ID / Secret, 以及是否开启了机器人能力)` });
     }
     results.push(...checkAgents(config, deps.commandExists));
+    results.push(checkAllowlist(config));
     if (config.defaultCwd) {
       const cwd = validateCwd(config.defaultCwd, [config.defaultCwd], CWD_DENYLIST);
       results.push(cwd.ok
@@ -101,7 +150,8 @@ export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<
     }
   }
 
-  results.push(checkDataDir(deps.dataDir, deps.openSqlite));
+  const dataDir = config?.extraEnv['WB_DATA_DIR']?.trim() || deps.dataDir;
+  results.push(checkDataDir(dataDir, deps.openSqlite));
   return results;
 }
 
@@ -111,13 +161,22 @@ export function renderDoctorReport(results: readonly CheckResult[]): string {
   return results.map((result) => `${ICON[result.status]} ${result.name}: ${result.detail}`).join('\n');
 }
 
+function larkClient(appId: string, appSecret: string): Lark.Client {
+  return new Lark.Client({ appId, appSecret, loggerLevel: Lark.LoggerLevel.error });
+}
+
 export async function runDoctorCommand(botId: string, configDir: string): Promise<number> {
   const results = await runDoctorChecks(botId, {
     nodeVersion: process.version,
     configDir,
     dataDir: resolveDataDir(),
     commandExists,
-    fetchBotIdentity: (appId, appSecret) => withTimeout(createLarkBotIdentityFetcher(new Lark.Client({ appId, appSecret, loggerLevel: Lark.LoggerLevel.error })).fetch(), IDENTITY_TIMEOUT_MS),
+    fetchBotIdentity: (appId, appSecret) => withTimeout(createLarkBotIdentityFetcher(larkClient(appId, appSecret)).fetch(), IDENTITY_TIMEOUT_MS),
+    fetchGrantedScopes: async (appId, appSecret) => {
+      const result = await withTimeout(larkClient(appId, appSecret).application.v6.scope.list({}), IDENTITY_TIMEOUT_MS);
+      if (result.code !== 0) throw new Error(`code ${result.code}: ${result.msg ?? ''}`);
+      return (result.data?.scopes ?? []).filter((scope) => scope.scope_type === 'tenant' && scope.grant_status === 1).map((scope) => scope.scope_name);
+    },
     openSqlite: () => new Database(':memory:').close(),
   });
   console.log(renderDoctorReport(results));

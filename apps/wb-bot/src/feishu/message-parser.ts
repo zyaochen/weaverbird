@@ -1,4 +1,5 @@
 import { normalize, type ApiMessageItem, type RawMessageEvent, type ResourceDescriptor } from '@larksuiteoapi/node-sdk';
+import type { UserNameResolver } from './user-names.js';
 
 /**
  * 入站消息解析: 把飞书 `im.message.receive_v1` 的原始 message 交给 SDK `normalize()`,
@@ -46,6 +47,8 @@ export type ParseInboundOptions = {
   botOpenId: string;
   senderOpenId?: string;
   fetchSubMessages?: (messageId: string) => Promise<ApiMessageItem[]>;
+  /** Names for senders inside forwarded bundles; without it they show as open_id. */
+  userNames?: UserNameResolver;
 };
 
 function legacyText(content: string): string {
@@ -142,6 +145,10 @@ export async function parseInboundMessage(message: RawLarkMessage, opts: ParseIn
     botIdentity: { openId: opts.botOpenId, name: '' },
     stripBotMentions: true,
     fetchSubMessages: opts.fetchSubMessages,
+    ...(opts.userNames ? {
+      resolveUserName: (openId: string) => opts.userNames?.resolveUserName(openId),
+      batchResolveNames: (openIds: string[]) => opts.userNames?.batchResolveNames(openIds) ?? Promise.resolve(),
+    } : {}),
   });
   let text = normalized.content;
   if (msgType === 'text') text = stripParagraphTags(text);

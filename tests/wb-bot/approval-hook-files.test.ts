@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { prepareApprovalHookFiles } from '../../apps/wb-bot/src/approval-gate/hook-files.js';
+import { claudeApprovalArgs, prepareApprovalHookFiles } from '../../apps/wb-bot/src/approval-gate/hook-files.js';
 
 const roots: string[] = [];
 
@@ -17,6 +17,16 @@ afterEach(() => {
 });
 
 describe('approval hook files', () => {
+  it('loads the hook settings without --bare, which would make Claude skip hooks', () => {
+    const root = mkRoot();
+    const files = prepareApprovalHookFiles({
+      dataDir: root,
+      hookScriptPath: join(process.cwd(), 'apps/wb-bot/src/approval-gate/hook-main.ts'),
+    });
+
+    expect(claudeApprovalArgs(files)).toEqual(['--settings', files.claudeSettingsPath]);
+  });
+
   it('creates isolated Claude and Codex hook configuration', () => {
     const root = mkRoot();
     const files = prepareApprovalHookFiles({

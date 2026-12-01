@@ -8,3 +8,10 @@ export const MISSING_CREDENTIALS_HINT = [
 export function lacksLarkCredentials(env: NodeJS.ProcessEnv): boolean {
   return !env['LARK_APP_ID']?.trim() && !env['LARK_APP_SECRET']?.trim();
 }
+
+/** better-sqlite3 was built for another Node major (switched Node after installing). */
+export function nativeModuleHint(error: unknown): string | undefined {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!/NODE_MODULE_VERSION|compiled against a different Node\.js version/.test(message)) return undefined;
+  return `better-sqlite3 是用另一个 Node 主版本编译的 (现在是 ${process.version}). 用现在的 Node 重新安装 weaverbird (npm 全局安装就重新 npm i -g 一次); 源码运行时执行 npm rebuild better-sqlite3.`;
+}

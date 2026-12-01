@@ -8,7 +8,7 @@ export type ApprovalNotifier = {
    * multiple times for the same terminal state.
    *
    * PRD §2.7 反向 @ 礼仪第 4 条：命中 MuteRegistry 的 session 只刷卡片、不 @ 人。
-   * 卡片本身已包含 <at user_id=...>, 真正的 @ 行为已嵌入卡片渲染；本通道 (额外
+   * 卡片本身已包含 <at id=...>, 真正的 @ 行为已嵌入卡片渲染；本通道 (额外
    * sendCard 一次) 仅确保 @ 真实 ping 到 user, 所以当 MuteRegistry 命中时
    * 应直接 skip, 让 Worker/Watchdog 后续在卡片上 patch 状态即可。
    */
@@ -17,7 +17,7 @@ export type ApprovalNotifier = {
 
 /**
  * Card-driven notifier: the actual @通知 is embedded in the approval card itself
- * via `<at user_id=... />` markup, so dispatch 只走 `renderApprovalRequestCard`
+ * via `<at id=...></at>` markup, so dispatch 只走 `renderApprovalRequestCard`
  * 的 patch/reply 路径；这里保留一个 hook 让上层 (wb-bot event-handler) 可以
  * 在不改 cards.ts 的情况下追加额外通道 (例如 IM 私聊 owner / dm)，并统一做
  * "只 @ 一次" 节流。
@@ -28,7 +28,8 @@ export type ApprovalNotifier = {
 export function createCardApprovalNotifier(opts: {
   sendCard: (chatId: string, card: Record<string, unknown>) => Promise<void>;
   cardFor: (request: ApprovalRequestRecord) => Record<string, unknown>;
-  resolveChatId: (request: ApprovalRequestRecord) => string;
+  /** null = nothing to send (no chat to post in, or no approver besides the requester). */
+  resolveChatId: (request: ApprovalRequestRecord) => string | null;
   notifyOncePerRequest?: boolean;
   muteRegistry?: MuteRegistry;
   /** 提取 session id 用来查 mute (默认 request.sessionId) */
@@ -49,7 +50,21 @@ export function createCardApprovalNotifier(opts: {
         }
       }
 
-      await opts.sendCard(opts.resolveChatId(request), opts.cardFor(request));
+      const chatId = opts.resolveChatId(request);
+      if (!chatId) return;
+      await opts.sendCard(chatId, opts.cardFor(request));
     },
   };
+}
+
+/**
+ * Where to post the extra approver ping. The approval card is already a reply under the run,
+ * which notifies the requester, so this only matters when someone else may approve; it goes to
+ * the chat of a `chat:<id>` thread. Topic threads (`root:`) carry no chat id: the reply card in
+ * the topic is all they get.
+ */
+export function approverNotifyChatId(request: ApprovalRequestRecord): string | null {
+  if (!request.allowedApproverOpenIds.some((openId) => openId !== request.userOpenId)) return null;
+  if (!request.threadId.startsWith('chat:')) return null;
+  return request.threadId.slice('chat:'.length) || null;
 }

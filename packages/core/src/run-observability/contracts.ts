@@ -103,7 +103,7 @@ export const ObservabilityConfigSchema = z.object({
   silent_timeout_s: z.number().int().min(SILENT_TIMEOUT_S_MIN).max(SILENT_TIMEOUT_S_MAX).default(SILENT_TIMEOUT_S_DEFAULT).describe('F24 静默超时秒数'),
   finalize_head_lines: z.number().int().positive().default(FINALIZE_HEAD_LINES).describe('E3 摘要头部行数'),
   finalize_tail_lines: z.number().int().positive().default(FINALIZE_TAIL_LINES).describe('E3 摘要尾部行数'),
-}).default({});
+}).prefault({});
 export type ObservabilityConfig = z.infer<typeof ObservabilityConfigSchema>;
 
 export const RUN_OBSERVABILITY_ERROR_CODES = {

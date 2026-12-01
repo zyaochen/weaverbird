@@ -15,6 +15,31 @@ import {
   runStopSignalPath,
 } from '../paths.js';
 
+
+const STDERR_TAIL_BYTES = 4096;
+const STDERR_TAIL_LINES = 3;
+
+/** Last few stderr lines, so an exit-code-only failure (wrapper needs a TTY, missing login, …) says why on the card. */
+export function stderrTail(path: string): string {
+  let text: string;
+  try {
+    const size = statSync(path).size;
+    const fd = openSync(path, 'r');
+    try {
+      const length = Math.min(size, STDERR_TAIL_BYTES);
+      const buffer = Buffer.alloc(length);
+      readSync(fd, buffer, 0, length, size - length);
+      text = buffer.toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+  const lines = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').map((line) => line.trim()).filter(Boolean);
+  return lines.slice(-STDERR_TAIL_LINES).join('\n').slice(-500);
+}
+
 export const CURRENT_SCHEMA_VERSION = 1;
 export const HEARTBEAT_INTERVAL_MS = 5_000;
 export const STOP_POLL_INTERVAL_MS = 500;
@@ -146,7 +171,8 @@ export class WbRunner {
           this.writeStatus('done');
         } else {
           if (!this.hasTerminalEvent()) {
-            this.appendErrorEvent(`child exited with code ${code}`);
+            const tail = stderrTail(runErrorLogPath(this.dataDir, this.spec.runId, this.spec.botId));
+            this.appendErrorEvent(tail ? `child exited with code ${code}\n${tail}` : `child exited with code ${code}`);
           }
           this.writeStatus('error');
         }

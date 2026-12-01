@@ -81,6 +81,7 @@ function renderHelp(ctx: CommandContext): string {
     '/use <agent>',
     '/list-agents (alias: /agents)',
     '/now',
+    '/whoami — 你的 open_id, 填进 WB_ALLOWED_OPEN_IDS 用',
     '/reset-context',
     '/stop',
     '/follow — 标记当前 thread, 完成时通过新消息额外通知',
@@ -254,6 +255,7 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     const token = ctx.store.getContinuation(ctx.botId, ctx.userOpenId, ctx.threadId, agentId);
     return token ? `已切换到 ${agentId}; 继续之前 ${agentId} 会话` : `已切换到 ${agentId}; ${agentId} 上下文从头开始`;
   }
+  if (command === '/whoami') return `你的 open_id: ${ctx.userOpenId}`;
   if (command === '/now') {
     const binding = ctx.store.getThreadBinding(ctx.botId, ctx.userOpenId, ctx.threadId);
     return `agent: ${binding?.agentId ?? 'claude-code'}\ncwd: ${binding?.cwd ?? '-'}\n上下文: ${binding && ctx.store.getContinuation(ctx.botId, ctx.userOpenId, ctx.threadId, binding.agentId) ? '有' : '无'}`;
@@ -308,5 +310,5 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     ctx.setFollowFlag(ctx.threadId);
     return `⏰ /follow 已设置, 当前 thread (${sessions.length} 个 active run) 完成时将额外通知`;
   }
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /reset-context /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /status /logs /health /tasks /queue-metrics /list-bots /help`;
+  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /status /logs /health /tasks /queue-metrics /list-bots /help`;
 }

@@ -61,7 +61,7 @@ export type PeriodicStateEntry = z.infer<typeof PeriodicStateEntrySchema>;
 
 export const PeriodicStateSchema = z.object({
   version: z.literal(1),
-  tasks: z.record(PeriodicStateEntrySchema).default({}),
+  tasks: z.record(z.string(), PeriodicStateEntrySchema).default({}),
 });
 export type PeriodicState = z.infer<typeof PeriodicStateSchema>;
 

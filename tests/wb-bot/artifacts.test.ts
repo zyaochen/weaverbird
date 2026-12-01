@@ -108,8 +108,12 @@ describe('artifact send-back button', () => {
     }, cwd);
     try {
       await handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'om_1', text: 'draw a chart' });
-      await vi.waitFor(() => expect(JSON.stringify(updates.at(-1))).toContain('发送 chart.png'));
-      expect(JSON.stringify(updates.at(-1))).toContain('📎 本轮产物: `chart.png`');
+      await vi.waitFor(() => expect(JSON.stringify(updates.at(-1))).toContain('📎 本轮产物'));
+      const final = JSON.stringify(updates.at(-1));
+      expect(final).toContain('`chart.png`');
+      // The button text stays short so it is not truncated on phones.
+      expect(final).toContain('"content":"发送"');
+      expect(final).not.toContain('发送 chart.png');
 
       const click = (userOpenId: string, eventId: string) =>
         handler.handleCardAction({ eventId, userOpenId, threadId: 'chat', messageId: 'card-1', action: 'send_artifact', artifactIndex: 0 });
@@ -117,6 +121,24 @@ describe('artifact send-back button', () => {
       expect(await click('u1', 'x2')).toEqual({ toast: { type: 'success', content: '正在发送 chart.png' } });
       await vi.waitFor(() => expect(sendLocalFile).toHaveBeenCalledWith('om_1', target));
       expect(await click('u1', 'x3')).toEqual({ toast: { type: 'info', content: '已经发送过了' } });
+
+      // A restarted bot reads the button context back from the database.
+      const restartedStore = new BindingStore(join(dir, 'wb-bot.db'));
+      const resend = vi.fn(async () => {});
+      const restarted = new EventHandler(new DefaultAgentRegistry([{ agent, command: 'codex' }]), restartedStore, {
+        async replyCard() { return 'card-2'; },
+        async updateCard() {},
+        async replyText() { return 'text-2'; },
+        sendLocalFile: resend,
+      }, cwd);
+      try {
+        expect(await restarted.handleCardAction({ eventId: 'x4', userOpenId: 'u1', threadId: 'chat', messageId: 'card-1', action: 'send_artifact', artifactIndex: 0 }))
+          .toEqual({ toast: { type: 'success', content: '正在发送 chart.png' } });
+        await vi.waitFor(() => expect(resend).toHaveBeenCalledWith('om_1', target));
+      } finally {
+        restarted.dispose();
+        restartedStore.close();
+      }
     } finally {
       handler.dispose();
       store.close();
@@ -158,7 +180,7 @@ describe('artifact send-back button', () => {
     }, cwd);
     try {
       await handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'om_1', text: 'draw' });
-      await vi.waitFor(() => expect(JSON.stringify(updates.at(-1))).toContain('发送 report.md'));
+      await vi.waitFor(() => expect(JSON.stringify(updates.at(-1))).toContain('`report.md`'));
       const click = (artifactIndex: number) =>
         handler.handleCardAction({ eventId: '', userOpenId: 'u1', threadId: 'chat', messageId: 'card-1', action: 'send_artifact', artifactIndex });
       expect(await click(0)).toEqual({ toast: { type: 'success', content: '正在发送 chart.png' } });

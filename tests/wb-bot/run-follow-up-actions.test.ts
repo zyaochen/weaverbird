@@ -85,7 +85,40 @@ describe('run card follow-up buttons', () => {
       expect(store.getContinuation('default', 'u1', 't1', 'codex')).toBeFalsy();
 
       expect(await handler.handleCardAction({ eventId: 'x', userOpenId: 'u1', threadId: 'chat', messageId: 'unknown-card', action: 'run_retry' }))
-        .toEqual({ toast: { type: 'info', content: '这张卡的上下文已失效 (bot 重启过), 请直接发消息' } });
+        .toEqual({ toast: { type: 'info', content: '这张卡的上下文已失效, 请直接发消息' } });
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  });
+
+  it('keeps the buttons working after a bot restart', async () => {
+    const dbPath = join(dir, 'wb-bot.db');
+    const prompts: string[] = [];
+    const feishu = (updates: string[]) => ({
+      async replyCard() { return `card-${updates.length + prompts.length}`; },
+      async updateCard(id: string, card: Record<string, unknown>) { if (buttons(card).length === 3) updates.push(id); },
+      async replyText() { return 'text-1'; },
+    });
+    const registry = () => new DefaultAgentRegistry([{ agent: recordingAgent(prompts), command: 'codex' }]);
+
+    const firstStore = new BindingStore(dbPath);
+    const firstDone: string[] = [];
+    const first = new EventHandler(registry(), firstStore, feishu(firstDone), dir);
+    await first.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'om_1', text: '/agent codex fix the bug' });
+    await vi.waitFor(() => expect(firstDone).toContain('card-0'));
+    first.dispose();
+    firstStore.close();
+
+    const store = new BindingStore(dbPath);
+    const handler = new EventHandler(registry(), store, feishu([]), dir);
+    try {
+      const click = (action: string, userOpenId = 'u1') =>
+        handler.handleCardAction({ eventId: `${action}-${userOpenId}`, userOpenId, threadId: 'chat', messageId: 'card-0', action });
+      expect(await click('run_retry', 'u2')).toEqual({ toast: { type: 'error', content: '只有发起人可以操作这张卡' } });
+      expect(await click('run_retry')).toMatchObject({ toast: { type: 'success' } });
+      await vi.waitFor(() => expect(prompts).toHaveLength(2));
+      expect(prompts[1]).toBe('fix the bug');
     } finally {
       handler.dispose();
       store.close();

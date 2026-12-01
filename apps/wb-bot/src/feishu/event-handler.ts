@@ -51,10 +51,10 @@ import { closeCalendarBlock, openCalendarBlock } from '../../../../packages/core
 import type { CalendarHookConfig, CalendarTransport } from '../../../../packages/core/src/calendar-hook/contracts.js';
 import { ApprovalRequestStore } from '../approval-gate/store.js';
 import { renderApprovalRequestCard, renderApprovalResolvedCard, renderApprovalCountdownText } from '../approval-gate/cards.js';
-import { createCardApprovalNotifier, type ApprovalNotifier } from '../approval-gate/notifier.js';
+import { approverNotifyChatId, createCardApprovalNotifier, type ApprovalNotifier } from '../approval-gate/notifier.js';
 import { writeApprovalAudit } from '../approval-gate/audit.js';
 import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
-import { prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
+import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { toChatTopicKey } from './topic-key.js';
 import type { ApiMessageItem } from '@larksuiteoapi/node-sdk';
 import type { InboundResource } from './message-parser.js';
@@ -69,6 +69,7 @@ import {
 import { errorSerializers } from './log-redact.js';
 import { siblingEntry } from '../boot/entry-path.js';
 import { feishuErrorCode } from './card-transport.js';
+import { logSink } from '../boot/log-sink.js';
 
 const PREFERRED_AGENT_ORDER = ['claude-code', 'codex'] as const;
 const STALE_SELF_HEAL_MAX_ATTEMPTS = 1;
@@ -419,7 +420,7 @@ type CommandReceived = {
 
 type CaptainEndReason = 'succeeded' | 'failed' | 'cancelled' | 'preempted';
 
-const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info', serializers: errorSerializers });
+const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info', serializers: errorSerializers }, logSink);
 /** 回复 / 引用的消息已被撤回. */
 const MESSAGE_WITHDRAWN = 230011;
 
@@ -576,7 +577,7 @@ export class EventHandler {
         await this.feishu.sendCard(chatId, card);
       },
       cardFor: (request) => renderApprovalRequestCard(request),
-      resolveChatId: (request) => request.threadId,
+      resolveChatId: (request) => approverNotifyChatId(request),
       muteRegistry: this.muteRegistry,
     });
     this.approvalHookFiles = this.runnerConfig ? prepareApprovalHookFiles({
@@ -1199,13 +1200,15 @@ export class EventHandler {
         this.mergedAckIds.set(effectiveEvent.messageId, effectiveEvent.mergedMessageIds);
       }
       const replyMessageId = await this.feishu.replyCard(effectiveEvent.messageId, renderCard(createInitialState(agent.id, agent.displayName, agent.displayName)));
-      rememberBounded(this.runCards, replyMessageId, {
+      const runCard: RunCardOrigin = {
         sourceMessageId: effectiveEvent.messageId,
         userOpenId: effectiveEvent.userOpenId,
         threadId: effectiveEvent.threadId,
         agentId: agent.id,
         cwd,
-      });
+      };
+      rememberBounded(this.runCards, replyMessageId, runCard);
+      this.persistRunCard(replyMessageId, runCard, this.recentInputs.get(effectiveEvent.messageId));
 
       if (this.runnerConfig) {
         await this.handleMessageViaWbRunner(effectiveEvent, agent, cwd, replyMessageId, scopeKey, isAgentOverride, forcedRunId);
@@ -1430,8 +1433,7 @@ export class EventHandler {
 
     if (agent.id === 'claude-code' && this.approvalHookFiles) {
       agentEnv['CLAUDE_CONFIG_DIR'] = dirname(this.approvalHookFiles.claudeSettingsPath);
-      agentArgs.unshift('--settings', this.approvalHookFiles.claudeSettingsPath);
-      agentArgs.unshift('--bare');
+      agentArgs.unshift(...claudeApprovalArgs(this.approvalHookFiles));
     }
     if (agent.id === 'codex' && this.approvalHookFiles) {
       agentEnv['CODEX_HOME'] = this.approvalHookFiles.codexHome;
@@ -1638,8 +1640,8 @@ export class EventHandler {
             status: reason,
             cancelled: activeSession.state.stopState === 'stopping',
             elapsedS: Math.max(0, Math.floor((Date.now() - activeSession.startedAt) / 1000)),
-            exitMeta: /^child exited with code (?<exitCode>-?\d+)$/.test(output.message)
-              ? { exit_code: Number(/^child exited with code (?<exitCode>-?\d+)$/.exec(output.message)?.groups?.['exitCode'] ?? null), signal: null }
+            exitMeta: /^child exited with code (?<exitCode>-?\d+)(?:\n|$)/.test(output.message)
+              ? { exit_code: Number(/^child exited with code (?<exitCode>-?\d+)(?:\n|$)/.exec(output.message)?.groups?.['exitCode'] ?? null), signal: null }
               : undefined,
           });
           if (captainEnabled && this.captainService) {
@@ -2018,6 +2020,7 @@ export class EventHandler {
       const found = findArtifacts({ tools: state.tools, text: state.text, cwd, startedAt: session.startedAt });
       if (found.length > 0) {
         rememberBounded(this.runArtifacts, session.replyMessageId, found);
+        this.persistRunCardArtifacts(session.replyMessageId, found);
         session.state = { ...state, artifacts: found.map((path) => ({ path, label: artifactLabel(path, cwd) })) };
         try {
           await session.pipeline.force(renderCard(session.state));
@@ -2029,11 +2032,51 @@ export class EventHandler {
     await this.sendContinuationCards(session);
   }
 
+  /** 结束卡按钮的上下文也写进库里, 这样 bot 重启后旧卡的按钮还能用. 写库失败只影响重启后的按钮. */
+  private persistRunCard(replyMessageId: string, origin: RunCardOrigin, input: MessageEvent | undefined): void {
+    try {
+      this.store.saveRunCard(this.botId, replyMessageId, JSON.stringify(origin), input ? JSON.stringify(input) : null);
+    } catch (error) {
+      logger.warn({ replyMessageId, error }, 'persist run card failed');
+    }
+  }
+
+  private persistRunCardArtifacts(replyMessageId: string, artifacts: string[]): void {
+    try {
+      this.store.setRunCardArtifacts(this.botId, replyMessageId, JSON.stringify(artifacts));
+    } catch (error) {
+      logger.warn({ replyMessageId, error }, 'persist run card artifacts failed');
+    }
+  }
+
+  /** 先查内存, 没有 (bot 重启过) 再查库, 查到后放回内存. */
+  private lookupRunCard(replyMessageId: string): RunCardOrigin | undefined {
+    const cached = this.runCards.get(replyMessageId);
+    if (cached) return cached;
+    let row: ReturnType<BindingStore['getRunCard']>;
+    try {
+      row = this.store.getRunCard(this.botId, replyMessageId);
+    } catch (error) {
+      logger.warn({ replyMessageId, error }, 'load run card failed');
+      return undefined;
+    }
+    if (!row) return undefined;
+    const origin = JSON.parse(row.originJson) as RunCardOrigin;
+    rememberBounded(this.runCards, replyMessageId, origin);
+    if (row.inputJson && !this.recentInputs.has(origin.sourceMessageId)) {
+      rememberBounded(this.recentInputs, origin.sourceMessageId, JSON.parse(row.inputJson) as MessageEvent);
+    }
+    if (row.artifactsJson && !this.runArtifacts.has(replyMessageId)) {
+      rememberBounded(this.runArtifacts, replyMessageId, JSON.parse(row.artifactsJson) as string[]);
+    }
+    return origin;
+  }
+
   /** 产物按钮: 只有发起人能发, 每个文件只发一次; 点击时再检查一遍文件仍在且没超限. */
   private async handleSendArtifact(event: CardActionEvent): Promise<Record<string, unknown>> {
-    const origin = this.runCards.get(event.messageId);
+    const origin = this.lookupRunCard(event.messageId);
     const path = event.artifactIndex === undefined ? undefined : this.runArtifacts.get(event.messageId)?.[event.artifactIndex];
-    if (!origin || !path || !this.feishu.sendLocalFile) return { toast: { type: 'info', content: '这张卡的产物已失效 (bot 重启过)' } };
+    if (!origin || !path || !this.feishu.sendLocalFile) return { toast: { type: 'info', content: '这张卡的产物已失效, 请重新发消息' } };
     if (origin.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发起人可以发送产物' } };
     let size: number;
     try {
@@ -2195,7 +2238,7 @@ export class EventHandler {
         const approvalMessageId = await this.feishu.replyCard(request.replyMessageId, renderApprovalRequestCard(request));
         const dispatched = this.approvalRequests.markDispatched(request.requestId, request.carrier ?? 'group_card', approvalMessageId);
         writeApprovalAudit({ dataDir: this.alertDataDir, request: dispatched, phase: 'dispatched', nowIso: dispatched.createdAt });
-        // F22: 通知所有 allowed approvers。卡片本身已经渲染了 <at user_id=...>，
+        // F22: 通知所有 allowed approvers。卡片本身已经渲染了 <at id=...>，
         // 但 approval card 挂在 replyMessageId 下，只有 requester 会被 ping；让 notifier
         // 用 home-group sendCard 再发一条让其他审批人真收到 @。
         await this.approvalNotifier.notifyApprovers(dispatched).catch((notifyError) => {
@@ -2428,8 +2471,8 @@ export class EventHandler {
    * 所以排队、绑定、上下文续接都和手动发消息一致.
    */
   private async handleRunFollowUpAction(event: CardActionEvent): Promise<Record<string, unknown>> {
-    const origin = this.runCards.get(event.messageId);
-    if (!origin) return { toast: { type: 'info', content: '这张卡的上下文已失效 (bot 重启过), 请直接发消息' } };
+    const origin = this.lookupRunCard(event.messageId);
+    if (!origin) return { toast: { type: 'info', content: '这张卡的上下文已失效, 请直接发消息' } };
     if (origin.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发起人可以操作这张卡' } };
     // 连点只认第一次; 卡片回调的 event_id 每次点击都不同, 不能用来去重.
     if (this.isDuplicate(`run-follow-up:${event.messageId}:${event.action}`)) {
@@ -2513,14 +2556,19 @@ export class EventHandler {
         resolvedBy: event.userOpenId,
       });
       writeApprovalAudit({ dataDir: this.alertDataDir, request: resolved, phase: 'resolved', nowIso: resolved.resolvedAt });
+      const toast = { type: 'success', content: event.action === 'approval_gate_approve' ? '已批准' : '已拒绝' };
+      const resolvedCard = renderApprovalResolvedCard(resolved);
+      // Feishu locks the clicked card until the callback returns, so a patch to it fails;
+      // the clicked card is replaced through the callback response instead.
+      if (resolved.carrierMessageId === event.messageId) return { toast, card: { type: 'raw', data: resolvedCard } };
       if (resolved.carrierMessageId) {
         try {
-          await this.feishu.updateCard(resolved.carrierMessageId, renderApprovalResolvedCard(resolved));
+          await this.feishu.updateCard(resolved.carrierMessageId, resolvedCard);
         } catch (patchError) {
           logger.warn({ requestId: resolved.requestId, patchError }, 'approval resolved card patch failed');
         }
       }
-      return { toast: { type: 'success', content: event.action === 'approval_gate_approve' ? '已批准' : '已拒绝' } };
+      return { toast };
     }
     if (event.action === 'approval_gate_transfer') {
       if (!event.requestId) return { toast: { type: 'info', content: '没有可转派的审批' } };
@@ -2539,7 +2587,8 @@ export class EventHandler {
       // 更新 @ 提及集合; audit 用 'dispatched' (re-targeted)。
       const next = this.approvalRequests.transferInPlace(event.requestId, remaining);
       writeApprovalAudit({ dataDir: this.alertDataDir, request: next, phase: 'dispatched' });
-      if (next.carrierMessageId) {
+      const transferredOnCarrier = next.carrierMessageId === event.messageId;
+      if (next.carrierMessageId && !transferredOnCarrier) {
         try {
           await this.feishu.updateCard(next.carrierMessageId, renderApprovalRequestCard(next));
         } catch (patchError) {
@@ -2551,7 +2600,9 @@ export class EventHandler {
       } catch (notifyError) {
         logger.warn({ requestId: next.requestId, notifyError }, 'approval transfer notify failed');
       }
-      return { toast: { type: 'success', content: '已转派,等待新审批人处理' } };
+      const transferToast = { type: 'success', content: '已转派,等待新审批人处理' };
+      if (transferredOnCarrier) return { toast: transferToast, card: { type: 'raw', data: renderApprovalRequestCard(next) } };
+      return { toast: transferToast };
     }
     if (event.action === 'admin_cancel') {
       if (!event.shortId || !this.captainService) {

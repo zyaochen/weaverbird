@@ -43,7 +43,7 @@ export function loadGroupSyncConfig(options: { configPath?: string; env?: NodeJS
 
   if (existsSync(configPath)) {
     validateMode(configPath);
-    return GroupSyncConfigSchema.parse(loadConfig(dataDir, 'group-sync', GroupSyncConfigSchema, {}));
+    return GroupSyncConfigSchema.parse(loadConfig(dataDir, 'group-sync', GroupSyncConfigSchema, GroupSyncConfigSchema.parse({})));
   }
 
   if (existsSync(legacyPath)) {

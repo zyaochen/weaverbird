@@ -6,6 +6,7 @@ import { commandExists, splitCommand } from '../agent-registry.js';
 import { botEnvPath } from '../config/config-paths.js';
 import { CWD_DENYLIST, validateCwd } from '../security/cwd-guard.js';
 import { validateBotId } from '../security/bot-id-validator.js';
+import { parseAllowedOpenIds } from '../security/sender-allowlist.js';
 import { FEISHU_SETUP_CHECKLIST } from './setup-checklist.js';
 
 export interface Prompter {
@@ -21,6 +22,8 @@ export interface InitAnswers {
   claudeCommand: string;
   codexCommand: string;
   agentAllowed: string[];
+  consentLevel: 'auto' | 'plan-only';
+  allowedOpenIds: string[];
 }
 
 export interface InitDeps {
@@ -47,6 +50,10 @@ export function renderBotEnv(answers: InitAnswers): string {
     `WB_DEFAULT_CWD=${formatEnvValue(answers.defaultCwd)}`,
     `WB_CLAUDE_COMMAND=${formatEnvValue(answers.claudeCommand)}`,
     `WB_CODEX_COMMAND=${formatEnvValue(answers.codexCommand)}`,
+    `WB_CLAUDE_CONSENT_LEVEL=${answers.consentLevel}`,
+    answers.allowedOpenIds.length > 0
+      ? `WB_ALLOWED_OPEN_IDS=${answers.allowedOpenIds.join(',')}`
+      : '# WB_ALLOWED_OPEN_IDS=ou_xxx  # who may use the bot; DM it /whoami to get your open_id. Unset = anyone who can reach it',
   ];
   return `${lines.join('\n')}\n`;
 }
@@ -89,6 +96,28 @@ export async function runInit(opts: { botId?: string; force?: boolean }, deps: I
     const defaultCwd = await askValid(prompter, 'agent 默认工作目录', checkCwd, { defaultValue: process.cwd() }, print);
     const claudeCommand = await askValid(prompter, 'claude 命令', (v) => (v ? null : '不能为空'), { defaultValue: 'claude' }, print);
     const codexCommand = await askValid(prompter, 'codex 命令', (v) => (v ? null : '不能为空'), { defaultValue: 'codex' }, print);
+    const consentLevel = await askValid(
+      prompter,
+      'claude 权限模式: auto = 直接读写文件和执行命令, 只有推 main / 动环境变量 / 升级依赖 / 删工作目录外的文件时弹审批卡; plan-only = 只出方案不动手',
+      (v) => (v === 'auto' || v === 'plan-only' ? null : '只能是 auto 或 plan-only'),
+      { defaultValue: 'auto' },
+      print,
+    ) as InitAnswers['consentLevel'];
+    const allowedRaw = await askValid(
+      prompter,
+      '允许使用机器人的人的 open_id, 逗号分隔 (不知道就先留空, 启动后私聊机器人发 /whoami 查到再填)',
+      (v) => {
+        try {
+          parseAllowedOpenIds(v);
+          return null;
+        } catch {
+          return 'open_id 以 ou_ 开头, 多个用逗号分隔';
+        }
+      },
+      {},
+      print,
+    );
+    const allowedOpenIds = parseAllowedOpenIds(allowedRaw);
 
     const found = {
       'claude-code': deps.commandExists(splitCommand(claudeCommand).head),
@@ -101,10 +130,13 @@ export async function runInit(opts: { botId?: string; force?: boolean }, deps: I
     const agentAllowed = available.length > 0 ? available : ['claude-code', 'codex'];
 
     mkdirSync(deps.configDir, { recursive: true, mode: 0o700 });
-    writeFileSync(target, renderBotEnv({ botId, appId, appSecret, defaultCwd, claudeCommand, codexCommand, agentAllowed }), { mode: 0o600 });
+    writeFileSync(target, renderBotEnv({ botId, appId, appSecret, defaultCwd, claudeCommand, codexCommand, agentAllowed, consentLevel, allowedOpenIds }), { mode: 0o600 });
     chmodSync(target, 0o600);
     print(`\n已写入 ${target.replace(homedir(), '~')} (权限 600).\n`);
     print(FEISHU_SETUP_CHECKLIST);
+    if (allowedOpenIds.length === 0) {
+      print('\n⚠️ 没有设置 WB_ALLOWED_OPEN_IDS: 任何能给机器人发消息的人都能在这台电脑上执行命令. 启动后私聊机器人发 /whoami, 把 open_id 填进配置文件再重启.');
+    }
     print(`\n下一步:\n  wb-bot doctor --bot ${botId}\n  wb-bot --bot ${botId}`);
     return 0;
   } catch (error) {

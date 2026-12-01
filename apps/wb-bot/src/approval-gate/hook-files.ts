@@ -291,6 +291,14 @@ function buildCodexConfig(wrapperScriptPath: string, sourceConfigRaw: string): s
   return `${base}\n\n[[hooks.PreToolUse]]\nmatcher = "*"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(wrapperScriptPath)}\ntimeout = 3605\nstatusMessage = "Checking approval gate"\n`;
 }
 
+/**
+ * Claude CLI args that load the approval hook. Never add `--bare`: it makes Claude Code skip
+ * hooks, which silently turns the whole approval gate off.
+ */
+export function claudeApprovalArgs(files: ApprovalHookFiles): string[] {
+  return ['--settings', files.claudeSettingsPath];
+}
+
 export function prepareApprovalHookFiles(options: {
   dataDir: string;
   hookScriptPath: string;

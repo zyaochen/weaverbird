@@ -4,6 +4,7 @@ import pinoRoll from 'pino-roll';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { botLogPath } from '../../../../packages/core/src/paths.js';
+import { attachLogFile } from './log-sink.js';
 
 export type CreateLoggerOptions = {
   dataDir: string;
@@ -60,5 +61,6 @@ export async function createLogger(opts: CreateLoggerOptions): Promise<LoggerHan
     ]),
   );
 
+  attachLogFile(prettyStream);
   return { logger, logFilePath };
 }

@@ -36,6 +36,8 @@ export interface BotConfig {
   codexCommand: string;
   consentLevel: 'normal' | 'relaxed' | 'auto' | 'plan-only';
   logLevel: 'fatal' | 'error' | 'warn' | 'info' | 'debug' | 'trace';
+  /** Other `WB_*` settings in the file (WB_ALLOWED_OPEN_IDS, WB_DATA_DIR, …), applied to process.env as-is. */
+  extraEnv: Record<string, string>;
 }
 
 /**
@@ -100,5 +102,6 @@ export function loadBotEnvFromFile(filePath: string): BotConfig {
     codexCommand: validated.WB_CODEX_COMMAND?.trim() || 'codex',
     consentLevel: normalizeBotConsentLevel(validated.WB_CLAUDE_CONSENT_LEVEL),
     logLevel: validated.LOG_LEVEL,
+    extraEnv: Object.fromEntries(Object.entries(parsed).filter(([key]) => key.startsWith('WB_') && !(key in BotConfigSchema.shape))),
   };
 }

@@ -13,7 +13,8 @@ import { sendAdminAlert } from './feishu/admin-alert.js';
 import { USAGE, parseArgs } from './cli/parse-args.js';
 import { runInitCommand } from './cli/init.js';
 import { runDoctorCommand } from './cli/doctor.js';
-import { MISSING_CREDENTIALS_HINT, lacksLarkCredentials } from './cli/preflight.js';
+import { runServiceCommand } from './cli/service.js';
+import { MISSING_CREDENTIALS_HINT, lacksLarkCredentials, nativeModuleHint } from './cli/preflight.js';
 import { assertValidBotId } from './security/bot-id-validator.js';
 import { resolveConfigDir, botEnvPath } from './config/config-paths.js';
 import { loadBotEnvFromFile } from './config/bot-env.js';
@@ -36,6 +37,10 @@ async function main(): Promise<void> {
   }
   if (cliArgs.command === 'doctor') {
     process.exit(await runDoctorCommand(assertValidBotId(cliArgs.botId ?? 'default', 'CLI --bot'), resolveConfigDir()));
+  }
+  if (cliArgs.command === 'service' && cliArgs.serviceAction) {
+    const botId = assertValidBotId(cliArgs.botId ?? 'default', 'CLI --bot');
+    process.exit(await runServiceCommand(cliArgs.serviceAction, botId, resolveConfigDir(), { dryRun: cliArgs.dryRun === true }));
   }
 
   const isMultiBot = cliArgs.botId !== undefined || process.env['WB_MODE'] === 'multi-bot';
@@ -63,6 +68,7 @@ async function main(): Promise<void> {
     process.env['WB_CODEX_COMMAND'] = botCfg.codexCommand;
     process.env['WB_CLAUDE_CONSENT_LEVEL'] = botCfg.consentLevel;
     process.env['LOG_LEVEL'] = botCfg.logLevel;
+    Object.assign(process.env, botCfg.extraEnv);
     process.env['WB_MODE'] = 'multi-bot';
   }
 
@@ -150,8 +156,11 @@ async function main(): Promise<void> {
 }
 
 void main().catch((error: unknown) => {
-  const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info' });
+  // stderr: a launchd / systemd service sends stdout to /dev/null and keeps stderr as its error log.
+  const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info' }, pino.destination(2));
   logger.error({ err: error }, '🔥 wb-bot failed');
+  const hint = nativeModuleHint(error);
+  if (hint) console.error(hint);
   // Best-effort fatal admin alert; readEnv() may itself have failed, so fall back to env or default
   const dataDir = resolveDataDir();
   const message = error instanceof Error ? error.message : String(error);

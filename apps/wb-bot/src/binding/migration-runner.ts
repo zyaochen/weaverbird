@@ -6,8 +6,9 @@ import { migration003 } from './migrations/003-inflight-card-agent-id-pk.js';
 import { migration004 } from './migrations/004-thread-alias-topic-key.js';
 import { migration005 } from './migrations/005-card-entity.js';
 import { migration006 } from './migrations/006-group-setting.js';
+import { migration007 } from './migrations/007-run-card.js';
 
-const ALL_MIGRATIONS: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006];
+const ALL_MIGRATIONS: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007];
 
 export const CURRENT_SCHEMA_VERSION = ALL_MIGRATIONS.length;
 

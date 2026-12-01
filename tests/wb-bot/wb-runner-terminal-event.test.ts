@@ -71,6 +71,15 @@ describe('D0 wb-runner terminal-event fallback', () => {
     expect(readFileSync(join(runDir, 'status'), 'utf8').trim()).toBe('error');
   });
 
+  it('puts the last stderr lines into the exit error so the card says why', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-runner-term-'));
+    roots.push(dir);
+    const spec = makeSpec(dir, 'run-stderr', ['-e', 'process.stderr.write("noise\\n\\x1b[31munable to pick selection: could not open a new TTY\\x1b[0m\\n"); process.exit(1)']);
+    await new WbRunner(dir, spec).start();
+    const last = readEvents(join(dir, 'runs', 'default', 'run-stderr')).at(-1)!;
+    expect(last['message']).toBe('child exited with code 1\nnoise\nunable to pick selection: could not open a new TTY');
+  });
+
   it('appends "stopped by user" error event when stop.signal triggers child termination', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wb-runner-term-'));
     roots.push(dir);

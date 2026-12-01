@@ -105,7 +105,7 @@ export function runApprovalHook(
 
   const toolName = payload.tool_name ?? '';
   const toolInput = payload.tool_input;
-  const match = matchApprovalGate(toolName, toolInput);
+  const match = matchApprovalGate(toolName, toolInput, { cwd: payload.cwd ?? process.cwd() });
   if (!match) {
     process.exit(0);
   }
@@ -139,9 +139,8 @@ export function runApprovalHook(
     match,
     allowedApproverOpenIds,
   });
+  // Left in pending_dispatch: the bot's sweep posts the card and marks it dispatched.
   writeApprovalAudit({ dataDir, request, phase: 'created' });
-  const dispatched = store.markDispatched(request.requestId, 'group_card');
-  writeApprovalAudit({ dataDir, request: dispatched, phase: 'dispatched' });
 
   if (options.skipWait) {
     return;

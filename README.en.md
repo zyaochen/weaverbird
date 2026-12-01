@@ -25,14 +25,16 @@ wb-bot doctor --bot default    # self-check
 wb-bot --bot default           # start; keep this terminal open
 ```
 
-`init` asks for the bot id, App ID, App Secret (not echoed), default working directory and the `claude` / `codex` commands, then writes a config file with mode 600. When everything passes, `doctor` prints:
+`init` asks for the bot id, App ID, App Secret (not echoed), default working directory, the `claude` / `codex` commands, the `claude` permission mode and who may use the bot, then writes a config file with mode 600. You can leave the last one empty the first time; the step below fills it in. `doctor` prints:
 
 ```text
 ✅ Node: v22.23.5
 ✅ 配置文件: /Users/me/.weaverbird/configs/.env.default
 ✅ 飞书凭证: 应用「my-bot」, bot open_id ou_…
+✅ 应用权限: 必需权限都已开通; 可选未开: 群里不 @ 也响应 (im:message.group_msg)
 ✅ agent claude-code: `claude` 可用
 ✅ agent codex: `codex` 可用
+⚠️ 使用名单: 没有设置 WB_ALLOWED_OPEN_IDS, 任何能给机器人发消息的人都能在这台电脑上执行命令; …
 ✅ 默认工作目录: /Users/me/code
 ✅ 数据目录: /Users/me/.weaverbird 可写, better-sqlite3 可用
 ```
@@ -49,12 +51,27 @@ Within a few seconds you get a run card. It shows the `Bash` tool while it runs,
 
 *The same card goes from running to finished: the process folds away, the result and next actions stay. `#6110a170` in the header is the run id and `00:12` the elapsed time; the footer shows this run's tokens (1.4k in / 136 out) and cost ($0.010). These values are examples.*
 
+Next, restrict the bot to yourself: send `/whoami` in the direct chat, put the open_id it replies with into the config file, and restart the bot.
+
+```bash
+echo 'WB_ALLOWED_OPEN_IDS=ou_your_open_id' >> ~/.weaverbird/configs/.env.default
+```
+
+Once it works, install it as a background service that starts at login, so you no longer need the terminal:
+
+```bash
+wb-bot service install --bot default    # launchd on macOS, systemd --user on Linux
+wb-bot service status --bot default
+```
+
+Reinstalling, restarting or uninstalling the service stops any task that is still running, so do it when the bot is idle.
+
 ## Create the Feishu app
 
 On the [Feishu Open Platform](https://open.feishu.cn/app):
 
 1. Create a custom app and enable the Bot capability.
-2. Under Permissions, add `im:message`, `im:message.group_at_msg` and `im:resource`.
+2. Under Permissions, add `im:message.p2p_msg:readonly` (receive direct messages), `im:message.group_at_msg:readonly` (receive group messages that @ the bot), `im:message:send_as_bot` (send messages as the bot) and `im:resource` (download images and files). `wb-bot doctor` checks that these are granted.
 3. Under Events & Callbacks, choose "receive events through a persistent connection" and subscribe to `im.message.receive_v1` and `card.action.trigger`.
 4. Under Availability, add only yourself or people you trust (see [Limitations](#limitations) for why).
 5. Publish a version. Every later change to permissions or events needs a new version to take effect.
@@ -67,6 +84,7 @@ The following are optional; without them only the listed feature is affected:
 | Respond in groups without an @ (`/require-mention off`) | scope `im:message.group_msg`, needs admin approval | Feishu only delivers messages that @ the bot |
 | Recall a message that is still queued | event `im.message.recalled_v1` | the recalled message is still processed after the current run |
 | @ the bot in a cloud-doc comment | event `drive.notice.comment_add_v1` and scope `drive:drive` | comments never arrive |
+| Sender names in forwarded chat bundles | scope `contact:user.base:readonly` | senders show as open_ids |
 
 ## What it does
 
@@ -76,7 +94,7 @@ The following are optional; without them only the listed feature is affected:
 
 *One question in a group gets one thread, and the thread is the session boundary.*
 
-**Continue or start over.** A session keeps its context by default. On the final card, Continue sends "继续" (continue), Retry resends the original message, and New session clears the context. Only the person who started the run can press these buttons.
+**Continue or start over.** A session keeps its context by default. On the final card, Continue sends "继续" (continue), Retry resends the original message, and New session clears the context. Only the person who started the run can press these buttons, and they keep working after the bot restarts.
 
 **Switch agent and directory.**
 
@@ -91,13 +109,13 @@ By default `/cwd` only accepts directories under `~/projects`, `~/code`, `~/work
 
 **Stop.** Press Stop on the card or send `/stop`. Messages sent while a run is going are queued and merged into the next run.
 
-**Get the outputs back.** Files created or changed in the working directory during the run (up to 20 MB each, at most 3) are listed on the final card. They are only uploaded when you press Send.
+**Get the outputs back.** Files created or changed in the working directory during the run (up to 20 MB each, at most 3) are listed on the final card, one per row. A file is only uploaded when you press the Send button next to it.
 
-**Approve risky actions.** When the agent is about to push to the main branch, change or read environment variables, or upgrade an external dependency, an approval card pops up in Feishu. Approve to continue; deny to end the run. If nobody answers, the three kinds are denied after 10, 30 and 60 minutes respectively.
+**Approve risky actions.** When the agent is about to push to the main branch, change or read environment variables, upgrade an external dependency, or delete files outside the working directory, an approval card pops up in Feishu. Approve to continue; deny to end the run. If nobody answers, the four kinds are denied after 10, 30, 60 and 10 minutes respectively.
 
 ![Approval card titled 'about to push to main', with the run, directory, command, time left, and Approve / Deny / Reassign buttons](docs/images/approval.en.svg)
 
-*The approval card only covers these three kinds of action; other commands run without asking, see [Limitations](#limitations).*
+*The approval card only covers these four kinds of action; other commands run without asking, see [Limitations](#limitations).*
 
 **Ask in cloud-doc comments.** @ the bot in a comment on a doc, docx or sheet, and the answer goes into the same comment thread.
 
@@ -106,6 +124,7 @@ Common commands:
 | Command | What it does |
 |---|---|
 | `/help` | list commands |
+| `/whoami` | your open_id, for `WB_ALLOWED_OPEN_IDS` |
 | `/list-agents` | available agents and their capabilities |
 | `/use <agent>` | switch the agent for this session |
 | `/cwd <path or alias>` | switch the working directory |
@@ -122,6 +141,7 @@ The config file is `~/.weaverbird/configs/.env.<bot id>`. `wb-bot init` writes i
 | Variable | Default | What it does |
 |---|---|---|
 | `LARK_APP_ID` / `LARK_APP_SECRET` | none | Feishu app credentials, required |
+| `WB_ALLOWED_OPEN_IDS` | none (no restriction) | open_ids of the people allowed to use the bot, comma-separated |
 | `WB_DEFAULT_CWD` | the directory the bot was started in, if `/cwd` allows it | working directory for sessions that have not set `/cwd` |
 | `WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND` | `claude` / `codex` | the command actually run; may include arguments, e.g. `claude --model sonnet` |
 | `AGENT_ALLOWED` | the agents `init` found | allowed agents, comma-separated |
@@ -135,12 +155,12 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 
 ## Limitations
 
-- **Anyone who can message the bot can use your computer.** wb-bot does not check who sent a message. Anyone who can DM the bot or @ it in a group can make the agent run commands on your machine. Limit the Feishu app's Availability to yourself or people you trust, and only add the bot to groups you trust.
-- **The agent does not ask before each step.** `WB_CLAUDE_CONSENT_LEVEL` defaults to `auto`, which runs `claude` with `bypassPermissions`: it reads and writes files and runs commands without stopping to ask. Only the three kinds of action above trigger an approval card. Set it to `plan-only` if you want plans without changes. `codex` runs through `codex exec` with whatever sandbox and approval settings your `codex` config has.
+- **Without `WB_ALLOWED_OPEN_IDS`, anyone who can message the bot can use your computer.** Once it is set, messages, button presses and doc-comment mentions from anyone else are ignored; until then, anyone who can DM the bot or @ it in a group can make the agent run commands on your machine. Also limit the Feishu app's Availability to yourself or people you trust.
+- **The agent does not ask before each step.** `WB_CLAUDE_CONSENT_LEVEL` defaults to `auto`, which runs `claude` with `bypassPermissions`: it reads and writes files and runs commands without stopping to ask. Only the four kinds of action above trigger an approval card, and they are matched on the command text: deletion is caught only for a plain `rm`, not `find -delete` or a delete inside a script. Set it to `plan-only` if you want plans without changes. `codex` runs through `codex exec` with whatever sandbox and approval settings your `codex` config has.
 - **The agent works on the computer the bot runs on.** If that computer sleeps or loses the network, the bot stops responding; it reconnects when the network is back.
-- **It does not daemonize.** Close the terminal and the bot stops. Use launchd, systemd or pm2 to start it at boot. The [`deploy/launchd`](deploy/launchd/com.weaverbird.wb-bot.plist) template is written for running from source; for an npm install, change the command to `wb-bot --bot <id>`.
+- **The background service is macOS and Linux only.** `wb-bot service install` creates a launchd agent or a systemd user unit that starts at login; on Linux, run `loginctl enable-linger $USER` if it should run while you are logged out. On Windows you need another supervisor.
 - **The native module is tied to the Node major version.** `better-sqlite3` is built for the Node you installed with; reinstall after switching Node majors.
-- **After a bot restart, buttons on old cards report that they have expired.** Send a new message instead.
+- **Buttons on old cards are kept for 7 days.** After that they report that they have expired; send a new message instead.
 - **This is a personal tool.** Config keys and commands may change between versions. End-to-end Feishu testing has been manual, on my own computer and Feishu tenant.
 
 ## Troubleshooting
@@ -150,8 +170,11 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 | The bot never responds | persistent connection not enabled, `im.message.receive_v1` not subscribed, changes not published as a new version, or you are outside the app's Availability | go through "Create the Feishu app" again and publish |
 | The card says `command not found` | `claude` / `codex` is not on the PATH of the shell that started the bot | run `claude --version` in that terminal; if you use a wrapper, check `WB_CLAUDE_COMMAND` |
 | The card says the model is not allowed (403 model not allowed), while `claude` works in your terminal | the bot's environment is passed to the agent; starting it from another Claude Code session or a shell with `ANTHROPIC_MODEL` set carries those model settings over | start the bot from a clean terminal, or put `--model` in `WB_CLAUDE_COMMAND` |
+| The card says `child exited with code 1`, followed by something like "could not open a TTY" | `WB_CLAUDE_COMMAND` is a wrapper that wants input (say, a model picker), and the bot has no terminal | pass everything on the command line, e.g. `WB_CLAUDE_COMMAND="my-claude --model <model>"` |
 | `NODE_MODULE_VERSION` mismatch on start | you switched Node major versions | reinstall with the current Node: `npm i -g @zyaochen/weaverbird` |
 | npm warned that install scripts were blocked, and `better_sqlite3.node` is missing at runtime | npm skipped the `better-sqlite3` install script | `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird` |
+| The bot replies that you are not on its list (你不在这个机器人的使用名单里) | `WB_ALLOWED_OPEN_IDS` is set and the sender is not in it | add the open_id from that reply to the config file and restart; for a service, run `wb-bot service install` again |
+| No response after installing the service | the service failed to start | check `wb-bot service status` and `~/.weaverbird/logs/<bot id>/service.err.log` |
 
 `wb-bot doctor --bot <id>` finds most config problems; for a running bot, send `/health` in Feishu.
 

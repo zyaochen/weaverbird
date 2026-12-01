@@ -22,10 +22,28 @@ npm run wb-bot:dev -- doctor --bot mybot   # 自检
 npm run wb-bot:dev -- --bot mybot          # 用这份配置启动
 ```
 
-- `init` 依次问 bot id、App ID、App Secret（不回显）、agent 默认工作目录、claude / codex 命令；会在 PATH 上探测两个命令，只把找得到的写进 `AGENT_ALLOWED`。文件权限 600；目标文件已存在时要加 `--force` 才覆盖。只能在交互式终端里运行。
-- `doctor` 逐项输出 ✅ / ⚠️ / ❌：Node ≥ 22、配置文件能通过校验、用 App ID / Secret 实际取一次 bot 信息、agent 命令在 PATH 上、默认工作目录合法、数据目录（默认 `~/.weaverbird`，`WB_DATA_DIR` 可改）可写且 better-sqlite3 可用。有 ❌ 时退出码为 1。
-- 权限和事件订阅没有接口可查，两个命令都只打印下面「飞书平台配置」的清单，需要你在开放平台上自己核对。
-- 配置目录默认 `~/.weaverbird/configs/`，可用 `WB_CONFIG_DIR` 改；不带 `--bot` 时仍读 `apps/wb-bot/.env` 和环境变量。
+- `init` 依次问 bot id、App ID、App Secret（不回显）、agent 默认工作目录、claude / codex 命令、claude 权限模式（`auto` / `plan-only`）、允许使用的人的 open_id（可留空）；会在 PATH 上探测两个命令，只把找得到的写进 `AGENT_ALLOWED`。文件权限 600；目标文件已存在时要加 `--force` 才覆盖。只能在交互式终端里运行。
+- `doctor` 逐项输出 ✅ / ⚠️ / ❌：Node ≥ 22、配置文件能通过校验、用 App ID / Secret 实际取一次 bot 信息、应用已开通的权限（读 `application/v6/scopes`，缺必需权限是 ❌，读不到是 ⚠️）、agent 命令在 PATH 上、默认工作目录合法、`WB_ALLOWED_OPEN_IDS`（没设是 ⚠️）、数据目录（默认 `~/.weaverbird`，`WB_DATA_DIR` 可改）可写且 better-sqlite3 可用（换过 Node 主版本时给出重装命令）。有 ❌ 时退出码为 1。
+- 事件订阅没有接口可查，两个命令都打印下面「飞书平台配置」的清单，需要你在开放平台上自己核对。
+- 配置目录默认 `~/.weaverbird/configs/`，可用 `WB_CONFIG_DIR` 改；不带 `--bot` 时仍读 `apps/wb-bot/.env` 和环境变量。配置文件里其他 `WB_*` 变量（如 `WB_ALLOWED_OPEN_IDS`、`WB_GROUP_REPLY_IN_THREAD`、`WB_DATA_DIR`）启动时原样生效。
+
+### 限制谁能用
+
+`WB_ALLOWED_OPEN_IDS` 填逗号分隔的 open_id。设了以后，名单外的人发消息、点卡片按钮、在云文档评论里 @bot 都不处理；发消息的人每 10 分钟最多收到一次提示，提示里带他自己的 open_id。不设时任何能给 bot 发消息的人都能让 agent 在这台电脑上执行命令，启动日志和 `doctor` 都会提醒。自己的 open_id 用 `/whoami` 查。
+
+### 装成后台服务
+
+```bash
+wb-bot service install --bot mybot     # macOS: ~/Library/LaunchAgents/com.weaverbird.wb-bot.mybot.plist
+wb-bot service status --bot mybot      # Linux: ~/.config/systemd/user/wb-bot-mybot.service
+wb-bot service uninstall --bot mybot
+```
+
+- 只支持编译后的版本（npm 安装，或 `npm run build` 之后从 `dist/` 运行）；源码运行用 `deploy/launchd` 模板。
+- 服务登录后自动启动、退出后自动拉起。只从当前 shell 带过去 `PATH`、`LANG`、`WB_CONFIG_DIR`、`WB_DATA_DIR`，`ANTHROPIC_*` 之类的模型设置不会带进去。
+- stdout 丢弃，stderr（启动失败的原因）写到 `<数据目录>/logs/<bot id>/service.err.log`；运行日志照旧在 `logs/<bot id>/` 下（按天轮转）。
+- 重新 `install`、重启或停掉服务时，bot 会先停掉正在跑的任务（卡片显示 `stopped by user`），挑没有任务在跑的时候做。
+- 改了 PATH 后重新 `install`；`--dry-run` 只打印将要写的文件。Linux 上想在没登录时也运行，执行 `loginctl enable-linger $USER`。
 
 ## 飞书平台配置 (6 步)
 
@@ -33,7 +51,7 @@ npm run wb-bot:dev -- --bot mybot          # 用这份配置启动
 2. 启用机器人能力并设置名称/头像。
 3. 在事件与回调里选择"长连接接收事件"。
 4. 订阅 `im.message.receive_v1` 和 `card.action.trigger`。
-5. 在权限管理里添加 `im:message`、`im:message.group_at_msg`、`im:resource`，然后发布版本。
+5. 在权限管理里添加 `im:message.p2p_msg:readonly`（收单聊消息）、`im:message.group_at_msg:readonly`（收群里 @ bot 的消息）、`im:message:send_as_bot`（以机器人身份发消息）、`im:resource`（下载图片和文件），然后发布版本。老应用里的 `im:message` 也算数。
 6. 运行 `npm run wb-bot:dev` 后，在飞书 DM 发 `/list-agents` 确认卡片能显示 agent 能力摘要。
 
 以下是可选项，缺了只影响对应功能，bot 照常工作：
@@ -45,6 +63,7 @@ npm run wb-bot:dev -- --bot mybot          # 用这份配置启动
 | `/require-mention off` 后不 @ 也响应 | 权限 `im:message.group_msg`（敏感权限，需管理员审批） | 飞书只推送 @bot 的消息，开关形同未关 |
 | 撤回排队中的消息 | 事件 `im.message.recalled_v1` | 撤回的消息仍会在上一轮结束后被处理 |
 | 云文档评论里 @bot | 事件 `drive.notice.comment_add_v1` + 权限 `drive:drive`，bot 需对文档有评论权限 | 收不到评论事件 |
+| 合并转发里显示发送人名字 | 权限 `contact:user.base:readonly` | 发送人显示为 open_id |
 
 ## 与飞书的交互
 
@@ -52,8 +71,9 @@ npm run wb-bot:dev -- --bot mybot          # 用这份配置启动
 - **回执**：开始处理的消息会被打上「敲键盘」表情，结束后撤掉；缺表情权限时只记日志。
 - **连发合并**：同一会话 600ms 内的连发合并成一次（`/` 开头的命令不等）。运行中再发的消息排队，卡片上显示排队数，本轮结束后合并成下一轮；点「停止」会一起丢掉排队消息。
 - **运行卡**：进行中显示最近的思考、最近 3 个工具调用和阶段/耗时；结束后思考与工具收进折叠面板，页脚显示 tokens 与费用（agent 上报了才有）。正文超过约 12000 字时，后面的部分以「续 k/N」卡接着发，不切断代码块。
-- **结束卡按钮**：「继续」「重试」「新会话」只有发起人能点。「继续」等于发一句 `继续`，「重试」重发原消息，「新会话」清掉这张卡所属 agent 的上下文。bot 重启后旧卡的按钮会提示失效。
-- **产物回传**：本轮在 cwd 里新写或改过的文件（≤20MB，最多 3 个）会列在结束卡上，点「发送」才上传，不会自动外发。
+- **结束卡按钮**：「继续」「重试」「新会话」只有发起人能点。「继续」等于发一句 `继续`，「重试」重发原消息，「新会话」清掉这张卡所属 agent 的上下文。按钮需要的上下文存在数据库里，bot 重启后旧卡照样能点，7 天后清理。
+- **产物回传**：本轮在 cwd 里新写或改过的文件（≤20MB，最多 3 个）会列在结束卡上，一行一个文件，点右边的「发送」才上传，不会自动外发。
+- **审批**：agent 准备往 main 推代码、读写环境变量、升级外部依赖、删除工作目录外的文件（`rm` 的目标在 cwd 外，含 `~`、`..`、cwd 本身和认不出的变量）时弹审批卡，超时分别是 10 / 30 / 60 / 10 分钟，超时按拒绝处理。
 - **话题回复**：群里 @bot 的消息，回复默认都挂在以这条消息为根的话题里，在话题里接着说仍是同一个会话；单聊不用话题。设 `WB_GROUP_REPLY_IN_THREAD=0` 后，只有话题里的消息和话题群里的消息才回进话题，普通群消息改为引用回复。
 - **云文档评论**：在 doc / docx / sheet / file 的评论里 @bot，评论线程（选中原文、之前的回复、问题）作为输入，答案以纯文本回在同一线程，整篇评论则另起一条评论。bot 不读写文档正文，agent 需要正文时自己用 lark-cli 等工具。没有停止按钮，单次最长 15 分钟。
 - **连接保活**：每 15s 检查一次长连接；从睡眠醒来先等一轮；连续 3 次未连上且能访问飞书时重建连接。`/health` 显示连接状态与最近重连时间。
@@ -87,6 +107,7 @@ WB_CLAUDE_COMMAND=claude-w WB_CODEX_COMMAND=codex-w npm run wb-bot:dev
 - `/use <agent>`
 - `/list-agents`
 - `/now`
+- `/whoami` — 显示你的 open_id，填 `WB_ALLOWED_OPEN_IDS` 用
 - `/reset-context`
 - `/stop`
 - `/follow` — 当前 thread 有 active run 时，完成后额外推一条通知
@@ -112,7 +133,7 @@ WB_CLAUDE_COMMAND=claude-w WB_CODEX_COMMAND=codex-w npm run wb-bot:dev
 
 ## 部署
 
-当前提供 `deploy/launchd/com.weaverbird.wb-bot.plist` 模板。
-使用前请先把其中的 `__NODE_BIN__` 和 `__WEAVERBIRD_ROOT__` 替换成你机器上的实际路径，然后再用 `launchctl` 加载。
+编译后的版本用 `wb-bot service install --bot <id>`（见上面「装成后台服务」）。
+源码运行用 `deploy/launchd/com.weaverbird.wb-bot.plist` 模板：先把其中的 `__NODE_BIN__` 和 `__WEAVERBIRD_ROOT__` 替换成你机器上的实际路径，然后再用 `launchctl` 加载。
 
 环境文件示例位于 `apps/wb-bot/.env.example`。

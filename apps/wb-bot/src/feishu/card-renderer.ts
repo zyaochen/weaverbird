@@ -196,14 +196,27 @@ export const SEND_ARTIFACT_ACTION = 'send_artifact';
 function artifactElements(state: StreamState): Array<Record<string, unknown>> {
   const artifacts = state.artifacts ?? [];
   if (artifacts.length === 0) return [];
+  // 一行一个文件: 文件名在左边可以折行, 右边是固定宽度的短按钮; 文件名写进按钮在手机上会被截成「发送 ...」.
   return [
-    { tag: 'markdown', content: `📎 本轮产物: ${artifacts.map((artifact) => `\`${artifact.label}\``).join(' ')}`, text_size: 'notation' },
-    buttonRow(artifacts.map((artifact, index) => ({
-      tag: 'button',
-      text: { tag: 'plain_text', content: `发送 ${artifact.label.split('/').pop()}` },
-      type: 'default',
-      behaviors: [{ type: 'callback', value: { action: SEND_ARTIFACT_ACTION, index } }],
-    }))),
+    { tag: 'markdown', content: '📎 本轮产物', text_size: 'notation' },
+    ...artifacts.map((artifact, index) => ({
+      tag: 'column_set',
+      columns: [
+        { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', content: `\`${artifact.label}\`` }] },
+        {
+          tag: 'column',
+          width: 'auto',
+          vertical_align: 'center',
+          elements: [{
+            tag: 'button',
+            text: { tag: 'plain_text', content: '发送' },
+            type: 'default',
+            size: 'small',
+            behaviors: [{ type: 'callback', value: { action: SEND_ARTIFACT_ACTION, index } }],
+          }],
+        },
+      ],
+    })),
   ];
 }
 

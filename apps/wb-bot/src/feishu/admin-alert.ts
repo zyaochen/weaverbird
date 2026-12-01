@@ -2,8 +2,9 @@ import { existsSync } from 'node:fs';
 import pino from 'pino';
 import { adminAlertsPath } from '../../../../packages/core/src/paths.js';
 import { appendNdjsonLine, listNdjsonSegments, readNdjsonSegments } from '../../../../packages/core/src/util/ndjson-rotation.js';
+import { logSink } from '../boot/log-sink.js';
 
-const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info' });
+const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info' }, logSink);
 
 export type AlertSeverity = 'warn' | 'error' | 'fatal';
 

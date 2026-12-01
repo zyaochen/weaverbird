@@ -1,7 +1,7 @@
 import { APPROVAL_REQUEST_STATUS, type ApprovalRequestRecord } from '../../packages/core/src/approval-gate/contracts.js';
 import { describe, expect, it } from 'vitest';
 import { renderApprovalCountdownText, renderApprovalRequestCard, renderApprovalResolvedCard } from '../../apps/wb-bot/src/approval-gate/cards.js';
-import { createCardApprovalNotifier } from '../../apps/wb-bot/src/approval-gate/notifier.js';
+import { approverNotifyChatId, createCardApprovalNotifier } from '../../apps/wb-bot/src/approval-gate/notifier.js';
 
 function makeRequest(overrides: Partial<ApprovalRequestRecord> = {}): ApprovalRequestRecord {
   return {
@@ -37,7 +37,7 @@ describe('approval-gate card rendering', () => {
     const card = renderApprovalRequestCard(makeRequest());
     const body = card['body'] as { elements: Array<{ tag: string; content?: string }> };
     const hasMention = body.elements.some((element) =>
-      element.tag === 'markdown' && (element.content ?? '').includes('<at user_id="ou-owner" />') && (element.content ?? '').includes('<at user_id="ou-admin" />'),
+      element.tag === 'markdown' && (element.content ?? '').includes('<at id="ou-owner"></at>') && (element.content ?? '').includes('<at id="ou-admin"></at>'),
     );
     expect(hasMention).toBe(true);
   });
@@ -51,14 +51,14 @@ describe('approval-gate card rendering', () => {
   it('M13-E: mention line gives the "why + next step" alongside the @ 列表', () => {
     const card = renderApprovalRequestCard(makeRequest());
     const body = card['body'] as { elements: Array<{ tag: string; content?: string }> };
-    const mentionLine = body.elements.find((element) => (element.content ?? '').includes('<at user_id="ou-owner" />'));
+    const mentionLine = body.elements.find((element) => (element.content ?? '').includes('<at id="ou-owner"></at>'));
     expect(mentionLine?.content).toContain('批准 = 放行这次 push · 拒绝 = 终止这个 run');
   });
 
   it('hides mention row when no approvers configured', () => {
     const card = renderApprovalRequestCard(makeRequest({ allowedApproverOpenIds: [] }));
     const body = card['body'] as { elements: Array<{ tag: string; content?: string }> };
-    const hasMention = body.elements.some((element) => (element.content ?? '').includes('<at user_id='));
+    const hasMention = body.elements.some((element) => (element.content ?? '').includes('<at id='));
     expect(hasMention).toBe(false);
   });
 
@@ -110,5 +110,22 @@ describe('approval-gate notifier', () => {
       resolveChatId: () => 'oc_home',
     });
     await expect(notifier.notifyApprovers(makeRequest())).rejects.toThrow('rate limited');
+  });
+
+  it('skips the extra ping when there is no chat to post in', async () => {
+    const sent: string[] = [];
+    const notifier = createCardApprovalNotifier({
+      sendCard: async (chatId) => { sent.push(chatId); },
+      cardFor: () => ({}),
+      resolveChatId: () => null,
+    });
+    await notifier.notifyApprovers(makeRequest());
+    expect(sent).toEqual([]);
+  });
+
+  it('pings the chat only when someone besides the requester may approve', () => {
+    expect(approverNotifyChatId(makeRequest({ threadId: 'chat:oc_home' }))).toBe('oc_home');
+    expect(approverNotifyChatId(makeRequest({ threadId: 'chat:oc_home', allowedApproverOpenIds: ['ou-owner'] }))).toBeNull();
+    expect(approverNotifyChatId(makeRequest({ threadId: 'root:om_topic' }))).toBeNull();
   });
 });
