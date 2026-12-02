@@ -12,9 +12,11 @@ type Scenario = {
   loadSession?: boolean;
   resume?: boolean;
   modes?: boolean;
+  /** Mode the session starts in (default `default`); `auto` is offered too. */
+  startMode?: string;
   authRequired?: boolean;
   /** Ask permission for this tool call during the prompt and report the outcome as text. */
-  permission?: { kind: acp.ToolKind; title: string; rawInput?: Record<string, unknown>; locations?: Array<{ path: string }> };
+  permission?: { kind: acp.ToolKind; title: string; rawInput?: Record<string, unknown>; locations?: Array<{ path: string }>; content?: string };
   stopReason?: acp.StopReason;
   /** Never finish the prompt on its own; only session/cancel ends it. */
   hang?: boolean;
@@ -26,7 +28,10 @@ const record = (method: string, params: unknown) => {
   if (logPath) appendFileSync(logPath, `${JSON.stringify({ method, params })}\n`);
 };
 
-const MODES = { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }] };
+const MODES = {
+  currentModeId: scenario.startMode ?? 'default',
+  availableModes: [{ id: 'default', name: 'Manual' }, { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }],
+};
 let nextSession = 1;
 const cancels = new Map<string, () => void>();
 
@@ -77,10 +82,11 @@ acp.agent({ name: 'fake-acp-agent' })
     await update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed', content: [{ type: 'content', content: text('notes body') }] });
     if (scenario.permission) {
       const { kind, title, rawInput, locations } = scenario.permission;
+      const content: acp.ToolCallContent[] | undefined = scenario.permission.content ? [{ type: 'content', content: text(scenario.permission.content) }] : undefined;
       await update({ sessionUpdate: 'tool_call', toolCallId: 't2', title, kind, status: 'pending', ...(rawInput ? { rawInput } : {}), ...(locations ? { locations } : {}) });
       const answer: acp.RequestPermissionResponse = await client.request(acp.methods.client.session.requestPermission, {
         sessionId,
-        toolCall: { toolCallId: 't2', title, kind, ...(rawInput ? { rawInput } : {}), ...(locations ? { locations } : {}) },
+        toolCall: { toolCallId: 't2', title, kind, ...(rawInput ? { rawInput } : {}), ...(locations ? { locations } : {}), ...(content ? { content } : {}) },
         options: [
           { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
           { optionId: 'always', name: 'Always allow', kind: 'allow_always' },

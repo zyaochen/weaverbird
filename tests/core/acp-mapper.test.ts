@@ -27,6 +27,22 @@ describe('AcpUpdateMapper', () => {
     expect(mapper.map({ sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'completed' })).toEqual([]);
   });
 
+  it('holds back a tool call announced without input until the input arrives', () => {
+    const mapper = new AcpUpdateMapper();
+    expect(mapper.map({ sessionUpdate: 'tool_call', toolCallId: 'c', title: 'Terminal', kind: 'execute', status: 'pending', rawInput: {} })).toEqual([]);
+    expect(mapper.map({ sessionUpdate: 'tool_call_update', toolCallId: 'c', title: 'touch a.txt', rawInput: { command: 'touch a.txt' } }))
+      .toEqual([{ type: 'tool_use', id: 'c', name: 'touch a.txt', input: { command: 'touch a.txt' } }]);
+    expect(mapper.map({ sessionUpdate: 'tool_call_update', toolCallId: 'c', rawInput: { command: 'touch a.txt', description: 'x' } })).toEqual([]);
+
+    expect(mapper.map({ sessionUpdate: 'tool_call', toolCallId: 'd', title: 'Terminal', kind: 'execute', status: 'pending' })).toEqual([]);
+    expect(mapper.flush({ toolCallId: 'd', title: 'Terminal', kind: 'execute' })).toEqual([{ type: 'tool_use', id: 'd', name: 'Terminal', input: {} }]);
+    expect(mapper.flush({ toolCallId: 'd' })).toEqual([]);
+
+    expect(mapper.map({ sessionUpdate: 'tool_call', toolCallId: 'e', title: 'Think', kind: 'think', status: 'pending' })).toEqual([]);
+    expect(mapper.map({ sessionUpdate: 'tool_call_update', toolCallId: 'e', status: 'completed', rawOutput: 'ok' }))
+      .toEqual([{ type: 'tool_use', id: 'e', name: 'Think', input: {} }, { type: 'tool_result', id: 'e', output: 'ok', isError: false }]);
+  });
+
   it('handles an update for a tool it never saw, and a tool that arrives already done', () => {
     const mapper = new AcpUpdateMapper();
     expect(mapper.map({ sessionUpdate: 'tool_call_update', toolCallId: 'b', kind: 'read', status: 'completed', rawOutput: 'body' }))

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { AcpConnection, AcpRpcError, METHOD_NOT_FOUND } from './acp-client.js';
-import { ACP_READ_ONLY_KINDS, AcpUpdateMapper, acpToolForApproval } from './acp-mapper.js';
+import { ACP_READ_ONLY_KINDS, AcpUpdateMapper, acpToolCallText, acpToolForApproval } from './acp-mapper.js';
 import type { AgentEvent } from './types.js';
 
 /**
@@ -46,6 +46,9 @@ export type AcpBridgeRun = {
 
 type SessionMode = { id: string; name?: string };
 
+/** How much of the agent's stderr is kept for the crash message. */
+const STDERR_TAIL_MAX = 2000;
+
 const STOP_REASON_TEXT: Record<string, string> = {
   max_tokens: 'agent 的回答超出了 token 上限, 这一轮停了',
   max_turn_requests: 'agent 这一轮的工具调用次数到了上限',
@@ -57,6 +60,17 @@ function planModeOf(modes: unknown): SessionMode | undefined {
   const state = asRecord(modes);
   const available = Array.isArray(state?.['availableModes']) ? state['availableModes'] as SessionMode[] : [];
   return available.find((mode) => /plan|read.?only/i.test(`${mode.id} ${mode.name ?? ''}`));
+}
+
+/**
+ * The agent's ask-before-acting mode (`default`, `ask` or `manual`). With an approval hook the
+ * bridge switches to it, because an agent only sends permission requests, and so only reaches
+ * the hook, in such a mode; in its own auto mode commands would run past the approval cards.
+ */
+function askModeOf(modes: unknown): SessionMode | undefined {
+  const state = asRecord(modes);
+  const available = Array.isArray(state?.['availableModes']) ? state['availableModes'] as SessionMode[] : [];
+  return available.find((mode) => /^(default|ask|manual)$/i.test(mode.id));
 }
 
 function describeFailure(error: unknown): string {
@@ -75,10 +89,18 @@ export function startAcpBridge(options: AcpBridgeOptions): AcpBridgeRun {
   let sessionId: string | undefined;
   let replaying = false;
   let cancelled = false;
+  /** Set when, in plan-only, the agent asked to leave plan mode and its plan became the answer. */
+  let planShown = false;
   const pendingPermissions = new Set<() => void>();
 
-  const child = spawn(options.command, options.args, { cwd, env: options.env ?? process.env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const child = spawn(options.command, options.args, { cwd, env: options.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'] });
   child.stdin.on('error', (error) => log(`agent stdin: ${error.message}`));
+  // The agent's stderr goes to ours as is; its tail explains a crash on the card.
+  let stderrTail = '';
+  child.stderr.on('data', (chunk: Buffer) => {
+    process.stderr.write(chunk);
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-STDERR_TAIL_MAX);
+  });
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
     child.once('close', (code, signal) => resolve({ code, signal }));
   });
@@ -89,10 +111,17 @@ export function startAcpBridge(options: AcpBridgeOptions): AcpBridgeRun {
     const toolCall = asRecord(request?.['toolCall']) ?? {};
     const choices = (Array.isArray(request?.['options']) ? request['options'] : []) as Array<{ optionId: string; kind?: string }>;
     if (cancelled) return cancelledOutcome;
+    for (const event of mapper.flush(toolCall)) emit(event);
     const kind = typeof toolCall['kind'] === 'string' ? toolCall['kind'] : undefined;
     let allow = true;
     if (planOnly) {
       allow = kind !== undefined && ACP_READ_ONLY_KINDS.has(kind);
+      // Asking to leave plan mode comes with the plan: show it as the answer and stay in plan mode.
+      const plan = kind === 'switch_mode' ? acpToolCallText(toolCall) : '';
+      if (plan) {
+        emit({ type: 'text', delta: `${plan}\n` });
+        planShown = true;
+      }
     } else if (options.approve) {
       const tool = acpToolForApproval(toolCall);
       if (tool) {
@@ -172,16 +201,17 @@ export function startAcpBridge(options: AcpBridgeOptions): AcpBridgeRun {
     try {
       const modes = await openSession();
       emit({ type: 'system', continuationToken: sessionId, cwd });
-      const planMode = planOnly ? planModeOf(modes) : undefined;
-      if (planMode && planMode.id !== asRecord(modes)?.['currentModeId']) {
-        await connection.request('session/set_mode', { sessionId, modeId: planMode.id })
-          .catch((error: unknown) => log(`set_mode ${planMode.id} failed: ${describeFailure(error)}`));
+      const mode = planOnly ? planModeOf(modes) : options.approve ? askModeOf(modes) : undefined;
+      if (mode && mode.id !== asRecord(modes)?.['currentModeId']) {
+        await connection.request('session/set_mode', { sessionId, modeId: mode.id })
+          .catch((error: unknown) => log(`set_mode ${mode.id} failed: ${describeFailure(error)}`));
       }
       if (cancelled) return 130;
       const response = asRecord(await connection.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: options.prompt }] }));
       if (cancelled) return 130;
       const stopReason = typeof response?.['stopReason'] === 'string' ? response['stopReason'] : 'end_turn';
-      if (stopReason === 'end_turn') {
+      // Some agents end the turn as cancelled once leaving plan mode is refused; the plan is the answer.
+      if (stopReason === 'end_turn' || (stopReason === 'cancelled' && planShown)) {
         emit({ type: 'done', continuationToken: sessionId });
         return 0;
       }
@@ -189,7 +219,10 @@ export function startAcpBridge(options: AcpBridgeOptions): AcpBridgeRun {
       return 1;
     } catch (error) {
       if (cancelled) return 130;
-      emit({ type: 'error', message: describeFailure(error), code: 'crashed', recoverable: false });
+      // Let the rest of a dying agent's stderr arrive.
+      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 500).unref())]);
+      const lastLine = stderrTail.trim().split('\n').at(-1)?.trim();
+      emit({ type: 'error', message: lastLine ? `${describeFailure(error)}: ${lastLine}` : describeFailure(error), code: 'crashed', recoverable: false });
       return 1;
     }
   };

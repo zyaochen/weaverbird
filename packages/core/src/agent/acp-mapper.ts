@@ -52,8 +52,22 @@ function toolName(update: JSONRecord): string {
   return readString(update['title']) ?? readString(update['kind']) ?? 'tool';
 }
 
-/** Per-session mapping state: which tool calls were announced and finished. */
+function hasInput(value: unknown): boolean {
+  const record = asRecord(value);
+  return record ? Object.keys(record).length > 0 : value !== undefined && value !== null;
+}
+
+/** Fields of a tool call that later updates may fill in. */
+const TOOL_CALL_FIELDS = ['title', 'kind', 'rawInput'] as const;
+
+/**
+ * Per-session mapping state. Some agents announce a tool call before its input is known (title
+ * "Terminal", rawInput {}) and fill it in with updates; such a call is held back until its input
+ * arrives, it starts running or finishes, or the agent asks permission for it (`flush`), so the
+ * card shows the command rather than an empty placeholder.
+ */
 export class AcpUpdateMapper {
+  private readonly held = new Map<string, JSONRecord>();
   private readonly announced = new Set<string>();
   private readonly finished = new Set<string>();
 
@@ -79,7 +93,7 @@ export class AcpUpdateMapper {
       }
       case 'tool_call':
       case 'tool_call_update':
-        return this.mapToolCall(record);
+        return this.mapToolCall(record, false);
       case 'usage_update': {
         const cost = asRecord(record['cost']);
         const amount = cost?.['amount'];
@@ -93,15 +107,28 @@ export class AcpUpdateMapper {
     }
   }
 
-  private mapToolCall(update: JSONRecord): AgentEvent[] {
+  /** Announces a held-back tool call now, e.g. when the agent asks permission for it. */
+  flush(toolCall: unknown): AgentEvent[] {
+    const record = asRecord(toolCall);
+    return record ? this.mapToolCall(record, true) : [];
+  }
+
+  private mapToolCall(update: JSONRecord, force: boolean): AgentEvent[] {
     const id = readString(update['toolCallId']);
     if (!id || this.finished.has(id)) return [];
     const events: AgentEvent[] = [];
-    if (!this.announced.has(id)) {
-      this.announced.add(id);
-      events.push({ type: 'tool_use', id, name: toolName(update), input: update['rawInput'] ?? {} });
-    }
     const status = readString(update['status']);
+    if (!this.announced.has(id)) {
+      const call: JSONRecord = { ...this.held.get(id) };
+      for (const field of TOOL_CALL_FIELDS) if (update[field] !== undefined) call[field] = update[field];
+      if (!force && !hasInput(call['rawInput']) && (status === undefined || status === 'pending')) {
+        this.held.set(id, call);
+        return [];
+      }
+      this.held.delete(id);
+      this.announced.add(id);
+      events.push({ type: 'tool_use', id, name: toolName(call), input: call['rawInput'] ?? {} });
+    }
     if (status === 'in_progress') {
       events.push({ type: 'tool_progress', id });
     } else if (status === 'completed' || status === 'failed') {
@@ -110,6 +137,18 @@ export class AcpUpdateMapper {
     }
     return events;
   }
+}
+
+/** Text content of a tool call (diffs and terminals left out), e.g. the plan of a switch_mode request. */
+export function acpToolCallText(toolCall: unknown): string {
+  const content = asRecord(toolCall)?.['content'];
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((item) => asRecord(item))
+    .filter((entry): entry is JSONRecord => entry?.['type'] === 'content')
+    .map((entry) => contentBlockText(entry['content']))
+    .filter(Boolean)
+    .join('\n');
 }
 
 /** ACP tool kinds that only look; plan-only runs allow these and nothing else. */

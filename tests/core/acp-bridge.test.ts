@@ -92,6 +92,26 @@ describe('ACP bridge against an SDK agent', () => {
     expect(events).toContainEqual({ type: 'tool_result', id: 't2', output: '{"outcome":"no"}', isError: true });
   });
 
+  it('switches an agent that starts in its own auto mode to its ask mode when there is an approval check', async () => {
+    await runBridge({ modes: true, startMode: 'auto' }, { consentLevel: 'auto', approve: async () => true });
+    expect(received().find((entry) => entry.method === 'session/set_mode')?.params).toEqual({ sessionId: 'sess-1', modeId: 'default' });
+    rmSync(logPath);
+    // Without an approval check there is nothing to ask, so the agent keeps its mode.
+    await runBridge({ modes: true, startMode: 'auto' }, { consentLevel: 'auto' });
+    expect(received().map((entry) => entry.method)).not.toContain('session/set_mode');
+  });
+
+  it('shows the plan when the agent asks to leave plan mode, and ends the turn normally', async () => {
+    const { code, events } = await runBridge(
+      { modes: true, stopReason: 'cancelled', permission: { kind: 'switch_mode', title: 'Approve Plan', content: '# Plan\n1. write a.ts' } },
+      { consentLevel: 'plan-only' },
+    );
+    expect(events).toContainEqual({ type: 'text', delta: '# Plan\n1. write a.ts\n' });
+    expect(events).toContainEqual({ type: 'text', delta: 'permission: no\n' });
+    expect(code).toBe(0);
+    expect(events.at(-1)).toEqual({ type: 'done', continuationToken: 'sess-1' });
+  });
+
   it('allows reads in plan-only', async () => {
     const { events } = await runBridge({ permission: { kind: 'read', title: 'Read x' } }, { consentLevel: 'plan-only' });
     expect(events).toContainEqual({ type: 'text', delta: 'permission: yes\n' });
@@ -113,6 +133,8 @@ describe('ACP bridge against an SDK agent', () => {
     );
     expect(asked).toEqual([{ toolName: 'Write', toolInput: { file_path: `${dir}/.env` }, cwd: dir }]);
     expect(allow.events).toContainEqual({ type: 'text', delta: 'permission: yes\n' });
+    // The edit was announced without input; it shows up on the card when permission is asked.
+    expect(allow.events).toContainEqual({ type: 'tool_use', id: 't2', name: 'Write .env', input: {} });
   });
 
   it('reports a stop reason other than end_turn as an error', async () => {
@@ -132,6 +154,16 @@ describe('ACP bridge against an SDK agent', () => {
     const run = startAcpBridge({ command: join(dir, 'no-such-agent'), args: [], cwd: dir, prompt: 'x', emit: (event) => events.push(event) });
     expect(await run.done).toBe(1);
     expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('ENOENT') });
+  });
+
+  it('puts the last line of a crashing agent\'s stderr into the error', async () => {
+    const agent = join(dir, 'broken-agent.sh');
+    writeFileSync(agent, '#!/bin/sh\necho "starting" >&2\necho "Error: error loading config: bad model" >&2\nexit 1\n');
+    chmodSync(agent, 0o755);
+    const events: AgentEvent[] = [];
+    const run = startAcpBridge({ command: agent, args: [], cwd: dir, prompt: 'x', emit: (event) => events.push(event) });
+    expect(await run.done).toBe(1);
+    expect(events.at(-1)).toMatchObject({ type: 'error', code: 'crashed', message: expect.stringMatching(/: Error: error loading config: bad model$/) });
   });
 
   it('cancels the turn without a terminal event', async () => {
