@@ -17,6 +17,7 @@ export * from './run-registry/index.js';
 export * from './calendar-hook/index.js';
 export * from './group-sync/index.js';
 export * from './periodic-tasks/index.js';
+export * from './cron/cron-expr.js';
 export * from './approval-gate/contracts.js';
 export * from './approval-gate/matcher.js';
 export * from './approval-gate/audit.js';
