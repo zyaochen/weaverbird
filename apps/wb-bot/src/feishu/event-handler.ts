@@ -16,7 +16,7 @@ import { createCaptainConcurrencyContainer } from '../../../../packages/core/src
 import { ConcurrencyQueueEntryStatus } from '../../../../packages/core/src/captain/concurrency-queue-store.js';
 import { enqueueOrSpawn } from '../../../../packages/core/src/captain/enqueue-or-spawn.js';
 import { isCaptainEnabled } from '../captain/captain-gate.js';
-import { BindingStore, type InflightCard } from '../binding/store.js';
+import { BindingStore, scheduledTaskThreadId, type InflightCard, type ScheduledTask } from '../binding/store.js';
 import type { TaskIndex } from '../binding/task-index.js';
 import { runCommand } from '../commands/router.js';
 import { resolveConsentLevel } from '../commands/mode.js';
@@ -357,6 +357,8 @@ export type FeishuClient = {
   isStreamingCard?(messageId: string): boolean;
   /** 上传本地文件 / 图片并回复到该消息下 (产物回传按钮) */
   sendLocalFile?(replyToMessageId: string, path: string): Promise<void>;
+  /** 往会话里发一条文字消息, 返回 message_id; 群里的回复挂进它的话题. 定时任务用. */
+  postMessage?(chatId: string, text: string, chatType: string | null): Promise<string>;
 };
 
 type RunCardOrigin = { sourceMessageId: string; userOpenId: string; threadId: string; agentId: string; cwd: string };
@@ -786,6 +788,8 @@ export class EventHandler {
     if (!event.rootId) return;
     const chatKey = toChatTopicKey(event.chatId);
     if (!chatKey || chatKey === event.threadId) return;
+    // Replies under a scheduled task's message stay in the task's session.
+    if (this.store.getThreadAliasTarget(this.botId, event.userOpenId, event.threadId)?.startsWith('cron:')) return;
     this.store.upsertThreadAlias(this.botId, event.userOpenId, event.threadId, chatKey);
   }
 
@@ -1033,6 +1037,9 @@ export class EventHandler {
           : undefined,
         muteRegistry: this.muteRegistry,
         defaultConsentLevel: this.claudeConsentLevel,
+        ...(event.chatId ? { chatId: event.chatId } : {}),
+        ...(event.chatType ? { chatType: event.chatType } : {}),
+        runScheduledTask: (task) => this.runScheduledTaskNow(task, event.chatId),
       });
       if (commandResult !== null) {
         await this.feishu.replyCard(event.messageId, renderCard({
@@ -1186,6 +1193,43 @@ export class EventHandler {
     // Use promptText (may be overridden by /agent) via modified event
     const effectiveEvent: MessageEvent = { ...event, ...inputExtras, text: promptText };
     await this.startAgentRun(effectiveEvent, agent, cwd, scopeKey, agentOverride !== null, forcedRunId);
+  }
+
+  /** A run of the task's scope is going, starting, or has queued messages. */
+  isScheduledTaskBusy(task: Pick<ScheduledTask, 'id' | 'ownerOpenId'>): boolean {
+    const prefix = `${task.ownerOpenId}:${scheduledTaskThreadId(task.id)}:`;
+    return [this.activeSessions, this.startingScopes, this.followUps].some((map) => [...map.keys()].some((key) => key.startsWith(prefix)));
+  }
+
+  /**
+   * Fires a /cron task: posts a message with the prompt in the task's chat, then runs the prompt
+   * in the task's own scope `cron:<id>` with the run card replying to that message. Replies to
+   * the message continue the task's session.
+   */
+  async runScheduledTask(task: ScheduledTask): Promise<void> {
+    if (!this.feishu.postMessage) throw new Error('feishu.postMessage unavailable on this surface');
+    const scope = scheduledTaskThreadId(task.id);
+    const header = await this.feishu.postMessage(task.chatId, `⏰ 定时任务 #${task.id} · ${task.schedule}\n${task.prompt}`, task.chatType);
+    this.store.upsertThreadAlias(this.botId, task.ownerOpenId, `root:${header}`, scope);
+    await this.handleMessage({
+      eventId: `cron:${task.id}:${header}`,
+      userOpenId: task.ownerOpenId,
+      threadId: scope,
+      messageId: header,
+      text: task.prompt,
+      chatId: task.chatId,
+      ...(task.chatType ? { chatType: task.chatType } : {}),
+    });
+  }
+
+  private async runScheduledTaskNow(task: ScheduledTask, fromChatId: string | undefined): Promise<string> {
+    if (!this.feishu.postMessage) return '⚠️ /cron run 在这里不可用';
+    if (this.isScheduledTaskBusy(task)) return `#${task.id} 上一轮还没跑完, 等它结束再试`;
+    this.runScheduledTask(task).catch((error: unknown) => {
+      logger.error({ taskId: task.id, error }, 'manual scheduled task run failed');
+    });
+    const where = task.chatId === fromChatId ? '' : ' (在它所在的对话里)';
+    return `已触发 #${task.id}: 马上会发一条「⏰ 定时任务 #${task.id}」消息${where}, 运行卡挂在它下面`;
   }
 
   private async startAgentRun(

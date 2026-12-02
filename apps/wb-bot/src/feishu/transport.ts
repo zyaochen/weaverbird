@@ -45,6 +45,7 @@ import { errorSerializers } from './log-redact.js';
 import { siblingEntry } from '../boot/entry-path.js';
 import { DenialThrottle, denialNotice, senderAllowlistFromEnv } from '../security/sender-allowlist.js';
 import { logSink } from '../boot/log-sink.js';
+import { CronScheduler } from '../cron/scheduler.js';
 
 /**
  * 决定 wb-runner main path. 用 `WB_RUNNER_MAIN` env override 显式指定 (e.g. e2e test 用 specific path).
@@ -590,6 +591,18 @@ export async function startTransport(
     async removeReaction(messageId, reactionId) {
       await client.im.v1.messageReaction.delete({ path: { message_id: messageId, reaction_id: reactionId } });
     },
+    async postMessage(chatId, text, chatType) {
+      const result = await client.im.v1.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: { receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text }) },
+      });
+      const messageId = result.data?.message_id;
+      if (!messageId) throw new Error('im.message.create returned no message_id');
+      if (await shouldReplyInThread({ chatType: chatType ?? undefined, chatId }, chatModes, groupThreadDefault)) {
+        threadedReplies.add(messageId);
+      }
+      return messageId;
+    },
     async sendDm(openId, text) {
       try {
         await client.im.v1.message.create({
@@ -668,6 +681,15 @@ export async function startTransport(
       });
     },
   });
+  const cronScheduler = new CronScheduler({
+    store,
+    botId: options.botId,
+    isBusy: (task) => handler.isScheduledTaskBusy(task),
+    isAllowed: (openId) => senders.allows(openId),
+    fire: (task) => handler.runScheduledTask(task),
+    logger,
+  });
+  cronScheduler.start();
   // 连发合并: 同一 user+thread 的消息在静默窗口内合并成一条 (WB_MESSAGE_DEBOUNCE_MS, 0 关闭).
   const debouncer = new InboundDebouncer(debounceMsFromEnv(), (event) => {
     handler.handleMessage(event).catch((err) => {
@@ -865,6 +887,7 @@ export async function startTransport(
       seenRunIds = new Set();
       calendarScheduler.stop();
       groupSyncScheduler.stop();
+      cronScheduler.stop();
       debouncer.flushAll();
       handler.dispose();
       keepalive.stop();

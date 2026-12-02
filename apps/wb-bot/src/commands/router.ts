@@ -1,6 +1,6 @@
 import type { AgentCapabilities, AgentRegistry } from '../../../../packages/core/src/index.js';
 import type { MetricsSnapshot } from '../../../../packages/core/src/captain/queue-metrics/contracts.js';
-import { BindingStore } from '../binding/store.js';
+import { BindingStore, type ScheduledTask } from '../binding/store.js';
 import { isCaptainEnabled } from '../captain/captain-gate.js';
 import { resolveCaptainContext } from '../captain/captain-context.js';
 import { renderListBotsCard } from '../captain/list-bots.js';
@@ -16,6 +16,7 @@ import { renderQueueMetrics } from './queue-metrics.js';
 import { handleMode } from './mode.js';
 import { handleResume } from './resume.js';
 import { handleNewSession, handleSessions, handleSwitchSession } from './sessions.js';
+import { handleCron } from './cron.js';
 import { handleWbSync } from './wb-sync.js';
 import { handleWbAudit } from './wb-audit.js';
 import { handleWbApproval } from './wb-approval.js';
@@ -39,6 +40,12 @@ export type CommandContext = {
   muteRegistry?: MuteRegistry;
   /** WB_CLAUDE_CONSENT_LEVEL; the ceiling for /mode. */
   defaultConsentLevel?: string;
+  /** The Feishu chat the command came from; /cron posts its runs there. */
+  chatId?: string;
+  chatType?: string;
+  /** Starts a scheduled task now (/cron run); returns the reply text. */
+  runScheduledTask?: (task: ScheduledTask) => Promise<string>;
+  now?: () => Date;
 };
 
 function summarizeCapabilities(caps: AgentCapabilities): string {
@@ -91,6 +98,7 @@ function renderHelp(ctx: CommandContext): string {
     '/new [名字] — 存档当前会话, 开一个新的',
     '/sessions — 列出存档的会话 (/sessions rm <名字> 删除)',
     '/switch <名字或序号> — 切回存档的会话',
+    '/cron add <时间> <内容> — 定时让 agent 做事 (/cron list · run · pause · resume · rm)',
     '/stop',
     '/follow — 标记当前 thread, 完成时通过新消息额外通知',
     '/help',
@@ -161,6 +169,9 @@ async function renderAgents(ctx: CommandContext): Promise<string> {
 export async function runCommand(input: string, ctx: CommandContext): Promise<string | null> {
   const trimmed = input.trimStart();
   if (!trimmed.startsWith('/')) return null;
+  // Before parseCommand: a prompt may contain an apostrophe, which it would read as a quote.
+  const cron = trimmed.match(/^\/cron(?:\s+([\s\S]*))?$/);
+  if (cron) return handleCron(cron[1] ?? '', ctx);
   const [command, ...args] = parseCommand(trimmed);
   if (!command) return null;
   if (command === '/list-agents' || command === '/agents') return renderAgents(ctx);
@@ -323,5 +334,5 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     ctx.setFollowFlag(ctx.threadId);
     return `⏰ /follow 已设置, 当前 thread (${sessions.length} 个 active run) 完成时将额外通知`;
   }
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /new /sessions /switch /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /status /logs /health /tasks /queue-metrics /list-bots /help`;
+  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /new /sessions /switch /cron /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /status /logs /health /tasks /queue-metrics /list-bots /help`;
 }
