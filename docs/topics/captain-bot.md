@@ -264,7 +264,7 @@ W2 阶段语义: 用户级 user-facing 不暴露 (`<botId>` 内部恒 'default')
   default (Captain) · agents=[claude-code, codex] · 在线 ✓
   claude            · agent=claude-code           · 在线 ✓
   codex             · agent=codex                 · 在线 ✓
-  mira              · agent=mira-cli              · 离线 ✗ (10min 前)
+  review            · agent=codex                 · 离线 ✗ (10min 前)
   ─────────────────────────────────────
 
 约束:
@@ -355,7 +355,7 @@ W2.5 only 加: bot=<id> 过滤 (本 spec 不再列在 W2 阶段语法):
   ─────────────────────────────────────
   ✅ 10:35 claude-code · ~/code/foo · 5min · done    (r-xyz)
   ⛔ 10:30 codex       · ~/code/bar · 2min · stopped (r-abc)
-  ❌ 10:25 mira-cli    · ~/ops      · 8min · error   (r-def)  ⚠️
+  ❌ 10:25 codex       · ~/ops      · 8min · error   (r-def)  ⚠️
   ✅ 10:18 claude-code · ~/code/foo · 3min · done    (r-ghi)
   ...
   ─────────────────────────────────────

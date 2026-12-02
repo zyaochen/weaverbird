@@ -26,7 +26,7 @@
 - 单 bot 内多 agent 并发 → `single-bot-concurrent-agents.md`
 - AgentEvent schema → `agent-adapter.md` §13
 - 部署步骤 (launchctl / plist 模板 / 飞书后台建应用) → `docs/guides/multi-bot-setup.md` (W2.5 同步产出)
-- mira-cli MiraAgent adapter 形态 → mira-cli 上线后另写
+- mira-cli MiraAgent adapter 形态 → mira-cli 已于 2026-12-02 废弃, 不再写
 
 ---
 

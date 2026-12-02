@@ -332,7 +332,7 @@ flowchart LR
 | `feishu-claude-code-bridge` | 单 claude 飞书 bridge | transport 形态对照 |
 | `feishu-codex-bridge` | 单 codex 飞书 bridge | transport 形态对照 |
 | `happyclaw` (W2 加) | Claude Code plugin + `~/.claude/settings.json` hooks | PreToolUse hook 桥接 consent (W3+ #PIVOT-1 候选) + plugin 系统对 F0 schema 调研影响 (新增 #31) |
-| `mira-cli` (W2 加) | 带工具集的 agent CLI + MCP elicitation | 同层 agent CLI (作为 `MiraAgent extends CLISubprocessAgent`); 不是 MCP server (§1.1 v4 已澄清) |
+| `mira-cli` (W2 加; 2026-12-02 废弃, 不再接入) | 带工具集的 agent CLI + MCP elicitation | 原计划作为同层 agent CLI (`MiraAgent extends CLISubprocessAgent`); 不是 MCP server (§1.1 v4 已澄清) |
 | `agentara` (W2 加) | 24/7 personal assistant (MagicCube), Bun + Hono + Drizzle + bunqueue + React | 同 niche 但反方向 (上移多 / 抽象高), 跨产品对照后启示见 #32-#34 |
 
 19. **CLI agent consent → IM consent 桥接缺口**（🔴 W1 真跑偏，**W2 必修**） —— claude-code / codex CLI 内部有自己的 consent 机制（跑 shell / 写文件时在 CLI tty 弹 "Allow? (y/n)"）。W1 飞书 transport 形态下，用户发完 prompt 就走开了，CLI 弹的 prompt 无人 approve → agent 在飞书里"看似 stuck"。当前 W1 实施侧 `ClaudeCodeAgent` / `CodexAgent` 都没把 CLI tty consent 桥成 `AgentEvent.consent_required`；§11.3 第 14 项 frozen 的 `consent_required` variant 此时正是为这条链路准备的，但 W1 close 仍未启用。后果：用户被迫预先设 `--consent-level relaxed`（降级安全姿态），否则飞书里死锁；这违反 `consentLevel` 5 档设计意图，且**取消了 Weaverbird 相对 Flux Island 灵动岛 consent UI 的核心产品价值**（飞书里也能 approve/deny 远端 CLI agent 的工具调用）。v0.3 候选两条路径：(a) 把 CLI tty 的"问询 prompt"标准化为 `AgentEvent.consent_required` 投放飞书 Consent Card，用户 approve/deny 通过 stdin 回传 CLI；(b) 显式声明"`consentLevel` 在 CLI 形态下需要 wrapper 预设，IM 形态不桥接 tty consent"——但 (b) 是放弃产品价值的退路，不应作为默认。

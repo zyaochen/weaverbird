@@ -205,7 +205,6 @@ wb-bot 内部 static metadata map:
   const AGENT_DISPLAY: Record<string, AgentDisplayMeta> = {
     'claude-code': { emoji: '🧠', supportsSubagent: true },
     'codex':       { emoji: '⚡', supportsSubagent: false },
-    'mira-cli':    { emoji: '🔧', supportsSubagent: false },
   };
 
 CardRenderer 渲染规则:
@@ -213,7 +212,6 @@ CardRenderer 渲染规则:
   header title = `${meta.emoji} ${adapter.displayName}` (2026-12 前带 ` · ${adapter.id}`)
   例: "🧠 Claude Code"
       "⚡ Codex"
-      "🔧 Mira"
       "🤖 Custom-Agent" (注册了 adapter 但未在 metadata map 内)
 ```
 
@@ -229,7 +227,6 @@ CardRenderer 渲染规则:
 内置 emoji:
   claude-code → 🧠 (大脑, 通用智能)
   codex       → ⚡ (高效, 代码强)
-  mira-cli    → 🔧 (工具型)
   未注册      → 🤖 (默认机器人 fallback)
 
 字符校验 (Phase 4 C3 sync, plan v1 §4.4 SC-12):
@@ -276,7 +273,7 @@ outcome A (claude-code, supportsSubagent: true) — 折叠 UI
 │ [STOP]                                  │
 └─────────────────────────────────────────┘
 
-outcome C (codex / mira-cli, supportsSubagent: false) — 平面 UI
+outcome C (codex, supportsSubagent: false) — 平面 UI
 
 ┌─────────────────────────────────────────┐
 │ ⚡ Codex · codex                         │
@@ -319,7 +316,7 @@ W2 plan v1 决议: 砍 v0.1 `/agent=<id>` 等号 alias, 改空格语法 `/agent 
   → prompt = "查 service-foo RCA"
 
 校验:
-  agent_id 不在 registered agents → 卡片错误文案 "未注册 agent: <id>; 已注册: claude-code / codex / mira-cli"
+  agent_id 不在 registered agents → 卡片错误文案 "未注册 agent: <id>; 已注册: claude-code / codex"
   agent_id 不通过正则 → 卡片错误文案 "agent id 必须是 [a-z][a-z0-9_-]{0,31}"
   prompt 为空 (只发 "/agent codex") → 卡片错误文案 "请在 /agent <id> 后面写要执行的指令"
 ```

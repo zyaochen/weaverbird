@@ -35,7 +35,7 @@
 
 - **Tier 化产品哲学**: Tier 1 单 bot 极致 (W2 主线) 是所有用户的下限, 企业 / 个人都友好 (单次飞书应用审批 / 开箱即用); Tier 2 多 bot 偏好满足 (W2.5 主线) 是审美 / 故障隔离增量, 不是替代. Tier 1 不依赖 Tier 2; Tier 2 是单 bot 的增量, default bot 升 Captain 而非被替代. 设计契约见 `docs/topics/single-bot-concurrent-agents.md` / `multi-bot-routing.md` / `captain-bot.md` / `process-supervision-bounds.md`.
 
-- **邻居工具关系**: `mira-cli` (未来接入) = 同层 agent CLI (跟 `claude-code` / `codex` 同级), 通过 `CLISubprocessAgent` 接入 (写 1 个 `MiraAgent` adapter), **不是 MCP server, 不是中间层**. `claude-code` Skills / Dynamic Workflows = agent 自身能力, 用户在 `~/.claude/skills/` 自管, weaverbird 透传不集成. `lark-cli` / 内部 API = 各 agent 自己通过 MCP / shell / 内置工具调用, weaverbird 不做内部 API 上移.
+- **邻居工具关系**: `mira-cli` (**2026-12-02 已废弃, 不再接入**; 原计划) = 同层 agent CLI (跟 `claude-code` / `codex` 同级), 通过 `CLISubprocessAgent` 接入 (写 1 个 `MiraAgent` adapter), **不是 MCP server, 不是中间层**. `claude-code` Skills / Dynamic Workflows = agent 自身能力, 用户在 `~/.claude/skills/` 自管, weaverbird 透传不集成. `lark-cli` / 内部 API = 各 agent 自己通过 MCP / shell / 内置工具调用, weaverbird 不做内部 API 上移.
 
 - **用户驱动交互原则**: 任何 agent → agent / bot → bot 信息流动必须有显式用户行为触发 (复制粘贴 / forward 按钮 / `SKILL.md` 触发 pipeline / dynamic workflow 关键词). 绝不允许 weaverbird 自动跨 agent 调度 / agent 自动转发 (M3 红线). 详见 W2 topic spec §10 边界声明.
 
@@ -83,7 +83,7 @@ W0 已实现的抽象（`AgentAdapter` / `AgentRun` / `AgentCapabilities` / 10 �
 > **当前主线 vs 战略叙述分层 (W2.5 收口明文 · 2026-06-03)**: 本节 §2.1–§5 描述的 **4 agent / APIAgent / dispatcher / T3 流水线** 是 Weaverbird 的**战略目标**, 不是当前主线兑现态. 当前主线 W2/W2.5 实际兑现:
 >
 > - **2 个 CLI agent**: `claude-code` · `codex` (走 `CLISubprocessAgent`)
-> - **0 个 APIAgent**: `mira` / `cursor-cli` / `APIAgent` 形态均**未实现**, 是 W3+ spec
+> - **0 个 APIAgent**: `mira` / `cursor-cli` / `APIAgent` 形态均**未实现**, 是 W3+ spec; 其中 `mira` / `mira-cli` 已于 2026-12-02 废弃, 不再接入
 > - **0 个 dispatcher**: T4 路由 dispatcher 是**未实现**, 是 W3+ spec
 > - **0 条流水线**: T3 流水线 / T2 多视角并行 / agent 间 @ 均**未实现**, 是 W3+ / TOPIC-C spec
 >

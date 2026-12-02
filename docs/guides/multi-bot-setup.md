@@ -16,7 +16,7 @@
 | 问题 | 决断 | 默认 |
 |---|---|---|
 | 单 bot 够不够 | 够 → 走 `README.md` §2 W1 路径, **不需要本文档** | 不够 (e.g. 想同群 `@claude` `@codex` 各走不同 agent), 才走本文档 |
-| bot 数量 | 推荐 2-4 bot · `default` (Captain, 必有) + `claude` / `codex` / `mira` (按需) | 2 bot |
+| bot 数量 | 推荐 2-4 bot · `default` (Captain, 必有) + `claude` / `codex` (按需) | 2 bot |
 | 飞书 app 数量 | 与 bot 数量 1:1 · 每 bot 1 个独立飞书 app | 2 app |
 | 启动方式 | launchctl (生产, 本文档默认) 或 foreground `node` (smoke / dev) | launchctl |
 | Captain enable | `default` bot 自动升 Captain · `WB_DISABLE_CAPTAIN=true` 可关 | enable |

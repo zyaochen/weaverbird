@@ -373,7 +373,6 @@ describe('Block C: concurrent agents', () => {
     it('returns correct emoji for registered agents', () => {
       expect(getAgentDisplay('claude-code').emoji).toBe('🧠');
       expect(getAgentDisplay('codex').emoji).toBe('⚡');
-      expect(getAgentDisplay('mira-cli').emoji).toBe('🔧');
     });
 
     it('returns fallback for unknown agents', () => {

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Logger } from 'pino';
+import { defaultAgentAvatar } from './agent-avatars.js';
 
 /** Formats im.v1.image.create accepts that make sense for a logo. */
 const ICON_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp'];
@@ -32,10 +33,10 @@ function readCache(path: string): Record<string, string> {
 }
 
 /**
- * Uploads the logo of each agent found in `dir` and returns agentId → image_key for the card
- * header icon. An image_key only works for the app that uploaded it, so the cache in `dataDir`
- * is keyed by app id and file hash, and a changed logo is uploaded again. A missing, oversized
- * or failed logo is skipped and that agent keeps its emoji.
+ * Uploads each agent's header icon (its logo in `dir`, else the built-in avatar) and returns
+ * agentId → image_key. An image_key only works for the app that uploaded it, so the cache in
+ * `dataDir` is keyed by app id and image hash, and a changed image is uploaded again. An agent
+ * with no image, or whose logo is oversized or fails to upload, keeps its emoji.
  */
 export async function loadAgentIcons(opts: {
   dir: string;
@@ -46,15 +47,14 @@ export async function loadAgentIcons(opts: {
   logger: Pick<Logger, 'info' | 'warn'>;
 }): Promise<Record<string, string>> {
   const { dir, agentIds, appId, dataDir, upload, logger } = opts;
-  if (!existsSync(dir)) return {};
   const cachePath = join(dataDir, CACHE_FILE);
   const cache = readCache(cachePath);
   const icons: Record<string, string> = {};
   let cacheChanged = false;
   for (const agentId of agentIds) {
-    const path = findAgentIconFile(dir, agentId);
-    if (!path) continue;
-    const content = readFileSync(path);
+    const path = findAgentIconFile(dir, agentId) ?? 'built-in';
+    const content = path === 'built-in' ? defaultAgentAvatar(agentId) : readFileSync(path);
+    if (!content) continue;
     if (content.length > ICON_MAX_BYTES) {
       logger.warn({ agentId, path, bytes: content.length }, 'agent icon is larger than 1 MB, keeping the emoji');
       continue;

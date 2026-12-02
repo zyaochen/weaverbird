@@ -89,9 +89,9 @@ wb-bot service uninstall --bot mybot
 | `WB_CARD_SHOW_THINKING` | 开 | `0` 不在卡片上显示思考内容 |
 | `WB_DOC_COMMENTS` | 开 | `0` 不处理云文档评论事件 |
 | `WB_GROUP_REPLY_IN_THREAD` | 开 | `0` 普通群消息改为引用回复，只有话题里的消息和话题群消息回进话题 |
-| `WB_AGENT_ICON_DIR` | `<配置目录>/icons` | 卡片标题的 agent 图标目录，见下 |
+| `WB_AGENT_ICON_DIR` | `<配置目录>/icons` | 自定义卡片标题图标的目录，见下 |
 
-**卡片标题图标**：在图标目录放 `<agentId>.png`（也认 `.jpg` / `.jpeg` / `.webp`，不超过 1 MB），例如 `claude-code.png`、`codex.png`，bot 启动时上传到飞书，运行卡标题前的 emoji 换成这张图。图片不随仓库分发，自己准备；没有图或上传失败时仍用 emoji。上传结果按应用和文件内容缓存在数据目录的 `agent-icons.json`，换图后重启即重新上传。
+**卡片标题图标**：运行卡标题前默认是内置的像素织布鸟头像，claude-code 橙色、codex 绿色（其他 agent 仍用 emoji），bot 启动时上传到飞书（需要权限 `im:resource`，上传失败时退回 emoji）。想换成自己的图，在图标目录放 `<agentId>.png`（也认 `.jpg` / `.jpeg` / `.webp`，不超过 1 MB），例如 `claude-code.png`。上传结果按应用和图片内容缓存在数据目录的 `agent-icons.json`，换图后重启即重新上传。
 
 ## 运行
 

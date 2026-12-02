@@ -6,7 +6,6 @@ export type AgentDisplayMeta = {
 export const AGENT_DISPLAY: Record<string, AgentDisplayMeta> = {
   'claude-code': { emoji: '🧠', supportsSubagent: true },
   'codex': { emoji: '⚡', supportsSubagent: false },
-  'mira-cli': { emoji: '🔧', supportsSubagent: false },
 };
 
 const FALLBACK: AgentDisplayMeta = { emoji: '🤖', supportsSubagent: false };

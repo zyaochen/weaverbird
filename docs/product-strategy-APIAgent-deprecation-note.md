@@ -5,7 +5,7 @@
 ## 1. 撤回结论
 
 - **APIAgent / 4-agent / dispatcher 多智能体叙事**自 W3 起**正式撤回**(PRD §6.2)。
-- 实际形态:**CLI-First 单机控制面**,`cc / codex / mira-cli` 为**三个同级 CLI agent**,无 APIAgent 这一层。
+- 实际形态:**CLI-First 单机控制面**,`cc / codex` 为同级 CLI agent,无 APIAgent 这一层。`mira-cli` 原计划作为第三个同级 agent,2026-12-02 废弃,不再接入。
 - **Mira 是 Agent 之一,非 owner**(PRD §6.3)。owner 是人(飞书群里的你),Mira 与 cc/codex 平级受派。
 
 ## 2. 被取代的表述(docs/product-strategy.md)
