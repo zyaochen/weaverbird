@@ -148,8 +148,17 @@ At minimum, check whether these also need updates:
 
 Mainline entrypoints, boundaries, contract semantics, and verification rules must not drift between code and docs.
 
+Docs specific to this repo:
+
+- `README.md` / `README.en.md` are hand-written user manuals; change both together when behavior changes.
+- README figures are generated: edit `docs/images/gen.py` and run `python3 docs/images/gen.py`. It reads the header avatar from `apps/wb-bot/src/feishu/agent-avatars.ts`.
+
+## Releases
+
+- This GitHub repo is the only upstream; there is no other source to sync from.
+- Bump `version` in `package.json`, add a `CHANGELOG.md` entry, push to `main` and wait for CI to pass, then push a `v<version>` tag. `.github/workflows/release.yml` publishes `@zyaochen/weaverbird` to npm.
+
 ## Hooks and harness
 
-- Project-level Claude hooks live in `.claude/settings.json`
-- Current `TaskCompleted` and `Stop` hooks call `scripts/claude_lark_notify_hook.py`
+- The repo ships no project-level Claude hooks. `scripts/claude_lark_notify_hook.py` is an optional `TaskCompleted` / `Stop` hook you can wire up in your own `.claude/settings.json`
 - Do not casually change harness, hook, or notification behavior unless the task explicitly requires it

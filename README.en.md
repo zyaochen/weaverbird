@@ -28,18 +28,25 @@ wb-bot --bot default           # start; keep this terminal open
 `init` asks for the bot id, App ID, App Secret (not echoed), default working directory, the `claude` / `codex` commands, the `claude` permission mode and who may use the bot, then writes a config file with mode 600. You can leave the last one empty the first time; the step below fills it in. `doctor` prints:
 
 ```text
-✅ Node: v22.23.5
-✅ 配置文件: /Users/me/.weaverbird/configs/.env.default
-✅ 飞书凭证: 应用「my-bot」, bot open_id ou_…
-✅ 应用权限: 必需权限都已开通; 可选未开: 群里不 @ 也响应 (im:message.group_msg)
-✅ agent claude-code: `claude` 可用
-✅ agent codex: `codex` 可用
-⚠️ 使用名单: 没有设置 WB_ALLOWED_OPEN_IDS, 任何能给机器人发消息的人都能在这台电脑上执行命令; …
-✅ 默认工作目录: /Users/me/code
-✅ 数据目录: /Users/me/.weaverbird 可写, better-sqlite3 可用
+wb-bot doctor · bot default
+
+✅ Node               v22.23.5
+✅ 配置文件           /Users/me/.weaverbird/configs/.env.default
+✅ 飞书凭证           应用「my-bot」, bot open_id ou_…
+✅ 应用权限           必需权限都已开通
+                      可选未开 1 项:
+                      · 群里不 @ 也响应 (im:message.group_msg)
+✅ agent claude-code  `claude` 可用
+✅ agent codex        `codex` 可用
+⚠️ 使用名单           没有设置 WB_ALLOWED_OPEN_IDS, 任何能给机器人发消息的人都能在这台电脑上执行命令
+                      私聊机器人发 /whoami 拿到 open_id 后填进配置文件
+✅ 默认工作目录       /Users/me/code
+✅ 数据目录           /Users/me/.weaverbird 可写, better-sqlite3 可用
+
+共 9 项: 8 通过 · 1 提醒 · 0 失败
 ```
 
-(The CLI output is in Chinese.) Once it is running, open a direct chat with the bot in Feishu and send:
+(The CLI output is in Chinese.) The last line counts passed / warning / failed checks. When something fails, it tells you to fix the ❌ items first, and if the app permissions are incomplete it also prints a checklist for the Feishu console. Once it is running, open a direct chat with the bot in Feishu and send:
 
 ```text
 Create hello.txt in the current directory containing hello, then cat it
@@ -49,7 +56,9 @@ Within a few seconds you get a run card. It shows the `Bash` tool while it runs,
 
 ![Left: a running card with reasoning, the Bash tool and the queue count. Right: the finished card with output, usage, the changed file and three buttons](docs/images/run-card.en.svg)
 
-*The same card goes from running to finished: the process folds away, the result and next actions stay. `#6110a170` in the header is the run id and `00:12` the elapsed time; the footer shows this run's tokens (1.4k in / 136 out) and cost ($0.010). These values are examples.*
+*The same card goes from running to finished: the process folds away, the result and next actions stay. The header shows the status, the run id `#6110a170`, the elapsed time `00:12` and the working directory, and its colour follows the status: blue while running, green when done, red on error, grey when stopped. The footer line shows the model, whether this run continued the previous conversation, the tokens (1.4k in / 136 out) and the cost ($0.010). These values are examples.*
+
+The pixel weaverbird in the header is a built-in avatar, orange for claude-code and green for codex. The bot uploads it to Feishu at startup, so you don't need to supply any image. When a run fails, the card first says what happened in one line (for example 「agent 进程异常退出 (退出码 1)」, "the agent process exited with code 1") and keeps the raw output under 「📄 详细输出」 (details).
 
 Next, restrict the bot to yourself: send `/whoami` in the direct chat, put the open_id it replies with into the config file, and restart the bot.
 
@@ -94,7 +103,17 @@ The following are optional; without them only the listed feature is affected:
 
 *One question in a group gets one thread, and the thread is the session boundary.*
 
-**Continue or start over.** A session keeps its context by default. On the final card, Continue sends "继续" (continue), Retry resends the original message, and New session clears the context. Only the person who started the run can press these buttons, and they keep working after the bot restarts.
+**Continue or start over.** A session keeps its context by default. On the final card, Continue sends "继续" (continue), Retry resends the original message, and New session archives the current session and starts a fresh one. Only the person who started the run can press these buttons, and they keep working after the bot restarts.
+
+**Keep several sessions in one conversation.** `/new refactor` archives the current session and starts a new one named "refactor"; `/sessions` lists the archive; `/switch 1` or `/switch <name>` brings one back, together with the working directory it used. Each conversation keeps up to 20; saving more drops the oldest. You can't start or switch sessions while a task is running.
+
+```text
+/new refactor
+/sessions
+/switch 1
+```
+
+**Plan first, change later.** Send `/mode plan` in a conversation and `claude` only reads code and proposes a plan there, without changing files; `/mode default` goes back. `/mode` can only be more careful than `WB_CLAUDE_CONSENT_LEVEL` in the config, never looser, and only affects `claude`.
 
 **Switch agent and directory.**
 
@@ -129,7 +148,11 @@ Common commands:
 | `/use <agent>` | switch the agent for this session |
 | `/cwd <path or alias>` | switch the working directory |
 | `/stop` | stop the task running in this session |
-| `/reset-context` | clear this session's context |
+| `/reset-context` | clear this session's context (without archiving it) |
+| `/mode [plan\|auto\|default]` | in this conversation, should `claude` only plan or also make changes |
+| `/new [name]` | archive the current session and start a new one |
+| `/sessions` | list archived sessions; `/sessions rm <name>` deletes one |
+| `/switch <name or number>` | go back to an archived session |
 | `/status` | tasks that are running |
 | `/tasks [N]` | recent tasks |
 | `/health` | connection, database and other status |
@@ -149,6 +172,8 @@ The config file is `~/.weaverbird/configs/.env.<bot id>`. `wb-bot init` writes i
 | `WB_GROUP_REPLY_IN_THREAD` | on | `0` makes plain group messages get a quoted reply instead of a thread |
 | `WB_DATA_DIR` | `~/.weaverbird` | where the database, logs and attachment cache live |
 
+To replace the weaverbird in the card header with your own image, put `claude-code.png` and `codex.png` (`.jpg` / `.webp` also work, up to 1 MB) in `~/.weaverbird/configs/icons/` and restart the bot.
+
 The full list is in [`apps/wb-bot/README.md`](apps/wb-bot/README.md) and [`apps/wb-bot/.env.example`](apps/wb-bot/.env.example).
 
 To run several bots on one computer (say one on `claude` and one on `codex`), use `wb-bot-multi`; see [`docs/guides/multi-bot-setup.md`](docs/guides/multi-bot-setup.md). To debug an agent in the terminal without Feishu, use `wb-cli`; see [`docs/guides/cli-debugging.md`](docs/guides/cli-debugging.md).
@@ -156,7 +181,7 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 ## Limitations
 
 - **Without `WB_ALLOWED_OPEN_IDS`, anyone who can message the bot can use your computer.** Once it is set, messages, button presses and doc-comment mentions from anyone else are ignored; until then, anyone who can DM the bot or @ it in a group can make the agent run commands on your machine. Also limit the Feishu app's Availability to yourself or people you trust.
-- **The agent does not ask before each step.** `WB_CLAUDE_CONSENT_LEVEL` defaults to `auto`, which runs `claude` with `bypassPermissions`: it reads and writes files and runs commands without stopping to ask. Only the four kinds of action above trigger an approval card, and they are matched on the command text: deletion is caught only for a plain `rm`, not `find -delete` or a delete inside a script. Set it to `plan-only` if you want plans without changes. `codex` runs through `codex exec` with whatever sandbox and approval settings your `codex` config has.
+- **The agent does not ask before each step.** `WB_CLAUDE_CONSENT_LEVEL` defaults to `auto`, which runs `claude` with `bypassPermissions`: it reads and writes files and runs commands without stopping to ask. Only the four kinds of action above trigger an approval card, and they are matched on the command text: deletion is caught only for a plain `rm`, not `find -delete` or a delete inside a script. Set it to `plan-only` if you want plans without changes, or send `/mode plan` in a single conversation. `codex` runs through `codex exec` with whatever sandbox and approval settings your `codex` config has.
 - **The agent works on the computer the bot runs on.** If that computer sleeps or loses the network, the bot stops responding; it reconnects when the network is back.
 - **The background service is macOS and Linux only.** `wb-bot service install` creates a launchd agent or a systemd user unit that starts at login; on Linux, run `loginctl enable-linger $USER` if it should run while you are logged out. On Windows you need another supervisor.
 - **The native module is tied to the Node major version.** `better-sqlite3` is built for the Node you installed with; reinstall after switching Node majors.
@@ -168,9 +193,9 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 | Symptom | Cause | What to do |
 |---|---|---|
 | The bot never responds | persistent connection not enabled, `im.message.receive_v1` not subscribed, changes not published as a new version, or you are outside the app's Availability | go through "Create the Feishu app" again and publish |
-| The card says `command not found` | `claude` / `codex` is not on the PATH of the shell that started the bot | run `claude --version` in that terminal; if you use a wrapper, check `WB_CLAUDE_COMMAND` |
+| The card says 「agent 命令没能启动」 (the agent command did not start) or `command not found` | `claude` / `codex` is not on the PATH of the shell that started the bot | run `claude --version` in that terminal; if you use a wrapper, check `WB_CLAUDE_COMMAND` |
 | The card says the model is not allowed (403 model not allowed), while `claude` works in your terminal | the bot's environment is passed to the agent; starting it from another Claude Code session or a shell with `ANTHROPIC_MODEL` set carries those model settings over | start the bot from a clean terminal, or put `--model` in `WB_CLAUDE_COMMAND` |
-| The card says `child exited with code 1`, followed by something like "could not open a TTY" | `WB_CLAUDE_COMMAND` is a wrapper that wants input (say, a model picker), and the bot has no terminal | pass everything on the command line, e.g. `WB_CLAUDE_COMMAND="my-claude --model <model>"` |
+| The card says 「agent 进程异常退出 (退出码 1)」 (exited with code 1), and 「详细输出」 (details) shows something like "could not open a TTY" | `WB_CLAUDE_COMMAND` is a wrapper that wants input (say, a model picker), and the bot has no terminal | pass everything on the command line, e.g. `WB_CLAUDE_COMMAND="my-claude --model <model>"` |
 | `NODE_MODULE_VERSION` mismatch on start | you switched Node major versions | reinstall with the current Node: `npm i -g @zyaochen/weaverbird` |
 | npm warned that install scripts were blocked, and `better_sqlite3.node` is missing at runtime | npm skipped the `better-sqlite3` install script | `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird` |
 | The bot replies that you are not on its list (你不在这个机器人的使用名单里) | `WB_ALLOWED_OPEN_IDS` is set and the sender is not in it | add the open_id from that reply to the config file and restart; for a service, run `wb-bot service install` again |
