@@ -31,9 +31,9 @@ const LARK = { LARK_APP_ID: 'cli_test', LARK_APP_SECRET: 'secret' };
 
 describe('WB_ACP_AGENTS', () => {
   it('is parsed by readEnv and registered next to the built-in agents', () => {
-    const env = readEnv({ ...LARK, WB_ACP_AGENTS: 'gemini=gemini --experimental-acp; open-code=/opt/bin/opencode acp' });
+    const env = readEnv({ ...LARK, WB_ACP_AGENTS: 'gemini=gemini --acp; open-code=/opt/bin/opencode acp' });
     expect(env.acpAgents).toEqual([
-      { id: 'gemini', command: 'gemini', args: ['--experimental-acp'] },
+      { id: 'gemini', command: 'gemini', args: ['--acp'] },
       { id: 'open-code', command: '/opt/bin/opencode', args: ['acp'] },
     ]);
     const registry = createBotAgentRegistry({ dataDir: tempDir('wb-acp-reg-'), claudeCommand: 'claude', codexCommand: 'codex', acpAgents: env.acpAgents });
@@ -68,9 +68,9 @@ describe('doctor', () => {
     };
     const write = (acp: string) => writeFileSync(join(configDir, '.env.default'), `BOT_ID=default\nLARK_APP_ID=cli_1\nLARK_APP_SECRET=s\nWB_DEFAULT_CWD=${configDir}\nWB_ACP_AGENTS=${acp}\n`);
 
-    write('"gemini=gemini --experimental-acp; opencode=opencode acp"');
+    write('"gemini=gemini --acp; opencode=opencode acp"');
     const results = await runDoctorChecks('default', deps);
-    expect(results.find((r) => r.name === 'agent gemini (ACP)')).toMatchObject({ status: 'ok', detail: '`gemini --experimental-acp` 可用' });
+    expect(results.find((r) => r.name === 'agent gemini (ACP)')).toMatchObject({ status: 'ok', detail: '`gemini --acp` 可用' });
     expect(results.find((r) => r.name === 'agent opencode (ACP)')).toMatchObject({ status: 'warn', detail: '`opencode` 不在 PATH 上' });
 
     write('Gemini=gemini');

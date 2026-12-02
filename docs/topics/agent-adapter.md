@@ -427,6 +427,24 @@ W2 plan v1 / v1.5 对 §11.5 / §11.6 字段提案的决议:
 
 ---
 
+## 附: ACP agent 接入 (0.2.0)
+
+`AcpAgent` 是第三种 `CLISubprocessAgent`, 不改 `types.ts` 契约。它不直接解析 agent 的输出, 而是启动 ACP 桥接进程 (`packages/core/src/agent/acp-bridge-main.ts`), 由桥接充当 ACP client, 把一轮对话翻译成 `AgentEvent` 逐行打印。wb-runner 生产路径和 `AcpAgent` 的 pipe 路径共用这个桥接。
+
+| ACP | AgentEvent / 行为 |
+|---|---|
+| `session/new` / `session/resume` / `session/load` 返回的会话 id | `system{continuationToken}` 和 `done{continuationToken}`, 即续接 token |
+| `agent_message_chunk` / `agent_thought_chunk` / `plan` | `text` / `thinking` / `thinking`("计划:" 清单) |
+| `tool_call` / `tool_call_update` | `tool_use`(没有输入时先压住, 等输入到了、开始执行、结束或请求权限时再发) / `tool_progress` / `tool_result` |
+| `usage_update.cost`(USD) | `usage{costUsd}` |
+| `stopReason` 非 `end_turn` | `error`(recoverable) |
+| `session/request_permission` | plan-only: 只放行 read / search / fetch / think; 其他档位: 转成 `Bash {command}` / `Write {file_path}` 交审批钩子 |
+| SIGTERM | `session/cancel`, 250ms 后杀 agent, 不发终态事件 (wb-runner 补停止原因) |
+
+consentLevel 映射: plan-only 时切到 agent 的 plan 模式; 有审批钩子时切到 agent 的 `default` / `ask` / `manual` 模式, 否则 agent 在自己的 auto 模式下不会发权限请求, 审批钩子就拦不到。桥接不声明 fs / terminal 能力, 不传 MCP server。
+
+---
+
 ## 12. 文档元数据
 
 - **版本号**: v0.3-draft (Phase 4 C2 sync, 2026-05-30 主设计师)
@@ -436,6 +454,7 @@ W2 plan v1 / v1.5 对 §11.5 / §11.6 字段提案的决议:
 - **不修改范围**: 同顶部声明
 - **修订方式**:
   - **2026-05-30 v0.3-draft (Phase 4 C2)**: §11.5 #21-#27 v0.3 字段决议 (来源 W2 plan v1 + Phase 2 review B.H-2 / A.H-4 / B.M-4-a / D.M-3 / 决断 7 / 决断 §二.2); §11.7 (新) 决议汇总; §12 元数据更新.
+  - **2026-12-02 (0.2.0)**: 追加「附: ACP agent 接入」, 记录 `AcpAgent` 与 ACP 桥接的事件映射和 consentLevel 映射.
   - 后续修订: 以独立 plan / PR 形式提交.
 - **不引用范围**: 本文档不引用 `reviews/` 目录任何文件作为论据 (引用 `plans/` + `docs/topics/` + `docs/process/` + `docs/product-strategy.md` 合法)
 - **关联文档**:

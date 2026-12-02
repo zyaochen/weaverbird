@@ -1,5 +1,7 @@
 # wb-bot
 
+wb-bot 是 Weaverbird 的飞书机器人进程，用来收飞书消息、在本机启动 claude-code、codex 或 ACP agent，把过程和结果更新成卡片。本文是给自己部署和改代码时查的参考，面向使用的说明见仓库根目录的 [README](../../README.md)。
+
 ## Quickstart
 
 首次需配置飞书自建应用 (约 10-15 分钟), 已有 LARK_APP_ID/SECRET 凭证者约 30 秒。
@@ -91,7 +93,7 @@ wb-bot service uninstall --bot mybot
 | `WB_GROUP_REPLY_IN_THREAD` | 开 | `0` 普通群消息改为引用回复，只有话题里的消息和话题群消息回进话题 |
 | `WB_AGENT_ICON_DIR` | `<配置目录>/icons` | 自定义卡片标题图标的目录，见下 |
 
-**卡片标题图标**：运行卡标题前默认是内置的像素织布鸟头像，claude-code 橙色、codex 绿色（其他 agent 仍用 emoji），bot 启动时上传到飞书（需要权限 `im:resource`，上传失败时退回 emoji）。想换成自己的图，在图标目录放 `<agentId>.png`（也认 `.jpg` / `.jpeg` / `.webp`，不超过 1 MB），例如 `claude-code.png`。上传结果按应用和图片内容缓存在数据目录的 `agent-icons.json`，换图后重启即重新上传。
+**卡片标题图标**：运行卡标题前默认是内置的像素织布鸟头像，claude-code 橙色、codex 绿色，ACP agent 按 id 从几种配色里选一种，bot 启动时上传到飞书（需要权限 `im:resource`，上传失败时退回 emoji）。想换成自己的图，在图标目录放 `<agentId>.png`（也认 `.jpg` / `.jpeg` / `.webp`，不超过 1 MB），例如 `claude-code.png`。上传结果按应用和图片内容缓存在数据目录的 `agent-icons.json`，换图后重启即重新上传。
 
 ## 运行
 
@@ -112,10 +114,11 @@ WB_CLAUDE_COMMAND=claude-w WB_CODEX_COMMAND=codex-w npm run wb-bot:dev
 - `/now`
 - `/whoami` — 显示你的 open_id，填 `WB_ALLOWED_OPEN_IDS` 用
 - `/reset-context`
-- `/mode [plan|auto|default]` — 只对 claude-code 生效：`plan` 只出方案不动手，`auto` 直接读写文件和执行命令，`default` 回到 `WB_CLAUDE_CONSENT_LEVEL`。只影响当前对话，从下一条消息开始；只能比配置更严，不能放宽（配置是 `plan-only` 时 `/mode auto` 会被拒绝）。plan 模式下运行卡顶部会提示
+- `/mode [plan|auto|default]` — 对 claude-code 和 ACP agent 生效（codex 不受影响）：`plan` 只出方案不动手，`auto` 直接读写文件和执行命令，`default` 回到 `WB_CLAUDE_CONSENT_LEVEL`。只影响当前对话，从下一条消息开始；只能比配置更严，不能放宽（配置是 `plan-only` 时 `/mode auto` 会被拒绝）。plan 模式下运行卡顶部会提示
 - `/new [名字]` — 把当前会话存档（有名字用名字，没有就用时间），开一个新会话；结束卡上的「新会话」按钮也是存档而不是丢弃
 - `/sessions` — 列出当前对话存档的会话（每个对话最多留 20 个，超出删最早的）；`/sessions rm <名字>` 删除
 - `/switch <名字或序号>` — 切回存档的会话，连同它的 agent 和工作目录；当前会话先存档。对话里有任务在跑时不能切。和 `/reset-context` 的区别：后者直接丢弃上下文
+- `/cron add <时间> <内容>` — 定时任务。时间是 5 段 cron（分 时 日 月 星期，支持列表、区间、步长、英文月份和星期名）或 `@hourly` / `@daily` / `@weekly` / `@monthly`，按本机时区。每个任务一条独立会话（作用域 `cron:<编号>`），登记时继承当前对话的 agent、工作目录和 `/mode`；到点先在原对话发「⏰ 定时任务」消息，运行卡挂在它下面，回复这条消息就是接着任务的会话。`/cron list`、`/cron run <编号>`（立刻跑一次）、`/cron pause|resume <编号>`、`/cron rm <编号>`（连同会话一起删）。调度器每 20 秒检查一次，同一分钟至多触发一次；上一轮没跑完就跳过；bot 停着时错过的不补
 - `/stop`
 - `/follow` — 当前 thread 有 active run 时，完成后额外推一条通知
 - `/status` — 本 bot active run 摘要；Captain 启用时显示跨 bot 汇总
@@ -133,6 +136,17 @@ WB_CLAUDE_COMMAND=claude-w WB_CODEX_COMMAND=codex-w npm run wb-bot:dev
 - `/help`
 
 说明：`/help` 会按模式收紧展示面。single-bot 默认不主动暴露 Captain 分组，但命令路由本身仍有 single-bot degrade 行为。
+
+## ACP agent（WB_ACP_AGENTS）
+
+`WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"` 把每一项注册成一个 agent，`/use <id>` 切换。id 是小写字母、数字和 `-`，不能是 `claude-code`、`codex`、`system`；格式错了 bot 启动时直接报错。
+
+每一轮由 wb-runner 启动 ACP 桥接进程（`packages/core/src/agent/acp-bridge-main.ts`），桥接再启动 agent，按 ACP 走 `initialize` → `session/resume`（agent 支持时）或 `session/load` → 否则 `session/new` → `session/prompt`。会话 id 就是续接 token。
+
+- **/mode plan**：切到 agent 的 plan 模式（模式 id 或名字含 plan / read-only），并拒绝读、搜索、抓取以外的权限请求。agent 请求离开 plan 模式时，它附带的方案作为本轮回答显示。
+- **审批**：其他档位下切到 agent 的 `default` / `ask` / `manual` 模式，让它每一步都发权限请求；请求转成 `Bash {command}` 或 `Write {file_path}` 交给 claude-code 同一个审批钩子，拒绝就回 `reject_once`。
+- **环境变量**：基础白名单 + 常见模型凭证（`ANTHROPIC_*`、`OPENAI_*`、`GEMINI_API_KEY`、`GOOGLE_*`、`CODEX_HOME`）+ `WB_ACP_ENV` 里的名字（`WB_` / `LARK_` / `FEISHU_` 开头的会被丢掉）。
+- **不提供**：文件读写、终端、MCP 服务，agent 用自己的工具。
 
 ## WB_CLAUDE_COMMAND / WB_CODEX_COMMAND
 

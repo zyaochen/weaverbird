@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-Weaverbird lets you @ a bot in Feishu (Lark) and have Claude Code or Codex do the work on your own computer. Its reasoning, tool calls and results stream back to Feishu as a card.
+Weaverbird lets you @ a bot in Feishu (Lark) and have Claude Code, Codex or another ACP agent do the work on your own computer. Its reasoning, tool calls and results stream back to Feishu as a card.
 
 I wrote it as a personal tool: one computer, one Feishu app, and the `claude` / `codex` commands you already have. It does not host models, it is not a shared multi-user service, and it is not an SDK.
 
@@ -113,7 +113,7 @@ The following are optional; without them only the listed feature is affected:
 /switch 1
 ```
 
-**Plan first, change later.** Send `/mode plan` in a conversation and `claude` only reads code and proposes a plan there, without changing files; `/mode default` goes back. `/mode` can only be more careful than `WB_CLAUDE_CONSENT_LEVEL` in the config, never looser, and only affects `claude`.
+**Plan first, change later.** Send `/mode plan` in a conversation and the agent only reads code and proposes a plan there, without changing files; `/mode default` goes back. `/mode` can only be more careful than `WB_CLAUDE_CONSENT_LEVEL` in the config, never looser. It applies to `claude` and ACP agents, not to `codex`.
 
 **Switch agent and directory.**
 
@@ -123,6 +123,32 @@ The following are optional; without them only the listed feature is affected:
 ```
 
 By default `/cwd` only accepts directories under `~/projects`, `~/code`, `~/work` and `/tmp`; add others first with `/cwd-add <name> <absolute path>`.
+
+**Run something on a schedule.** Register a time and a prompt in a conversation; when the time comes the bot posts a 「⏰ 定时任务」 (scheduled task) message there and the agent's run card goes under it. Times are 5-field cron expressions (minute hour day month weekday) or `@hourly`, `@daily`, `@weekly`, `@monthly`, in the time zone of the computer the bot runs on.
+
+```text
+/cron add 0 9 * * 1-5 look at yesterday's commits on main and tell me what needs a follow-up
+/cron list
+```
+
+```text
+✅ 已添加定时任务 #1: 0 9 * * 1-5 · 下次 12-03 09:00
+claude-code · /Users/me/code/my-repo · 每次接着这个任务自己的会话, 不影响这里的对话
+/cron run 1 立刻试跑 · /cron rm 1 删除
+```
+
+(The reply says: task #1 added, next run 12-03 09:00; it uses claude-code in that directory and always continues the task's own session.)
+
+Each scheduled task has its own session. It takes the agent, working directory and `/mode` of the conversation it was added in, and every run continues the task's previous run, without mixing in what you discuss in that conversation. Reply under the 「⏰ 定时任务」 message to talk to the task's session. `/cron run 1` runs it now, `/cron pause 1` / `/cron resume 1` pause and resume it, and `/cron rm 1` deletes the task and its session.
+
+**Use other agents.** Any agent that speaks [ACP (Agent Client Protocol)](https://agentclientprotocol.com) can be added, for example `claude-agent-acp` (Claude Code over ACP), Gemini CLI or OpenCode. Install the agent, then list it in the config file as `id=command args`, separated by semicolons:
+
+```bash
+npm i -g @agentclientprotocol/claude-agent-acp
+echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.weaverbird/configs/.env.default
+```
+
+After a restart, `/list-agents` shows both and `/use gemini` switches to it. Cards, continuing the context, `/mode plan` and approval cards work as they do for `claude`; `doctor` checks that the commands are on the PATH.
 
 **Send images, files and chat history.** Images, files, audio and video, rich text and forwarded chat bundles are parsed; attachments are downloaded locally and handed to the agent. Quote a message when you ask, and the quoted text goes in front of your question. If you @ other people, the agent gets their names and open_ids.
 
@@ -149,10 +175,11 @@ Common commands:
 | `/cwd <path or alias>` | switch the working directory |
 | `/stop` | stop the task running in this session |
 | `/reset-context` | clear this session's context (without archiving it) |
-| `/mode [plan\|auto\|default]` | in this conversation, should `claude` only plan or also make changes |
+| `/mode [plan\|auto\|default]` | in this conversation, should the agent only plan or also make changes (`claude` and ACP agents) |
 | `/new [name]` | archive the current session and start a new one |
 | `/sessions` | list archived sessions; `/sessions rm <name>` deletes one |
 | `/switch <name or number>` | go back to an archived session |
+| `/cron add <time> <prompt>` | add a scheduled task; manage with `/cron list`, `run`, `pause`, `resume`, `rm <number>` |
 | `/status` | tasks that are running |
 | `/tasks [N]` | recent tasks |
 | `/health` | connection, database and other status |
@@ -167,12 +194,16 @@ The config file is `~/.weaverbird/configs/.env.<bot id>`. `wb-bot init` writes i
 | `WB_ALLOWED_OPEN_IDS` | none (no restriction) | open_ids of the people allowed to use the bot, comma-separated |
 | `WB_DEFAULT_CWD` | the directory the bot was started in, if `/cwd` allows it | working directory for sessions that have not set `/cwd` |
 | `WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND` | `claude` / `codex` | the command actually run; may include arguments, e.g. `claude --model sonnet` |
+| `WB_ACP_AGENTS` | none | ACP agents to add, `id=command args`, semicolon-separated; ids use lowercase letters, digits and `-`, and cannot be `claude-code` / `codex` |
+| `WB_ACP_ENV` | none | extra environment variable names passed to ACP agents, comma-separated, e.g. `OPENROUTER_API_KEY` |
 | `AGENT_ALLOWED` | the agents `init` found | allowed agents, comma-separated |
 | `WB_CLAUDE_CONSENT_LEVEL` | `auto` | permission mode for `claude`, see [Limitations](#limitations) |
 | `WB_GROUP_REPLY_IN_THREAD` | on | `0` makes plain group messages get a quoted reply instead of a thread |
 | `WB_DATA_DIR` | `~/.weaverbird` | where the database, logs and attachment cache live |
 
-To replace the weaverbird in the card header with your own image, put `claude-code.png` and `codex.png` (`.jpg` / `.webp` also work, up to 1 MB) in `~/.weaverbird/configs/icons/` and restart the bot.
+ACP agents get an allowlisted environment: basics such as `PATH` and `HOME`, the usual model credentials (`ANTHROPIC_*`, `OPENAI_*`, `GEMINI_API_KEY`, `GOOGLE_*` and so on), and the names in `WB_ACP_ENV`. Names starting with `WB_`, `LARK_` or `FEISHU_` are not passed even if listed in `WB_ACP_ENV`.
+
+To replace the weaverbird in the card header with your own image, put `claude-code.png` and `codex.png` (ACP agents use their id as the file name; `.jpg` / `.webp` also work, up to 1 MB) in `~/.weaverbird/configs/icons/` and restart the bot. An ACP agent without an image gets a weaverbird in one of a few colours, picked by its id.
 
 The full list is in [`apps/wb-bot/README.md`](apps/wb-bot/README.md) and [`apps/wb-bot/.env.example`](apps/wb-bot/.env.example).
 
@@ -182,6 +213,8 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 
 - **Without `WB_ALLOWED_OPEN_IDS`, anyone who can message the bot can use your computer.** Once it is set, messages, button presses and doc-comment mentions from anyone else are ignored; until then, anyone who can DM the bot or @ it in a group can make the agent run commands on your machine. Also limit the Feishu app's Availability to yourself or people you trust.
 - **The agent does not ask before each step.** `WB_CLAUDE_CONSENT_LEVEL` defaults to `auto`, which runs `claude` with `bypassPermissions`: it reads and writes files and runs commands without stopping to ask. Only the four kinds of action above trigger an approval card, and they are matched on the command text: deletion is caught only for a plain `rm`, not `find -delete` or a delete inside a script. Set it to `plan-only` if you want plans without changes, or send `/mode plan` in a single conversation. `codex` runs through `codex exec` with whatever sandbox and approval settings your `codex` config has.
+- **An ACP agent is only gated when it asks.** The bot can only stop an ACP agent when the agent sends a permission request, so at the start of every run it switches the agent to its ask-first mode (the mode whose id is `default`, `ask` or `manual`) and judges the requests with the same rules as the approval cards. An agent without such a mode, or one that never asks, is not stopped by approval cards. The bot offers ACP agents no file, terminal or MCP services; they use their own tools. Image attachments are passed as local paths in the message. Tested with `claude-agent-acp` (continuing, `/mode plan`, approval deny and allow); Gemini CLI and OpenCode are wired by the protocol but have not been run. `codex-acp` 0.16 could not read my `~/.codex` config and did not start.
+- **Scheduled tasks only fire while the bot is running.** Times missed while the computer sleeps or the bot is stopped are not made up; if the previous run is still going, the run is skipped and `/cron list` shows 「上一轮没跑完, 跳过」 (previous run not finished, skipped). Each person can have up to 20 tasks, prompts are at most 2000 characters and cannot start with `/`. With `WB_ALLOWED_OPEN_IDS` set, tasks whose owner is no longer on the list are paused.
 - **The agent works on the computer the bot runs on.** If that computer sleeps or loses the network, the bot stops responding; it reconnects when the network is back.
 - **The background service is macOS and Linux only.** `wb-bot service install` creates a launchd agent or a systemd user unit that starts at login; on Linux, run `loginctl enable-linger $USER` if it should run while you are logged out. On Windows you need another supervisor.
 - **The native module is tied to the Node major version.** `better-sqlite3` is built for the Node you installed with; reinstall after switching Node majors.
@@ -196,6 +229,8 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 | The card says 「agent 命令没能启动」 (the agent command did not start) or `command not found` | `claude` / `codex` is not on the PATH of the shell that started the bot | run `claude --version` in that terminal; if you use a wrapper, check `WB_CLAUDE_COMMAND` |
 | The card says the model is not allowed (403 model not allowed), while `claude` works in your terminal | the bot's environment is passed to the agent; starting it from another Claude Code session or a shell with `ANTHROPIC_MODEL` set carries those model settings over | start the bot from a clean terminal, or put `--model` in `WB_CLAUDE_COMMAND` |
 | The card says 「agent 进程异常退出 (退出码 1)」 (exited with code 1), and 「详细输出」 (details) shows something like "could not open a TTY" | `WB_CLAUDE_COMMAND` is a wrapper that wants input (say, a model picker), and the bot has no terminal | pass everything on the command line, e.g. `WB_CLAUDE_COMMAND="my-claude --model <model>"` |
+| An ACP agent's card says 「agent 要求先登录」 (the agent wants you to log in) | the agent is not logged in, or the credential variable it needs was not passed | run the agent once in a terminal with the same account to log in; for an API key, add its name to `WB_ACP_ENV` |
+| An ACP agent's card says "agent closed its output" followed by an error line | the agent exited right after starting; the line is the last line of its stderr | fix what that line says; running the `WB_ACP_AGENTS` command in a terminal shows it too |
 | `NODE_MODULE_VERSION` mismatch on start | you switched Node major versions | reinstall with the current Node: `npm i -g @zyaochen/weaverbird` |
 | npm warned that install scripts were blocked, and `better_sqlite3.node` is missing at runtime | npm skipped the `better-sqlite3` install script | `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird` |
 | The bot replies that you are not on its list (你不在这个机器人的使用名单里) | `WB_ALLOWED_OPEN_IDS` is set and the sender is not in it | add the open_id from that reply to the config file and restart; for a service, run `wb-bot service install` again |

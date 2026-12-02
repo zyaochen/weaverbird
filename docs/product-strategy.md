@@ -56,11 +56,11 @@ W2 设计阶段对照 7 个邻居 / 同类项目 (按抽象层次升序):
 | `mira-cli` | 自建 | 单 (带工具集) | (CLI) | 自有 API + MCP elicitation | 带工具集的 agent CLI | 4 |
 | `agentara` | 任何人 (开放) | ✓ | ✓ (channel 抽象) | 多 (skills/memory/cron/dashboard) | 24/7 personal assistant | 5 |
 
-**weaverbird 卡位**: 中间偏左, 比 `*-bridge` 系列重 (多 agent + supervision 是真需求), 比 `agentara` 轻 35%+ (skills/memory/cron/dashboard/multi-IM 都不上移). 此卡位是 D' 边界的精确兑现 — 服务作者本人 1 用户的最优工程预算.
+**weaverbird 卡位**: 中间偏左, 比 `*-bridge` 系列重 (多 agent + supervision 是真需求), 比 `agentara` 轻 35%+ (skills/memory/后台 cron 平台/dashboard/multi-IM 都不上移; 聊天里登记的定时 prompt `/cron` 例外, 见 W3). 此卡位是 D' 边界的精确兑现 — 服务作者本人 1 用户的最优工程预算.
 
 **应学的工程实践 (不破 D' 边界)**: agentara `boot-loader` 完整性验证 + `AbortController` signal 传递 + 任务 4 状态机 (W2 P1 修订采纳). lark-codex-tunnel file IPC supervision 思路 (W2 Block A 已采纳).
 
-**永远不学的能力上移**: agentara 的 `MultiChannelMessageGateway` / 22 内置 skills / `~/.agentara/memory/` / cron jobs / React Web Dashboard / Drizzle ORM / Bun runtime 切换 (D' 边界).
+**永远不学的能力上移**: agentara 的 `MultiChannelMessageGateway` / 22 内置 skills / `~/.agentara/memory/` / 独立于聊天的 cron jobs 平台 / React Web Dashboard / Drizzle ORM / Bun runtime 切换 (D' 边界).
 
 详细对照见各 spec: `docs/topics/agent-adapter.md` §11.4 (跨产品对照清单), `docs/topics/process-supervision-bounds.md` §2 (与 lark-codex-tunnel 思路对照), `docs/topics/captain-bot.md` §6 (反 framework drift 与 agentara 设计哲学差异).
 
@@ -217,7 +217,7 @@ flowchart LR
 | ~~W2 (legacy v0)~~ | ~~危险操作前发 Consent Card；支持 per-agent 默认允许集；按钮回调后 agent 秒级续跑~~ → **平移到 W2.6** |
 | **W2.5** | multi-bot 形态启用 (per-bot Lark App + per-bot launchd plist) · bot discovery 文件扫描 (`captain-bot.md` v0.2 §3 + §4) · Captain 命令**已兑现**: `/stop-all` 跨 bot · `/list-bots` · `/status` (per-bot 摘要 + active run 计数) · `/health` (4 项); Captain 命令**未兑现 (W2.6+ 候选 · 按实战需求触发再排批次)**: `/logs <botId>` · `/restart <botId>` · `/tasks bot=<id>` (当前 `/logs` `/tasks` 是 single-bot 实现, captain 模式下也是当前 bot 视角, 不接 bot= 参数; `/restart` 暂不存在) |
 | **W2.6 (原 W2 Consent Card 平移)** | 危险操作前发 Consent Card; per-agent 默认允许集 (white-list); 按钮回调后 agent 秒级续跑; **N2 偏好学习候选**: 基于历次 Consent 决策落盘逐步把 Consent 频率压低 |
-| W3 | agent 可主动发起消息；支持长任务进度推、卡住求助、定时任务（cron） |
+| W3 | agent 可主动发起消息；支持长任务进度推、卡住求助、定时任务（cron）。**定时任务已兑现 (0.2.0)**: 聊天里 `/cron add <表达式> <prompt>` 登记, 到点在原对话发标题消息、运行卡挂在下面, 每个任务一条独立会话 (`cron:<id>`); 不补跑离线期间错过的触发, 不做自然语言时间和时区参数 |
 | W4 | agent 之间可互相 @；接收 @ 的 agent 把上游 agent 的输出作为输入 |
 | W5 | 每个 agent 有独立 memory 目录；存在跨 agent 共享层（项目级 context） |
 | W6 | agent 通过 lark-cli 调用飞书 API；通过本机工具集调用 git / docker / kubectl 等 |

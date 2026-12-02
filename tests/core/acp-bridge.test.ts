@@ -187,8 +187,8 @@ describe('ACP bridge against an SDK agent', () => {
 
 describe('acp-bridge-main', () => {
   it('parses flags before -- and the agent command after it', () => {
-    expect(parseAcpBridgeArgs(['--token', 's1', '--consent', 'plan-only', '--approval-hook', '/h.sh', '--', 'gemini', '--experimental-acp']))
-      .toEqual({ command: 'gemini', args: ['--experimental-acp'], token: 's1', consent: 'plan-only', approvalHook: '/h.sh' });
+    expect(parseAcpBridgeArgs(['--token', 's1', '--consent', 'plan-only', '--approval-hook', '/h.sh', '--', 'gemini', '--acp']))
+      .toEqual({ command: 'gemini', args: ['--acp'], token: 's1', consent: 'plan-only', approvalHook: '/h.sh' });
     expect(() => parseAcpBridgeArgs(['gemini'])).toThrow('usage');
     expect(() => parseAcpBridgeArgs(['--bogus', 'x', '--', 'gemini'])).toThrow('unknown flag --bogus');
   });
@@ -223,8 +223,8 @@ describe('acp-bridge-main', () => {
 
 describe('AcpAgent', () => {
   it('parses WB_ACP_AGENTS', () => {
-    expect(parseAcpAgents(' gemini=gemini --experimental-acp ; open-code=opencode acp ')).toEqual([
-      { id: 'gemini', command: 'gemini', args: ['--experimental-acp'] },
+    expect(parseAcpAgents(' gemini=gemini --acp ; open-code=opencode acp ')).toEqual([
+      { id: 'gemini', command: 'gemini', args: ['--acp'] },
       { id: 'open-code', command: 'opencode', args: ['acp'] },
     ]);
     expect(parseAcpAgents(undefined)).toEqual([]);

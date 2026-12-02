@@ -6,7 +6,7 @@ import { acpBridgeMainPath, nodeEntryCommand } from './acp-bridge-main.js';
 import type { AgentCapabilities, AgentEvent, RunRequest } from './types.js';
 
 /**
- * An agent spoken to over the Agent Client Protocol, e.g. `gemini --experimental-acp` or
+ * An agent spoken to over the Agent Client Protocol, e.g. `gemini --acp` or
  * `opencode acp`. Each run spawns the ACP bridge (acp-bridge-main), which starts the agent,
  * runs one prompt turn and prints AgentEvents, so the output is passed through as is.
  */

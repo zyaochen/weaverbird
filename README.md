@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-Weaverbird 用来在飞书里 @ 一个机器人，让你自己电脑上的 Claude Code 或 Codex 干活；思考、工具调用和结果以卡片实时回到飞书。
+Weaverbird 用来在飞书里 @ 一个机器人，让你自己电脑上的 Claude Code、Codex 或其他支持 ACP 的 agent 干活；思考、工具调用和结果以卡片实时回到飞书。
 
 它是我给自己写的个人工具：一台电脑、一个飞书应用、自己装好的 `claude` / `codex` 命令。它不托管模型，不是多人共享的服务，也不提供 SDK。
 
@@ -115,7 +115,7 @@ wb-bot service status --bot default
 /switch 1
 ```
 
-**先出方案再动手。** 在对话里发 `/mode plan`，之后这个对话里 `claude` 只读代码、出方案，不改文件；`/mode default` 恢复。`/mode` 只能比配置里的 `WB_CLAUDE_CONSENT_LEVEL` 更谨慎，不能放宽；只对 `claude` 生效。
+**先出方案再动手。** 在对话里发 `/mode plan`，之后这个对话里 agent 只读代码、出方案，不改文件；`/mode default` 恢复。`/mode` 只能比配置里的 `WB_CLAUDE_CONSENT_LEVEL` 更谨慎，不能放宽；对 `claude` 和 ACP agent 生效，`codex` 不受影响。
 
 **换 agent 和目录。**
 
@@ -125,6 +125,30 @@ wb-bot service status --bot default
 ```
 
 `/cwd` 默认只允许 `~/projects`、`~/code`、`~/work`、`/tmp` 下的目录；别的目录先用 `/cwd-add <名字> <绝对路径>` 加进来。
+
+**定时让 agent 做事。** 在对话里登记一个时间和一段话，到点 bot 会在这个对话里发一条「⏰ 定时任务」消息，agent 的运行卡挂在下面。时间用 5 段 cron 表达式（分 时 日 月 星期），也认 `@hourly`、`@daily`、`@weekly`、`@monthly`，按 bot 所在电脑的时区算。
+
+```text
+/cron add 0 9 * * 1-5 看一下昨天合进 main 的提交，有没有要跟进的
+/cron list
+```
+
+```text
+✅ 已添加定时任务 #1: 0 9 * * 1-5 · 下次 12-03 09:00
+claude-code · /Users/me/code/my-repo · 每次接着这个任务自己的会话, 不影响这里的对话
+/cron run 1 立刻试跑 · /cron rm 1 删除
+```
+
+每个定时任务有自己的会话：登记时沿用当前对话的 agent、工作目录和 `/mode`，之后每次触发都接着它自己上一次的上下文，不会混进你在这个对话里聊的内容。在「⏰ 定时任务」那条消息下回复，就是接着这个任务的会话聊。`/cron run 1` 立刻跑一次，`/cron pause 1` / `/cron resume 1` 暂停和恢复，`/cron rm 1` 删除任务和它的会话。
+
+**接别的 agent。** 支持 [ACP（Agent Client Protocol）](https://agentclientprotocol.com) 的 agent 都能接进来，比如 Claude Code 的 ACP 版 `claude-agent-acp`、Gemini CLI、OpenCode。装好 agent 后在配置文件里登记，格式是 `id=命令 参数`，多个用分号隔开：
+
+```bash
+npm i -g @agentclientprotocol/claude-agent-acp
+echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.weaverbird/configs/.env.default
+```
+
+重启 bot 后 `/list-agents` 里会多出这两个，`/use gemini` 切过去。卡片、续接上下文、`/mode plan` 和审批卡都和 `claude` 一样用；`doctor` 会检查这些命令在不在 PATH 上。
 
 **发图片、文件和聊天记录。** 图片、文件、音视频、富文本和合并转发都会解析，附件下载到本机后交给 agent。引用一条消息再提问，被引用的内容会放在问题前面。消息里 @ 了别人时，agent 会拿到这个人的名字和 open_id。
 
@@ -151,10 +175,11 @@ wb-bot service status --bot default
 | `/cwd <路径或别名>` | 切换工作目录 |
 | `/stop` | 停止当前会话正在跑的任务 |
 | `/reset-context` | 清掉当前会话的上下文（不存档） |
-| `/mode [plan\|auto\|default]` | 这个对话里 `claude` 只出方案还是直接动手 |
+| `/mode [plan\|auto\|default]` | 这个对话里 agent 只出方案还是直接动手（`claude` 和 ACP agent） |
 | `/new [名字]` | 存档当前会话，开一个新的 |
 | `/sessions` | 列出存档的会话，`/sessions rm <名字>` 删除 |
 | `/switch <名字或序号>` | 切回存档的会话 |
+| `/cron add <时间> <内容>` | 登记定时任务；`/cron list`、`run`、`pause`、`resume`、`rm <编号>` 管理 |
 | `/status` | 正在跑的任务 |
 | `/tasks [N]` | 最近的任务记录 |
 | `/health` | 长连接、数据库等状态 |
@@ -169,12 +194,16 @@ wb-bot service status --bot default
 | `WB_ALLOWED_OPEN_IDS` | 无（不限制） | 允许使用机器人的人的 open_id，逗号分隔 |
 | `WB_DEFAULT_CWD` | 启动 bot 的目录，须在 `/cwd` 允许范围内 | 会话没设 `/cwd` 时用的工作目录 |
 | `WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND` | `claude` / `codex` | 实际调用的命令，可以带参数，比如 `claude --model sonnet` |
+| `WB_ACP_AGENTS` | 无 | 要接入的 ACP agent，`id=命令 参数`，分号分隔；id 用小写字母、数字和 `-`，不能叫 `claude-code` / `codex` |
+| `WB_ACP_ENV` | 无 | 额外传给 ACP agent 的环境变量名，逗号分隔，比如 `OPENROUTER_API_KEY` |
 | `AGENT_ALLOWED` | `init` 时探测到的 agent | 允许使用的 agent，逗号分隔 |
 | `WB_CLAUDE_CONSENT_LEVEL` | `auto` | `claude` 的权限模式，见[限制](#限制) |
 | `WB_GROUP_REPLY_IN_THREAD` | 开 | 设为 `0` 时，普通群消息改为引用回复 |
 | `WB_DATA_DIR` | `~/.weaverbird` | 数据库、日志、附件缓存的位置 |
 
-想把卡头的织布鸟换成自己的图，在 `~/.weaverbird/configs/icons/` 放 `claude-code.png`、`codex.png`（也认 `.jpg` / `.webp`，不超过 1 MB），重启 bot 即可。
+ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础变量，加上 `ANTHROPIC_*`、`OPENAI_*`、`GEMINI_API_KEY`、`GOOGLE_*` 等常见的模型凭证，再加 `WB_ACP_ENV` 里列的名字。`WB_`、`LARK_`、`FEISHU_` 开头的变量写进 `WB_ACP_ENV` 也不会传。
+
+想把卡头的织布鸟换成自己的图，在 `~/.weaverbird/configs/icons/` 放 `claude-code.png`、`codex.png`（ACP agent 用它的 id 做文件名；也认 `.jpg` / `.webp`，不超过 1 MB），重启 bot 即可。ACP agent 没放图时，按 id 从几种配色里选一只织布鸟。
 
 完整列表和说明见 [`apps/wb-bot/README.md`](apps/wb-bot/README.md) 和 [`apps/wb-bot/.env.example`](apps/wb-bot/.env.example)。
 
@@ -184,6 +213,8 @@ wb-bot service status --bot default
 
 - **不设 `WB_ALLOWED_OPEN_IDS` 时，谁能发消息，谁就能用你的电脑。** 设了以后，名单外的人发消息、点按钮、在评论里 @ 机器人都不会被处理；没设时，只要能私聊机器人或在群里 @ 它，就能让 agent 在你的电脑上执行命令。另外也请把飞书应用的「可用范围」限制在你自己或可信的人。
 - **agent 默认不逐步确认。** `WB_CLAUDE_CONSENT_LEVEL` 默认是 `auto`，`claude` 以 `bypassPermissions` 运行，读写文件、执行命令都不会停下来问。只有上面说的四类操作会弹审批卡，而且是按命令文本判断的：删除只认直接写出来的 `rm`，`find -delete` 或脚本里的删除拦不住。想让它只出方案不动手，设为 `plan-only`，或者只在某个对话里发 `/mode plan`。`codex` 通过 `codex exec` 调用，沙箱和审批按 `codex` 自己的配置。
+- **ACP agent 的审批靠它自己来问。** bot 只有在 agent 发来权限请求时才能拦，所以每一轮开始时会把 agent 切到它的「先问再做」模式（模式 id 是 `default`、`ask` 或 `manual` 的那个），请求再交给审批卡同一套规则判断。没有这种模式、或者自己不发权限请求的 agent，审批卡拦不住它。bot 不向 ACP agent 提供文件读写、终端和 MCP 服务，agent 用自己的工具；图片附件只把本地路径写进消息。实测过 `claude-agent-acp`（续接、`/mode plan`、审批拒绝和放行）；Gemini CLI、OpenCode 只按协议对接，没有实机跑过。`codex-acp` 0.16 在我的电脑上读不了 `~/.codex` 的配置，没跑起来。
+- **定时任务只在 bot 运行时触发。** 电脑休眠或 bot 停着时错过的时间点不补跑；上一次还没跑完时，这一次跳过，`/cron list` 里记为「上一轮没跑完, 跳过」。每人最多 20 个任务，内容不超过 2000 字，不能以 `/` 开头。设了 `WB_ALLOWED_OPEN_IDS` 后，登记人不在名单里的任务会被停用。
 - **bot 在哪台电脑上跑，agent 就在哪台电脑上干活。** 电脑休眠或断网时机器人不响应；网络恢复后会自动重连。
 - **后台服务只支持 macOS 和 Linux。** `wb-bot service install` 生成 launchd 或 systemd 用户服务，登录后启动；Linux 上想在没登录时也运行，要执行 `loginctl enable-linger $USER`。在 Windows 上要自己用别的工具守护。
 - **原生模块绑定 Node 主版本。** `better-sqlite3` 按安装时的 Node 编译，换了 Node 主版本要重装。
@@ -198,6 +229,8 @@ wb-bot service status --bot default
 | 卡片显示「agent 命令没能启动」或 `command not found` | `claude` / `codex` 不在启动 bot 的那个 shell 的 PATH 里 | 在同一个终端跑 `claude --version`；用 wrapper 的话检查 `WB_CLAUDE_COMMAND` |
 | 卡片报模型不可用（403 model not allowed），但终端里直接跑 `claude` 正常 | bot 的环境变量会传给 agent。从另一个 Claude Code 会话或改过 `ANTHROPIC_MODEL` 的 shell 里启动，会带上那里的模型设置 | 在一个干净的终端里启动 bot，或者在 `WB_CLAUDE_COMMAND` 里写明 `--model` |
 | 卡片显示「agent 进程异常退出 (退出码 1)」，「详细输出」里写着打不开 TTY 之类 | `WB_CLAUDE_COMMAND` 是个要交互的包装脚本（比如启动时让你选模型），bot 在后台没有终端 | 在命令里把参数写全，比如 `WB_CLAUDE_COMMAND="my-claude --model <模型>"` |
+| ACP agent 的卡片报「agent 要求先登录」 | agent 还没登录，或者需要的凭证变量没传过去 | 在终端里用同一个账号运行一次这个 agent 完成登录；用 API key 的话，把变量名写进 `WB_ACP_ENV` |
+| ACP agent 的卡片报「agent closed its output」，后面跟着一行报错 | agent 进程启动后就退出了，后面那行是它 stderr 的最后一行 | 按那行报错处理；在终端里直接运行 `WB_ACP_AGENTS` 里的命令也能看到 |
 | 启动时报 `NODE_MODULE_VERSION` 不匹配 | 换过 Node 主版本 | 用现在的 Node 重新 `npm i -g @zyaochen/weaverbird` |
 | 安装时提示 install scripts 被拦，运行时找不到 `better_sqlite3.node` | npm 没有执行 `better-sqlite3` 的安装脚本 | `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird` |
 | 机器人回「你不在这个机器人的使用名单里」 | 设了 `WB_ALLOWED_OPEN_IDS`，发消息的人不在里面 | 把回复里的 open_id 加进配置文件，重启 bot；装成服务的话重新 `wb-bot service install` |

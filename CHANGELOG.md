@@ -1,3 +1,8 @@
+## Unreleased
+- `/cron add <expr> <prompt>`: scheduled prompts registered in chat. 5-field cron or `@hourly` / `@daily` / `@weekly` / `@monthly`, local time zone. Each task posts a 「⏰ 定时任务」 message in the conversation it was added in, with the run card under it, and keeps its own session (`cron:<id>`) seeded from that conversation's agent, directory and `/mode`; replying under the message continues it. `/cron list` / `run` / `pause` / `resume` / `rm`. At most 20 per person; missed times are not made up; a run is skipped while the previous one is still going.
+- ACP agents: `WB_ACP_AGENTS="id=command args; ..."` adds any agent that speaks the Agent Client Protocol (tested with `claude-agent-acp`). Runs go through an ACP bridge: sessions are resumed with the session id, `/mode plan` switches the agent to its plan mode and shows its plan as the answer, and approval cards gate its permission requests (the agent is switched to its ask mode). The agent env is an allowlist plus `WB_ACP_ENV`. `doctor` checks the commands; unknown agents get a built-in avatar picked by id.
+- `/mode` now applies to ACP agents as well as `claude`.
+
 ## 0.1.2 (2026-12-02)
 - Run card: header shows a built-in pixel weaverbird avatar (orange for claude-code, green for codex), the status, run id, elapsed time and working directory, coloured by status; the footer is one line (model · new or continued conversation · tokens · cost); buttons keep their natural width.
 - Errors are explained in plain language, with the raw output folded under 「📄 详细输出」.
