@@ -3,9 +3,11 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, sy
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
+  AcpAgent,
   ClaudeCodeAgent,
   CodexAgent,
   DefaultAgentRegistry,
+  type AcpAgentConfig,
   type AgentRegistry,
   type RunRequest,
 } from '../../../packages/core/src/index.js';
@@ -22,6 +24,8 @@ type BotRegistryOptions = {
   dataDir: string;
   claudeCommand: string;
   codexCommand: string;
+  /** WB_ACP_AGENTS, already parsed. */
+  acpAgents?: AcpAgentConfig[];
 };
 
 /**
@@ -217,5 +221,6 @@ export function createBotAgentRegistry(options: BotRegistryOptions): AgentRegist
       ),
     },
     { agent: new ConfigurableCodexAgent(options.codexCommand, options.dataDir) },
+    ...(options.acpAgents ?? []).map((config) => ({ agent: new AcpAgent(config) })),
   ]);
 }

@@ -2,7 +2,8 @@ import pino from 'pino';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { AgentAdapter, AgentRegistry, AgentRun, ConsentLevel } from '../../../../packages/core/src/index.js';
-import { CODEX_PASSTHROUGH_KEYS } from '../../../../packages/core/src/index.js';
+import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS } from '../../../../packages/core/src/index.js';
+import { nodeEntryCommand } from '../../../../packages/core/src/agent/acp-bridge-main.js';
 import { CLAUDE_PARTIAL_MESSAGES_FLAG } from '../../../../packages/core/src/agent/claude-code.js';
 import {
   resolveDataDir,
@@ -30,7 +31,7 @@ import { replayEventsFromNdjson } from '../../../../packages/core/src/runner/eve
 import { EventsFileReader } from './events-file-reader.js';
 import { readEventsSync, extractLatestContinuationToken, runnerEventMapper } from './events-file-reader.js';
 import { spawnWbRunner, generateRunId, buildRunSpec } from './wb-runner-spawner.js';
-import { buildFilteredEnv } from '../security/env-whitelist.js';
+import { acpPassthroughKeys, buildFilteredEnv, type FilteredEnv } from '../security/env-whitelist.js';
 import { buildApprovalHookEnv } from '../approval-gate/hook-env.js';
 import { sendAdminAlert, type AlertSink } from './admin-alert.js';
 import { shouldPushOnDone, parsePushThresholdMs, formatCompletionMessage } from './completion-push.js';
@@ -1429,63 +1430,9 @@ export class EventHandler {
     const continuationToken = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id) ?? undefined;
     const consentLevel = this.consentLevelFor(event.userOpenId, event.threadId, agent.id);
 
-    // D1: codex 路径 env passthrough 复用 core CodexAgent 的 CODEX_PASSTHROUGH_KEYS,
-    // 不在此重复 keys 列表 (单一 source of truth). claude-code 路径维持原 ANTHROPIC_* 透传.
-    const passthroughKeys: readonly string[] = agent.id === 'claude-code'
-      ? ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL']
-      : agent.id === 'codex'
-        ? CODEX_PASSTHROUGH_KEYS
-        : [];
-    let agentEnv = buildFilteredEnv('agent-cli', process.env, passthroughKeys);
-
-    const claudeRaw = (process.env['WB_CLAUDE_COMMAND'] ?? '').trim();
-    const codexRaw = (process.env['WB_CODEX_COMMAND'] ?? '').trim();
-    const [claudeHead, ...claudePrepend] = claudeRaw ? claudeRaw.split(/\s+/) : ['claude'];
-    const [codexHead, ...codexPrepend] = codexRaw ? codexRaw.split(/\s+/) : ['codex'];
-
-    const agentCommand = agent.id === 'claude-code' ? claudeHead! : codexHead!;
-    const prependArgs = agent.id === 'claude-code' ? claudePrepend : codexPrepend;
-
-    // Single source of truth for model: 如果 WB_CLAUDE_COMMAND 写了 `--model X`,
-    // 自动 propagate 到 child env 作 ANTHROPIC_MODEL (claude --print stream-json
-    // mode 不 honor CLI --model flag, 必须 env var; wrapper 在
-    // has_model_flag=1 path 下不 export 该 env, 所以 wb-bot 必须补).
-    // 父进程已显式 set ANTHROPIC_MODEL 时优先尊重父进程.
-    if (agent.id === 'claude-code' && !agentEnv['ANTHROPIC_MODEL']) {
-      const modelFromCommand = extractModelFromArgs(claudePrepend);
-      if (modelFromCommand) {
-        agentEnv['ANTHROPIC_MODEL'] = modelFromCommand;
-      }
-    }
-
-    // D1: 对称 claude 的 model 抽取. WB_CODEX_COMMAND="codex --model X" 时
-    // `--model X` 必须以 `exec --model X` 形式 splice 进 codex argv (core CodexAgent
-    // 同位置), 不能放到 codex 子命令前. 这里把它从 prepend 抽出, 由 buildAgentArgs splice 进位.
-    const codexModel = agent.id === 'codex' ? extractModelFromArgs(codexPrepend) : undefined;
-    const codexPrependWithoutModel = agent.id === 'codex' && codexModel
-      ? stripModelArgs(codexPrepend)
-      : codexPrepend;
-    const effectivePrepend = agent.id === 'codex' ? codexPrependWithoutModel : prependArgs;
-
-    const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel, event.images);
-    const codexApprovalArgs = agent.id === 'codex' && this.approvalHookFiles
-      ? this.approvalHookFiles.codexRuntimeArgs
-      : [];
-    const agentArgs = agent.id === 'codex'
-      ? [...effectivePrepend, ...injectCodexExecArgs(builtArgs, codexApprovalArgs)]
-      : [...effectivePrepend, ...builtArgs];
-
-    // D1: codex 走 stdin (codex `exec --json ... -` 约定从 stdin 读 prompt).
-    // claude-code 维持原 argv 末尾 prompt + stdio[0]='ignore' 不变.
-    const stdinInput = agent.id === 'codex' ? `${event.text}\n` : undefined;
-
-    if (agent.id === 'claude-code' && this.approvalHookFiles) {
-      agentEnv['CLAUDE_CONFIG_DIR'] = dirname(this.approvalHookFiles.claudeSettingsPath);
-      agentArgs.unshift(...claudeApprovalArgs(this.approvalHookFiles));
-    }
-    if (agent.id === 'codex' && this.approvalHookFiles) {
-      agentEnv['CODEX_HOME'] = this.approvalHookFiles.codexHome;
-    }
+    const invocation = this.agentInvocation(agent, event, cwd, continuationToken, consentLevel);
+    let agentEnv = invocation.env;
+    const { command: agentCommand, args: agentArgs, stdinInput, codexModel } = invocation;
 
     agentEnv = buildApprovalHookEnv(agentEnv, {
       dataDir: config.dataDir,
@@ -1881,6 +1828,93 @@ export class EventHandler {
     }
   }
 
+  /**
+   * argv, env and stdin of the agent process wb-runner starts. An ACP agent runs behind the ACP
+   * bridge (`node acp-bridge-main … -- <agent command>`), prompt on stdin, approvals through the
+   * same hook wrapper Claude Code uses.
+   */
+  private agentInvocation(
+    agent: AgentAdapter,
+    event: MessageEvent,
+    cwd: string,
+    continuationToken: string | undefined,
+    consentLevel: string | undefined,
+  ): { command: string; args: string[]; env: FilteredEnv<'agent-cli'>; stdinInput?: string; codexModel?: string } {
+    if (agent instanceof AcpAgent) {
+      const bridge = nodeEntryCommand(agent.bridgeMainPath);
+      return {
+        command: bridge.command,
+        args: [...bridge.args, ...agent.bridgeArgs({ continuationToken, consentLevel: consentLevel as ConsentLevel | undefined }, this.approvalHookFiles?.wrapperScriptPath)],
+        env: buildFilteredEnv('agent-cli', process.env, acpPassthroughKeys(ACP_PASSTHROUGH_KEYS, process.env['WB_ACP_ENV'])),
+        stdinInput: `${event.text}\n`,
+      };
+    }
+    // D1: codex 路径 env passthrough 复用 core CodexAgent 的 CODEX_PASSTHROUGH_KEYS,
+    // 不在此重复 keys 列表 (单一 source of truth). claude-code 路径维持原 ANTHROPIC_* 透传.
+    const passthroughKeys: readonly string[] = agent.id === 'claude-code'
+      ? ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL']
+      : agent.id === 'codex'
+        ? CODEX_PASSTHROUGH_KEYS
+        : [];
+    const agentEnv = buildFilteredEnv('agent-cli', process.env, passthroughKeys);
+
+    const claudeRaw = (process.env['WB_CLAUDE_COMMAND'] ?? '').trim();
+    const codexRaw = (process.env['WB_CODEX_COMMAND'] ?? '').trim();
+    const [claudeHead, ...claudePrepend] = claudeRaw ? claudeRaw.split(/\s+/) : ['claude'];
+    const [codexHead, ...codexPrepend] = codexRaw ? codexRaw.split(/\s+/) : ['codex'];
+
+    const agentCommand = agent.id === 'claude-code' ? claudeHead! : codexHead!;
+    const prependArgs = agent.id === 'claude-code' ? claudePrepend : codexPrepend;
+
+    // Single source of truth for model: 如果 WB_CLAUDE_COMMAND 写了 `--model X`,
+    // 自动 propagate 到 child env 作 ANTHROPIC_MODEL (claude --print stream-json
+    // mode 不 honor CLI --model flag, 必须 env var; wrapper 在
+    // has_model_flag=1 path 下不 export 该 env, 所以 wb-bot 必须补).
+    // 父进程已显式 set ANTHROPIC_MODEL 时优先尊重父进程.
+    if (agent.id === 'claude-code' && !agentEnv['ANTHROPIC_MODEL']) {
+      const modelFromCommand = extractModelFromArgs(claudePrepend);
+      if (modelFromCommand) {
+        agentEnv['ANTHROPIC_MODEL'] = modelFromCommand;
+      }
+    }
+
+    // D1: 对称 claude 的 model 抽取. WB_CODEX_COMMAND="codex --model X" 时
+    // `--model X` 必须以 `exec --model X` 形式 splice 进 codex argv (core CodexAgent
+    // 同位置), 不能放到 codex 子命令前. 这里把它从 prepend 抽出, 由 buildAgentArgs splice 进位.
+    const codexModel = agent.id === 'codex' ? extractModelFromArgs(codexPrepend) : undefined;
+    const codexPrependWithoutModel = agent.id === 'codex' && codexModel
+      ? stripModelArgs(codexPrepend)
+      : codexPrepend;
+    const effectivePrepend = agent.id === 'codex' ? codexPrependWithoutModel : prependArgs;
+
+    const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel, event.images);
+    const codexApprovalArgs = agent.id === 'codex' && this.approvalHookFiles
+      ? this.approvalHookFiles.codexRuntimeArgs
+      : [];
+    const agentArgs = agent.id === 'codex'
+      ? [...effectivePrepend, ...injectCodexExecArgs(builtArgs, codexApprovalArgs)]
+      : [...effectivePrepend, ...builtArgs];
+
+    // D1: codex 走 stdin (codex `exec --json ... -` 约定从 stdin 读 prompt).
+    // claude-code 维持原 argv 末尾 prompt + stdio[0]='ignore' 不变.
+    const stdinInput = agent.id === 'codex' ? `${event.text}\n` : undefined;
+
+    if (agent.id === 'claude-code' && this.approvalHookFiles) {
+      agentEnv['CLAUDE_CONFIG_DIR'] = dirname(this.approvalHookFiles.claudeSettingsPath);
+      agentArgs.unshift(...claudeApprovalArgs(this.approvalHookFiles));
+    }
+    if (agent.id === 'codex' && this.approvalHookFiles) {
+      agentEnv['CODEX_HOME'] = this.approvalHookFiles.codexHome;
+    }
+    return {
+      command: agentCommand,
+      args: agentArgs,
+      env: agentEnv,
+      ...(stdinInput !== undefined ? { stdinInput } : {}),
+      ...(codexModel ? { codexModel } : {}),
+    };
+  }
+
   /** Message notices plus a reminder when /mode has switched this thread to plan. */
   private runNotices(event: MessageEvent, agentId: string): { notices?: string[] } {
     const notices = [...(event.notices ?? [])];
@@ -1889,9 +1923,12 @@ export class EventHandler {
     return notices.length > 0 ? { notices } : {};
   }
 
-  /** Claude consent for this thread: the /mode override, capped by WB_CLAUDE_CONSENT_LEVEL. Other agents ignore it. */
+  /**
+   * Consent for this thread: the /mode override, capped by WB_CLAUDE_CONSENT_LEVEL. Applies to
+   * Claude Code and ACP agents; codex ignores it.
+   */
   private consentLevelFor(userOpenId: string, threadId: string, agentId: string): string | undefined {
-    if (agentId !== 'claude-code') return undefined;
+    if (agentId !== 'claude-code' && !(this.registry.lookup(agentId) instanceof AcpAgent)) return undefined;
     const override = this.store.getThreadBinding(this.botId, userOpenId, threadId)?.consentLevel;
     return resolveConsentLevel(this.claudeConsentLevel, override);
   }

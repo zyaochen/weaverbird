@@ -53,6 +53,23 @@ const PLUMAGE: Record<string, Plumage> = {
   codex: { disc: [228, 245, 239, 255], body: [16, 163, 127, 255], wing: [10, 104, 82, 255] },
 };
 
+/** Plumages for other agents (ACP agents from WB_ACP_AGENTS), picked by a hash of the id. */
+const EXTRA_PLUMAGE: readonly Plumage[] = [
+  { disc: [229, 239, 253, 255], body: [66, 133, 244, 255], wing: [32, 84, 170, 255] },
+  { disc: [240, 233, 252, 255], body: [139, 92, 246, 255], wing: [91, 54, 176, 255] },
+  { disc: [224, 244, 248, 255], body: [8, 145, 178, 255], wing: [14, 96, 120, 255] },
+  { disc: [253, 232, 238, 255], body: [225, 80, 120, 255], wing: [160, 40, 80, 255] },
+  { disc: [234, 237, 241, 255], body: [100, 116, 139, 255], wing: [51, 65, 85, 255] },
+];
+
+function plumageFor(agentId: string): Plumage {
+  const known = PLUMAGE[agentId];
+  if (known) return known;
+  let hash = 0;
+  for (const char of agentId) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return EXTRA_PLUMAGE[hash % EXTRA_PLUMAGE.length]!;
+}
+
 const FIXED: Record<string, Rgba> = {
   '.': [0, 0, 0, 0],
   w: [255, 255, 255, 255],
@@ -114,9 +131,8 @@ export function encodePixelArt(grid: string[], palette: Record<string, Rgba>): B
   ]);
 }
 
-/** The built-in avatar PNG for `agentId`, or null for agents without one (they keep the emoji). */
-export function defaultAgentAvatar(agentId: string): Buffer | null {
-  const plumage = PLUMAGE[agentId];
-  if (!plumage) return null;
+/** The built-in avatar PNG for `agentId`: its own plumage, or one picked by id for other agents. */
+export function defaultAgentAvatar(agentId: string): Buffer {
+  const plumage = plumageFor(agentId);
   return encodePixelArt(avatarGrid(), { ...FIXED, c: plumage.disc, o: plumage.wing, b: plumage.body, d: plumage.wing });
 }

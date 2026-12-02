@@ -29,14 +29,17 @@ describe('loadAgentIcons', () => {
     expect(claude.readUInt32BE(16)).toBe(144);
     expect(claude.readUInt32BE(20)).toBe(144);
     expect(defaultAgentAvatar('codex')).not.toEqual(claude);
-    expect(defaultAgentAvatar('unknown-agent')).toBeNull();
+    // Other agents (ACP) get one of a few extra plumages, the same one every time.
+    expect(defaultAgentAvatar('gemini')).toEqual(defaultAgentAvatar('gemini'));
+    expect(defaultAgentAvatar('gemini')).not.toEqual(claude);
+    expect(new Set(['gemini', 'opencode', 'goose', 'qwen', 'kimi'].map((id) => defaultAgentAvatar(id).toString('base64'))).size).toBeGreaterThan(1);
   });
 
-  it('uploads the built-in avatars when there is no icon dir, skipping agents without one', async () => {
+  it('uploads the built-in avatars when there is no icon dir', async () => {
     const uploaded: Buffer[] = [];
     const upload = vi.fn(async (content: Buffer) => { uploaded.push(content); return `img_${uploaded.length}`; });
-    await expect(load(upload, 'cli_a', ['claude-code', 'codex', 'other'])).resolves.toEqual({ 'claude-code': 'img_1', codex: 'img_2' });
-    expect(uploaded).toEqual([defaultAgentAvatar('claude-code'), defaultAgentAvatar('codex')]);
+    await expect(load(upload, 'cli_a', ['claude-code', 'codex', 'gemini'])).resolves.toEqual({ 'claude-code': 'img_1', codex: 'img_2', gemini: 'img_3' });
+    expect(uploaded).toEqual([defaultAgentAvatar('claude-code'), defaultAgentAvatar('codex'), defaultAgentAvatar('gemini')]);
   });
 
   it('prefers a logo in the icon dir and uploads each image once per app and content', async () => {

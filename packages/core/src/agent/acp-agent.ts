@@ -18,6 +18,25 @@ export const RESERVED_AGENT_IDS: ReadonlySet<string> = new Set(['claude-code', '
 export type AcpAgentConfig = { id: string; command: string; args: string[] };
 
 /**
+ * Env passed to ACP agents on top of the base env: the provider settings the common ACP agents
+ * (Gemini CLI, claude-agent-acp, codex-acp, OpenCode) read. Anything else goes through WB_ACP_ENV.
+ */
+export const ACP_PASSTHROUGH_KEYS: readonly string[] = [
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_MODEL',
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_LOCATION',
+  'GOOGLE_GENAI_USE_VERTEXAI',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'CODEX_HOME',
+];
+
+/**
  * Parses `WB_ACP_AGENTS`: `id=command args; id2=command args`. Throws on a malformed entry,
  * a bad or reserved id, or a duplicate.
  */
@@ -57,7 +76,7 @@ export class AcpAgent extends CLISubprocessAgent {
   readonly id: string;
   readonly displayName: string;
 
-  constructor(readonly config: AcpAgentConfig, private readonly bridgeMainPath: string = acpBridgeMainPath()) {
+  constructor(readonly config: AcpAgentConfig, readonly bridgeMainPath: string = acpBridgeMainPath()) {
     super();
     this.id = config.id;
     this.displayName = displayNameOf(config.id);

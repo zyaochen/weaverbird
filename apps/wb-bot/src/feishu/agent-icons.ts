@@ -36,7 +36,7 @@ function readCache(path: string): Record<string, string> {
  * Uploads each agent's header icon (its logo in `dir`, else the built-in avatar) and returns
  * agentId → image_key. An image_key only works for the app that uploaded it, so the cache in
  * `dataDir` is keyed by app id and image hash, and a changed image is uploaded again. An agent
- * with no image, or whose logo is oversized or fails to upload, keeps its emoji.
+ * whose logo is oversized or fails to upload keeps its emoji.
  */
 export async function loadAgentIcons(opts: {
   dir: string;
@@ -54,7 +54,6 @@ export async function loadAgentIcons(opts: {
   for (const agentId of agentIds) {
     const path = findAgentIconFile(dir, agentId) ?? 'built-in';
     const content = path === 'built-in' ? defaultAgentAvatar(agentId) : readFileSync(path);
-    if (!content) continue;
     if (content.length > ICON_MAX_BYTES) {
       logger.warn({ agentId, path, bytes: content.length }, 'agent icon is larger than 1 MB, keeping the emoji');
       continue;

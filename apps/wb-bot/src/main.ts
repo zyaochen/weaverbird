@@ -125,9 +125,9 @@ async function main(): Promise<void> {
   const botHeartbeat = startBotHeartbeat({ dataDir: env.dataDir, botId: env.botId });
   logger.info({ botId: env.botId }, '💓 bot self-heartbeat started');
 
-  logger.info({ dataDir: env.dataDir, claudeCommand: env.claudeCommand, codexCommand: env.codexCommand }, '🚀 starting wb-bot');
+  logger.info({ dataDir: env.dataDir, claudeCommand: env.claudeCommand, codexCommand: env.codexCommand, acpAgents: env.acpAgents.map((agent) => agent.id) }, '🚀 starting wb-bot');
   const { handler, close } = await startTransport(
-    createBotAgentRegistry({ dataDir: env.dataDir, claudeCommand: env.claudeCommand, codexCommand: env.codexCommand }),
+    createBotAgentRegistry({ dataDir: env.dataDir, claudeCommand: env.claudeCommand, codexCommand: env.codexCommand, acpAgents: env.acpAgents }),
     store,
     defaultCwd,
     env.WB_CLAUDE_CONSENT_LEVEL,

@@ -94,7 +94,7 @@ function renderHelp(ctx: CommandContext): string {
     '/now',
     '/whoami — 你的 open_id, 填进 WB_ALLOWED_OPEN_IDS 用',
     '/reset-context',
-    '/mode [plan|auto|default] — 这个对话里 claude 只出方案还是直接动手',
+    '/mode [plan|auto|default] — 这个对话里 agent 只出方案还是直接动手 (claude-code 和 ACP agent)',
     '/new [名字] — 存档当前会话, 开一个新的',
     '/sessions — 列出存档的会话 (/sessions rm <名字> 删除)',
     '/switch <名字或序号> — 切回存档的会话',

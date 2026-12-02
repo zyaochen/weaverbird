@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import Database from 'better-sqlite3';
 import { resolveDataDir } from '../../../../packages/core/src/paths.js';
+import { parseAcpAgents } from '../../../../packages/core/src/agent/acp-agent.js';
 import { commandExists, splitCommand } from '../agent-registry.js';
 import { loadBotEnvFromFile, type BotConfig } from '../config/bot-env.js';
 import { botEnvPath } from '../config/config-paths.js';
@@ -66,6 +67,15 @@ function checkAgents(config: BotConfig, exists: (command: string) => boolean): C
     const ok = exists(splitCommand(command).head);
     return { name: `agent ${agent}`, status: ok ? 'ok' : 'warn', detail: ok ? `\`${command}\` 可用` : `\`${command}\` 不在 PATH 上` };
   });
+  try {
+    for (const acp of parseAcpAgents(config.extraEnv['WB_ACP_AGENTS'])) {
+      const command = [acp.command, ...acp.args].join(' ');
+      const ok = exists(acp.command);
+      results.push({ name: `agent ${acp.id} (ACP)`, status: ok ? 'ok' : 'warn', detail: ok ? `\`${command}\` 可用` : `\`${acp.command}\` 不在 PATH 上` });
+    }
+  } catch (error) {
+    results.push({ name: 'ACP agent', status: 'error', detail: errorMessage(error) });
+  }
   if (results.length > 0 && results.every((result) => result.status !== 'ok')) {
     results.push({ name: 'agent', status: 'error', detail: '没有一个可用的 agent 命令, bot 收到消息只会回错误卡' });
   }

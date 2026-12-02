@@ -58,6 +58,15 @@ export function filterBaseEnv(input: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return output;
 }
 
+/** Bot secrets that WB_ACP_ENV cannot hand to an agent. */
+const BOT_SECRET_PREFIXES = /^(WB_|LARK_|FEISHU_)/;
+
+/** ACP passthrough: the default provider keys plus the names listed in WB_ACP_ENV (comma or space separated). */
+export function acpPassthroughKeys(defaults: readonly string[], extra: string | undefined): string[] {
+  const listed = (extra ?? '').split(/[\s,]+/).filter((key) => key && !BOT_SECRET_PREFIXES.test(key));
+  return [...new Set([...defaults, ...listed])];
+}
+
 export function buildFilteredEnv<T extends 'wb-runner' | 'agent-cli'>(
   target: T,
   input: NodeJS.ProcessEnv,
