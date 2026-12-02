@@ -56,7 +56,7 @@ describe('EventHandler continuation cards', () => {
       const total = continuations.length + 1;
       expect(continuations.every((reply) => reply.to === 'om_1')).toBe(true);
       expect(continuations.map((reply) => (reply.card['header'] as { title: { content: string } }).title.content))
-        .toEqual(continuations.map((_, i) => `⚡ Codex · codex · 续 ${i + 2}/${total}`));
+        .toEqual(continuations.map((_, i) => `⚡ Codex · 续 ${i + 2}/${total}`));
       const joined = continuations.map((reply) => JSON.stringify(reply.card)).join('');
       expect(joined).toContain('段落 29');
     } finally {

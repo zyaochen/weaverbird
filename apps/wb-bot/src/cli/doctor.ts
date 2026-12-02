@@ -13,7 +13,8 @@ import { FEISHU_SETUP_CHECKLIST } from './setup-checklist.js';
 import { nativeModuleHint } from './preflight.js';
 
 export type CheckStatus = 'ok' | 'warn' | 'error';
-export interface CheckResult { name: string; status: CheckStatus; detail: string }
+/** `notes` are printed on their own indented lines under the detail. */
+export interface CheckResult { name: string; status: CheckStatus; detail: string; notes?: string[] }
 
 export interface DoctorDeps {
   nodeVersion: string;
@@ -90,17 +91,22 @@ async function checkScopes(config: BotConfig, fetchGrantedScopes: DoctorDeps['fe
   try {
     granted = new Set(await fetchGrantedScopes(config.larkAppId, config.larkAppSecret));
   } catch (error) {
-    return { name, status: 'warn', detail: `读不到权限列表 (${errorMessage(error)}), 请按下面的清单人工核对` };
+    return { name, status: 'warn', detail: `读不到权限列表 (${errorMessage(error)})`, notes: ['请按下面的清单人工核对'] };
   }
   const has = (group: { anyOf: readonly string[] }) => group.anyOf.some((scope) => granted.has(scope));
+  const describe = (group: { label: string; anyOf: readonly string[] }) => `${group.label} (${group.anyOf[0]})`;
   const missing = REQUIRED_SCOPES.filter((group) => !has(group));
-  const optionalMissing = OPTIONAL_SCOPES.filter((group) => !has(group)).map((group) => `${group.label} (${group.anyOf[0]})`);
-  const optionalNote = optionalMissing.length > 0 ? `; 可选未开: ${optionalMissing.join('、')}` : '';
+  const optionalMissing = OPTIONAL_SCOPES.filter((group) => !has(group)).map(describe);
+  const optionalNotes = optionalMissing.length > 0 ? [`可选未开 ${optionalMissing.length} 项:`, ...optionalMissing.map((scope) => `· ${scope}`)] : [];
   if (missing.length > 0) {
-    const list = missing.map((group) => `${group.label} (${group.anyOf[0]})`).join('、');
-    return { name, status: 'error', detail: `缺少 ${list}; 开通后要发布新版本才生效${optionalNote}` };
+    return {
+      name,
+      status: 'error',
+      detail: `缺少 ${missing.length} 项必需权限, 开通后要发布新版本才生效`,
+      notes: [...missing.map((group) => `· ${describe(group)}`), ...optionalNotes],
+    };
   }
-  return { name, status: 'ok', detail: `必需权限都已开通${optionalNote}` };
+  return { name, status: 'ok', detail: '必需权限都已开通', notes: optionalNotes };
 }
 
 function checkAllowlist(config: BotConfig): CheckResult {
@@ -108,7 +114,12 @@ function checkAllowlist(config: BotConfig): CheckResult {
   try {
     const ids = parseAllowedOpenIds(config.extraEnv['WB_ALLOWED_OPEN_IDS']);
     if (ids.length > 0) return { name, status: 'ok', detail: `只响应 ${ids.length} 个人 (WB_ALLOWED_OPEN_IDS)` };
-    return { name, status: 'warn', detail: '没有设置 WB_ALLOWED_OPEN_IDS, 任何能给机器人发消息的人都能在这台电脑上执行命令; 私聊机器人发 /whoami 拿到 open_id 后填进配置文件' };
+    return {
+      name,
+      status: 'warn',
+      detail: '没有设置 WB_ALLOWED_OPEN_IDS, 任何能给机器人发消息的人都能在这台电脑上执行命令',
+      notes: ['私聊机器人发 /whoami 拿到 open_id 后填进配置文件'],
+    };
   } catch (error) {
     return { name, status: 'error', detail: errorMessage(error) };
   }
@@ -127,7 +138,7 @@ export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<
     config = loadBotEnvFromFile(configPath);
     results.push({ name: '配置文件', status: 'ok', detail: configPath });
   } catch (error) {
-    results.push({ name: '配置文件', status: 'error', detail: `${errorMessage(error)} (可以用 wb-bot init --bot ${botId} 生成)` });
+    results.push({ name: '配置文件', status: 'error', detail: errorMessage(error), notes: [`可以用 wb-bot init --bot ${botId} 生成`] });
   }
 
   if (config) {
@@ -136,7 +147,7 @@ export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<
       results.push({ name: '飞书凭证', status: 'ok', detail: `应用「${identity.appName ?? '?'}」, bot open_id ${identity.openId}` });
       results.push(await checkScopes(config, deps.fetchGrantedScopes));
     } catch (error) {
-      results.push({ name: '飞书凭证', status: 'error', detail: `取 bot 信息失败: ${errorMessage(error)} (检查 App ID / Secret, 以及是否开启了机器人能力)` });
+      results.push({ name: '飞书凭证', status: 'error', detail: `取 bot 信息失败: ${errorMessage(error)}`, notes: ['检查 App ID / Secret, 以及是否开启了机器人能力'] });
     }
     results.push(...checkAgents(config, deps.commandExists));
     results.push(checkAllowlist(config));
@@ -156,9 +167,32 @@ export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<
 }
 
 const ICON: Record<CheckStatus, string> = { ok: '✅', warn: '⚠️', error: '❌' };
+const WIDE_CHAR = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/;
 
+/** Terminal columns: CJK characters take two. */
+function displayWidth(text: string): number {
+  let width = 0;
+  for (const char of text) width += WIDE_CHAR.test(char) ? 2 : 1;
+  return width;
+}
+
+/** One aligned line per check, notes indented under it, and a count at the end. */
 export function renderDoctorReport(results: readonly CheckResult[]): string {
-  return results.map((result) => `${ICON[result.status]} ${result.name}: ${result.detail}`).join('\n');
+  const nameWidth = Math.max(...results.map((result) => displayWidth(result.name)));
+  const noteIndent = ' '.repeat(3 + nameWidth + 2);
+  const lines = results.flatMap((result) => [
+    `${ICON[result.status]} ${result.name}${' '.repeat(nameWidth - displayWidth(result.name))}  ${result.detail}`,
+    ...(result.notes ?? []).map((note) => `${noteIndent}${note}`),
+  ]);
+  const count = (status: CheckStatus) => results.filter((result) => result.status === status).length;
+  lines.push('', `共 ${results.length} 项: ${count('ok')} 通过 · ${count('warn')} 提醒 · ${count('error')} 失败`);
+  if (count('error') > 0) lines.push('先处理 ❌ 项, 改完再跑一次 wb-bot doctor');
+  return lines.join('\n');
+}
+
+/** The manual Feishu checklist is only useful until the granted scopes have been read and found complete. */
+export function needsSetupChecklist(results: readonly CheckResult[]): boolean {
+  return !results.some((result) => result.name === '应用权限' && result.status === 'ok');
 }
 
 function larkClient(appId: string, appSecret: string): Lark.Client {
@@ -179,7 +213,8 @@ export async function runDoctorCommand(botId: string, configDir: string): Promis
     },
     openSqlite: () => new Database(':memory:').close(),
   });
+  console.log(`wb-bot doctor · bot ${botId}\n`);
   console.log(renderDoctorReport(results));
-  console.log(`\n${FEISHU_SETUP_CHECKLIST}`);
+  if (needsSetupChecklist(results)) console.log(`\n${FEISHU_SETUP_CHECKLIST}`);
   return results.some((result) => result.status === 'error') ? 1 : 0;
 }

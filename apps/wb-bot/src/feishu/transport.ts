@@ -16,6 +16,9 @@ import { createGuardedCliGroupSyncTransport, createMockGroupSyncTransport, loadG
 import { BindingStore } from '../binding/store.js';
 import type { TaskIndex } from '../binding/task-index.js';
 import { readEnv } from '../config/env.js';
+import { resolveConfigDir } from '../config/config-paths.js';
+import { setAgentIcons } from '../agent-display.js';
+import { loadAgentIcons } from './agent-icons.js';
 import { createLarkBotIdentityFetcher } from './bot-identity.js';
 import { sendAdminAlert } from './admin-alert.js';
 import {
@@ -401,6 +404,22 @@ export async function startTransport(
     const message = error instanceof Error ? error.message : String(error);
     const status = typeof details['status'] === 'number' ? ` (status=${details['status']})` : '';
     throw new Error(`bot identity fetch failed for botId=${options.botId}: ${message}${status}`);
+  }
+  try {
+    setAgentIcons(await loadAgentIcons({
+      dir: process.env['WB_AGENT_ICON_DIR']?.trim() || join(resolveConfigDir(), 'icons'),
+      agentIds: registry.list().map((agent) => agent.id),
+      appId: env.LARK_APP_ID,
+      dataDir: dataDir ?? env.dataDir,
+      upload: async (image) => {
+        const uploaded = await client.im.v1.image.create({ data: { image_type: 'message', image } });
+        if (!uploaded?.image_key) throw new Error('im.image.create returned no image_key');
+        return uploaded.image_key;
+      },
+      logger,
+    }));
+  } catch (error) {
+    logger.warn({ error: extractErrorDetails(error) }, 'agent icons not loaded, cards keep the emoji');
   }
   const captainEnabled = process.env['WB_MODE'] === 'multi-bot' && options.botId === 'default' && process.env['WB_DISABLE_CAPTAIN'] !== 'true' && process.env['WB_DISABLE_CAPTAIN'] !== '1';
   const captainStore = captainEnabled ? createCaptainSessionStore({ env: { ...process.env, WB_DATA_DIR: dataDir ?? '' } }) : undefined;

@@ -1,5 +1,6 @@
 import type { StreamState, ToolEntry } from './stream-state.js';
-import { getAgentDisplay } from '../agent-display.js';
+import { getAgentDisplay, getAgentIcon } from '../agent-display.js';
+import { describeRunError } from './error-text.js';
 import { splitMarkdown, toFeishuMarkdown } from './markdown-style.js';
 
 /**
@@ -39,29 +40,51 @@ function formatElapsed(startedAt: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function shortCwd(cwd: string | undefined): string {
+export function shortCwd(cwd: string | undefined): string {
   if (!cwd) return '-';
   const home = process.env['HOME'] ?? '';
   if (home && cwd.startsWith(home)) return `~${cwd.slice(home.length)}`;
   return cwd;
 }
 
-function statusBadge(state: StreamState): string {
-  if (state.stopState === 'stopped') return '⏹ stopped';
-  if (state.stopState === 'stopping') return '🟡 stopping';
-  if (state.terminalState === 'error') return '🔴 error';
-  if (state.terminalState === 'done') return '✅ 完成';
-  return '🟢 running';
+function statusBadge(state: StreamState): { label: string; template: string } {
+  if (state.stopState === 'stopped') return { label: '⏹ 已停止', template: 'grey' };
+  if (state.stopState === 'stopping') return { label: '🟡 停止中', template: 'grey' };
+  if (state.terminalState === 'error') return { label: '🔴 出错', template: 'red' };
+  if (state.terminalState === 'done') return { label: '✅ 完成', template: 'green' };
+  return { label: '🟢 运行中', template: 'blue' };
 }
 
+/** The agent's name, after its emoji unless the header shows its logo. */
 function agentLine(state: StreamState): string {
-  return `${getAgentDisplay(state.agentId).emoji} ${state.agentDisplayName} · ${state.agentId}`;
+  if (getAgentIcon(state.agentId)) return state.agentDisplayName;
+  return `${getAgentDisplay(state.agentId).emoji} ${state.agentDisplayName}`;
 }
 
-function buildHeader(state: StreamState, withElapsed: boolean): string {
+function agentHeader(state: StreamState, title: string): Record<string, unknown> {
+  const imgKey = getAgentIcon(state.agentId);
+  return {
+    title: { tag: 'plain_text', content: title },
+    ...(imgKey ? { icon: { tag: 'custom_icon', img_key: imgKey } } : {}),
+  };
+}
+
+/** Agent name as the title; status, session, elapsed time and cwd as the subtitle. */
+function buildHeader(state: StreamState, withElapsed: boolean): Record<string, unknown> {
+  const badge = statusBadge(state);
+  // System cards (command replies, notices) have no run: only flag the ones that report a problem.
+  if (state.agentId === 'system') {
+    const title = { tag: 'plain_text', content: agentLine(state) };
+    if (state.terminalState === 'done' && state.stopState === 'running') return { title };
+    return { title, subtitle: { tag: 'plain_text', content: badge.label }, template: badge.template };
+  }
   const sessionLine = state.sessionShortId ? ` · #${state.sessionShortId}` : '';
   const elapsed = withElapsed ? ` · ${formatElapsed(state.startedAt)}` : '';
-  return `${agentLine(state)}\n${statusBadge(state)}${sessionLine}${elapsed} · ${shortCwd(state.cwd)}`;
+  return {
+    ...agentHeader(state, agentLine(state)),
+    subtitle: { tag: 'plain_text', content: `${badge.label}${sessionLine}${elapsed} · ${shortCwd(state.cwd)}` },
+    template: badge.template,
+  };
 }
 
 function truncate(text: string, maxChars: number): string {
@@ -147,7 +170,7 @@ export function renderContinuationCard(state: StreamState, chunk: string, index:
   return {
     schema: '2.0',
     config: { wide_screen_mode: true, summary: { content: `续 ${index}/${total}` } },
-    header: { title: { tag: 'plain_text', content: `${agentLine(state)} · 续 ${index}/${total}` } },
+    header: agentHeader(state, `${agentLine(state)} · 续 ${index}/${total}`),
     body: { elements: [{ tag: 'markdown', content: chunk }] },
   };
 }
@@ -173,20 +196,26 @@ function stopButtonText(state: StreamState): string {
   return '停止';
 }
 
-function buttonRow(buttons: Array<Record<string, unknown>>): Record<string, unknown> {
+/** Buttons packed to the left at their natural width; weighted columns stretch them across the card. */
+export function buttonRow(buttons: Array<Record<string, unknown>>): Record<string, unknown> {
   return {
     tag: 'column_set',
+    horizontal_spacing: '8px',
     columns: buttons.map((button) => ({
       tag: 'column',
-      width: 'weighted',
-      weight: 1,
+      width: 'auto',
       elements: [button],
     })),
   };
 }
 
-function callbackButton(label: string, action: string, type: 'default' | 'primary_filled' = 'default'): Record<string, unknown> {
-  return { tag: 'button', text: { tag: 'plain_text', content: label }, type, behaviors: [{ type: 'callback', value: { action } }] };
+export function callbackButton(
+  label: string,
+  action: string | Record<string, unknown>,
+  type: 'default' | 'primary_filled' = 'default',
+): Record<string, unknown> {
+  const value = typeof action === 'string' ? { action } : action;
+  return { tag: 'button', text: { tag: 'plain_text', content: label }, type, behaviors: [{ type: 'callback', value }] };
 }
 
 /** 结束卡的后续操作; 回调里校验发起人, 见 EventHandler.handleRunFollowUpAction. */
@@ -236,22 +265,9 @@ function buildActionElements(state: StreamState): Array<Record<string, unknown>>
     }];
   }
 
-  const buttons: Array<Record<string, unknown>> = [
-    {
-      tag: 'button',
-      text: { tag: 'plain_text', content: stopButtonText(state) },
-      type: 'primary_filled',
-      behaviors: [{ type: 'callback', value: { action: 'stop' } }],
-    },
-  ];
-
+  const buttons = [callbackButton(stopButtonText(state), 'stop', 'primary_filled')];
   if (state.adminCancelEnabled && state.sessionShortId) {
-    buttons.push({
-      tag: 'button',
-      text: { tag: 'plain_text', content: '叫停' },
-      type: 'default',
-      behaviors: [{ type: 'callback', value: { action: 'admin_cancel', shortId: state.sessionShortId } }],
-    });
+    buttons.push(callbackButton('叫停', { action: 'admin_cancel', shortId: state.sessionShortId }));
   }
 
   return [buttonRow(buttons)];
@@ -280,7 +296,7 @@ function summaryText(state: StreamState): string {
   if (isLiveState(state)) return `${state.agentDisplayName} 处理中…`;
   if (state.stopState === 'stopping') return '停止中…';
   if (state.stopState === 'stopped') return '已停止';
-  if (state.terminalState === 'error') return `出错: ${(state.errorMessage ?? '').slice(0, 50)}`;
+  if (state.terminalState === 'error') return (describeRunError(state)?.headline ?? '出错了').slice(0, 50);
   const firstLine = state.text.split('\n').find((line) => line.trim()) ?? '';
   return firstLine.replace(/[#*`>|]/g, '').trim().slice(0, 60) || '已完成';
 }
@@ -294,7 +310,7 @@ function renderLiveCard(state: StreamState): Record<string, unknown> {
       streaming_config: STREAMING_CONFIG,
       summary: { content: summaryText(state) },
     },
-    header: { title: { tag: 'plain_text', content: buildHeader(state, false) } },
+    header: buildHeader(state, false),
     body: {
       elements: [
         { tag: 'markdown', element_id: CARD_ELEMENT_IDS.process, content: liveProcessText(state), text_size: 'notation' },
@@ -317,6 +333,20 @@ function toolsPanel(state: StreamState): Record<string, unknown> {
   return collapsiblePanel(title, body, failed > 0 ? 'red' : 'grey');
 }
 
+function errorElements(state: StreamState, text: string): Array<Record<string, unknown>> {
+  const view = describeRunError(state);
+  if (!view) return [];
+  // claude 遇到 API 错误时会把同一句错误也作为正文输出, 正文已经以它结尾就不再重复一遍.
+  const detail = view.detail && !text.endsWith(view.detail) ? truncate(view.detail, 2000) : undefined;
+  const elements: Array<Record<string, unknown>> = [{
+    tag: 'markdown',
+    content: detail && !view.collapsed ? `**${view.headline}**\n${detail}` : `**${view.headline}**`,
+  }];
+  if (detail && view.collapsed) elements.push(collapsiblePanel('📄 详细输出', detail, 'red'));
+  if (view.hint) elements.push({ tag: 'markdown', content: `💡 ${view.hint}`, text_size: 'notation' });
+  return elements;
+}
+
 function renderStaticCard(state: StreamState): Record<string, unknown> {
   const sections: Array<Record<string, unknown>> = [];
   const text = state.text.trim();
@@ -332,24 +362,16 @@ function renderStaticCard(state: StreamState): Record<string, unknown> {
   const chunks = answerChunks(state);
   if (chunks.length > 0) sections.push({ tag: 'markdown', content: truncate(chunks[0]!, MAIN_TEXT_MAX) });
   if (chunks.length > 1) sections.push({ tag: 'markdown', content: `📄 输出较长, 共 ${chunks.length} 张卡, 后续见下方「续」卡`, text_size: 'notation' });
-  // claude 遇到 API 错误时会把同一句错误也作为正文输出, 正文已经以它结尾就不再重复一遍.
-  const errorMessage = state.errorMessage?.trim();
-  if (errorMessage && !text.endsWith(errorMessage)) sections.push({ tag: 'markdown', content: `**Error**\n${truncate(errorMessage, 2000)}` });
+  sections.push(...errorElements(state, text));
+  // Agent and cwd are already in the header; the footer is one small line.
   if (state.includeMeta) {
-    const meta = [
-      `agent: ${state.agentId}`,
-      `cwd: ${state.cwd ?? '-'}`,
-      `context: ${state.hasContext ? '有' : '无'}`,
-      `model: ${state.model ?? '-'}`,
-    ];
-    const usage = usageText(state);
-    if (usage) meta.push(`usage: ${usage}`);
-    sections.push({ tag: 'markdown', content: meta.join('\n'), text_size: 'notation' });
+    const meta = [state.model, state.hasContext ? '接着上次的对话' : '新对话', usageText(state)].filter(Boolean);
+    sections.push({ tag: 'markdown', content: meta.join(' · '), text_size: 'notation' });
   }
   const card = {
     schema: '2.0',
     config: { wide_screen_mode: true, summary: { content: summaryText(state) } },
-    header: { title: { tag: 'plain_text', content: buildHeader(state, true) } },
+    header: buildHeader(state, true),
     body: {
       elements: [...sections, ...artifactElements(state), ...buildActionElements(state)],
     },

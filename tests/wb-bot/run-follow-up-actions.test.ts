@@ -81,8 +81,11 @@ describe('run card follow-up buttons', () => {
 
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(store.getContinuation('default', 'u1', 't1', 'codex')).toBeTruthy();
-      expect(await click('run_reset')).toEqual({ toast: { type: 'success', content: '已清空 codex 上下文, 下一条消息开新会话' } });
+      const token = store.getContinuation('default', 'u1', 't1', 'codex');
+      expect(await click('run_reset')).toEqual({ toast: { type: 'success', content: expect.stringMatching(/^旧会话存为「.+」, 下一条消息开新会话$/) } });
       expect(store.getContinuation('default', 'u1', 't1', 'codex')).toBeFalsy();
+      // The old conversation is archived, not dropped.
+      expect(store.listSavedSessions('default', 'u1', 't1')).toMatchObject([{ agentId: 'codex', continuationToken: token }]);
 
       expect(await handler.handleCardAction({ eventId: 'x', userOpenId: 'u1', threadId: 'chat', messageId: 'unknown-card', action: 'run_retry' }))
         .toEqual({ toast: { type: 'info', content: '这张卡的上下文已失效, 请直接发消息' } });

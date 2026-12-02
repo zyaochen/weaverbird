@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CARD_ELEMENT_IDS, MAIN_TEXT_MAX, answerChunks, renderCard, renderContinuationCard, withoutStreaming } from '../../apps/wb-bot/src/feishu/card-renderer.js';
 import { createInitialState } from '../../apps/wb-bot/src/feishu/stream-state.js';
+import { setAgentIcons } from '../../apps/wb-bot/src/agent-display.js';
 
 describe('card renderer', () => {
   it('renders SC-14 header and both stop/admin-cancel entry buttons when admin cancel is enabled', () => {
@@ -11,16 +12,19 @@ describe('card renderer', () => {
       adminCancelEnabled: true,
     };
     const card = renderCard(state) as {
-      header: { title: { content: string } };
+      header: { title: { content: string }; subtitle: { content: string }; template: string };
       body: { elements: Array<{ tag: string; columns?: Array<{ elements: Array<{ text?: { content: string }; behaviors?: Array<{ type: string; value: { action: string; shortId?: string } }> }> }> }> };
     };
-    expect(card.header.title.content).toContain('⚡ Codex · codex');
-    expect(card.header.title.content).toContain('🟢 running · #session-a1');
+    expect(card.header.title.content).toBe('⚡ Codex');
+    expect(card.header.subtitle.content).toContain('🟢 运行中 · #session-a1');
+    expect(card.header.template).toBe('blue');
     const actionRow = card.body.elements.find((element) => element.tag === 'column_set');
     expect(actionRow?.columns?.[0]?.elements[0]?.text?.content).toBe('停止');
     expect(actionRow?.columns?.[0]?.elements[0]?.behaviors?.[0]).toEqual({ type: 'callback', value: { action: 'stop' } });
     expect(actionRow?.columns?.[1]?.elements[0]?.text?.content).toBe('叫停');
     expect(actionRow?.columns?.[1]?.elements[0]?.behaviors?.[0]).toEqual({ type: 'callback', value: { action: 'admin_cancel', shortId: 'session-a1' } });
+    // Buttons keep their natural width instead of stretching across the card.
+    expect(actionRow?.columns?.map((column) => (column as { width?: string }).width)).toEqual(['auto', 'auto']);
   });
 
   it('renders stopped and done states distinctly in SC-14 header', () => {
@@ -29,11 +33,11 @@ describe('card renderer', () => {
       stopState: 'stopped',
       tools: [{ id: 'item_1', name: 'shell', input: {}, output: './README.md' }],
     }) as {
-      header: { title: { content: string } };
+      header: { title: { content: string }; subtitle: { content: string }; template: string };
       body: { elements: Array<{ tag: string; content?: string }> };
     };
     const done = renderCard({ ...createInitialState('claude-code', 'Claude Code', 'Claude Code'), terminalState: 'done', stopState: 'stopped' }) as {
-      header: { title: { content: string } };
+      header: { title: { content: string }; subtitle: { content: string }; template: string };
       body: { elements: Array<{ tag: string; content?: string }> };
     };
     const commandDone = renderCard({
@@ -42,12 +46,12 @@ describe('card renderer', () => {
       includeMeta: false,
       text: 'agent: codex\ncwd: -\n上下文: 无',
     }) as {
-      header: { title: { content: string } };
+      header: { title: { content: string }; subtitle: { content: string }; template: string };
       body: { elements: Array<{ tag: string; content?: string }> };
     };
-    expect(stopped.header.title.content).toContain('⏹ stopped');
-    expect(done.header.title.content).toContain('⏹ stopped');
-    expect(done.header.title.content).not.toContain('✅ 完成');
+    expect(stopped.header.subtitle.content).toContain('⏹ 已停止');
+    expect(done.header.subtitle.content).toContain('⏹ 已停止');
+    expect(done.header.subtitle.content).not.toContain('✅ 完成');
     expect(stopped.body.elements.at(-1)).toEqual({ tag: 'markdown', content: '操作: 已停止' });
     expect(done.body.elements.at(-1)).toEqual({ tag: 'markdown', content: '操作: 已停止' });
     expect(stopped.body.elements.some((element) => element.content?.includes('shell (item_1)'))).toBe(false);
@@ -94,7 +98,7 @@ describe('card renderer', () => {
     const state = { ...createInitialState('codex', 'Codex', 'Codex'), text: '# Title\nbody', sessionShortId: 's1' };
     const card = renderCard(state) as {
       config: Record<string, unknown>;
-      header: { title: { content: string } };
+      header: { title: { content: string }; subtitle: { content: string }; template: string };
       body: { elements: Array<{ element_id?: string; content?: string }> };
     };
     expect(card.config['streaming_mode']).toBe(true);
@@ -133,7 +137,7 @@ describe('card renderer', () => {
     expect(panel?.header?.title.content).toBe('🧰 **5 个工具调用** · 1 个失败');
     expect(panel?.elements?.[0]?.content.split('\n')).toHaveLength(6);
     expect(panel?.elements?.[0]?.content).toContain('ENOENT');
-    expect(done.body.elements.some((element) => element.content?.includes('usage: tokens 12.3k in / 678 out · $0.042'))).toBe(true);
+    expect(done.body.elements.some((element) => element.content === '新对话 · tokens 12.3k in / 678 out · $0.042')).toBe(true);
   });
 
   it('shows input notices and the queued count', () => {
@@ -148,25 +152,31 @@ describe('card renderer', () => {
       stopState: 'stopping',
       terminalState: 'error',
       errorMessage: 'aborted',
-    }) as { header: { title: { content: string } } };
+    }) as { header: { title: { content: string }; subtitle: { content: string }; template: string } };
     const stoppedWithError = renderCard({
       ...createInitialState('claude-code', 'Claude Code', 'Claude Code'),
       stopState: 'stopped',
       terminalState: 'error',
       errorMessage: 'aborted',
-    }) as { header: { title: { content: string } } };
+    }) as { header: { title: { content: string }; subtitle: { content: string }; template: string } };
     const restartCard = renderCard({
       ...createInitialState('system', 'Weaverbird', 'bot'),
       stopState: 'running',
       terminalState: 'error',
       errorMessage: '服务重启',
-    }) as { header: { title: { content: string } } };
+    }) as { header: { title: { content: string }; subtitle: { content: string }; template: string } };
 
-    expect(stoppingWithError.header.title.content).toContain('🟡 stopping');
-    expect(stoppingWithError.header.title.content).not.toContain('🔴 error');
-    expect(stoppedWithError.header.title.content).toContain('⏹ stopped');
-    expect(stoppedWithError.header.title.content).not.toContain('🔴 error');
-    expect(restartCard.header.title.content).toContain('🔴 error');
+    expect(stoppingWithError.header.subtitle.content).toContain('🟡 停止中');
+    expect(stoppingWithError.header.subtitle.content).not.toContain('🔴 出错');
+    expect(stoppedWithError.header.subtitle.content).toContain('⏹ 已停止');
+    expect(stoppedWithError.header.subtitle.content).not.toContain('🔴 出错');
+    expect(restartCard.header.subtitle.content).toContain('🔴 出错');
+    expect(restartCard.header.template).toBe('red');
+  });
+
+  it('gives command reply cards a plain title without a run status line', () => {
+    const reply = renderCard({ ...createInitialState('system', 'Weaverbird', 'bot'), text: '已切到 plan', includeMeta: false, terminalState: 'done' }) as { header: Record<string, unknown> };
+    expect(reply.header).toEqual({ title: { tag: 'plain_text', content: '🤖 Weaverbird' } });
   });
 
   it('does not repeat the error when the answer text already ends with it', () => {
@@ -178,7 +188,7 @@ describe('card renderer', () => {
       errorMessage: message,
     }) as { body: unknown }).body);
     expect(echoed.split('socket connection was closed').length - 1).toBe(1);
-    expect(echoed).not.toContain('**Error**');
+    expect(echoed).toContain('**❌ 出错了**');
 
     const separate = JSON.stringify(renderCard({
       ...createInitialState('claude-code', 'Claude Code', 'Claude Code'),
@@ -186,7 +196,40 @@ describe('card renderer', () => {
       terminalState: 'error',
       errorMessage: 'child exited with code 1',
     }));
-    expect(separate).toContain('**Error**');
+    expect(separate).toContain('**❌ agent 进程异常退出 (退出码 1)**');
+  });
+
+  it('folds the stderr tail of a crashed agent and points at the follow-up buttons', () => {
+    const card = renderCard({
+      ...createInitialState('claude-code', 'Claude Code', 'Claude Code'),
+      terminalState: 'error',
+      errorMessage: 'child exited with code 2\nTypeError: boom',
+    }) as { config: { summary: { content: string } }; body: { elements: Array<{ tag: string; content?: string; text_size?: string; elements?: Array<{ content: string }> }> } };
+    const panel = card.body.elements.find((element) => element.tag === 'collapsible_panel');
+    expect(panel?.elements?.[0]?.content).toBe('TypeError: boom');
+    expect(card.body.elements.find((element) => element.content?.startsWith('💡'))).toMatchObject({ text_size: 'notation' });
+    expect(card.config.summary.content).toBe('❌ agent 进程异常退出 (退出码 2)');
+  });
+});
+
+describe('agent logos', () => {
+  it('puts the uploaded logo in the header icon slot and drops the emoji, other agents keep theirs', () => {
+    setAgentIcons({ 'claude-code': 'img_v3_claude' });
+    try {
+      type Header = { title: { content: string }; icon?: { tag: string; img_key: string } };
+      const claude = renderCard({ ...createInitialState('claude-code', 'Claude Code', 'Claude Code'), terminalState: 'done' }) as { header: Header };
+      expect(claude.header.title.content).toBe('Claude Code');
+      expect(claude.header.icon).toEqual({ tag: 'custom_icon', img_key: 'img_v3_claude' });
+      const live = renderCard(createInitialState('claude-code', 'Claude Code', 'Claude Code')) as { header: Header };
+      expect(live.header.icon).toEqual(claude.header.icon);
+      const continuation = renderContinuationCard({ ...createInitialState('claude-code', 'Claude Code', 'Claude Code'), text: 'x' }, 'x', 2, 3) as { header: Header };
+      expect(continuation.header).toMatchObject({ title: { content: 'Claude Code · 续 2/3' }, icon: { img_key: 'img_v3_claude' } });
+      const codex = renderCard(createInitialState('codex', 'Codex', 'Codex')) as { header: Header };
+      expect(codex.header.title.content).toBe('⚡ Codex');
+      expect(codex.header.icon).toBeUndefined();
+    } finally {
+      setAgentIcons({});
+    }
   });
 });
 
@@ -204,8 +247,8 @@ describe('long answers', () => {
     const main = JSON.stringify(renderCard(state));
     expect(main).toContain(`共 ${chunks.length} 张卡`);
     expect(main).not.toContain('已降级显示');
-    const continuation = renderContinuationCard(state, chunks[1]!, 2, chunks.length) as { header: { title: { content: string } } };
-    expect(continuation.header.title.content).toBe(`🧠 Claude Code · claude-code · 续 2/${chunks.length}`);
+    const continuation = renderContinuationCard(state, chunks[1]!, 2, chunks.length) as { header: { title: { content: string }; subtitle: { content: string }; template: string } };
+    expect(continuation.header.title.content).toBe(`🧠 Claude Code · 续 2/${chunks.length}`);
 
     const liveCard = JSON.stringify(renderCard({ ...state, terminalState: 'running' }));
     expect(liveCard).toContain('结束后分卡发送全文');

@@ -248,6 +248,8 @@ wb-bot 永远以 backend 进程 `spawn agent CLI`, 无 TTY 无 stdin. 任何 cla
 2. **其余 4 档 (`strict` / `normal` / `relaxed` / `auto`)**: 一律附加 `--dangerously-skip-permissions` 短路底层 CLI permission UI. consent gating 由 **wb-bot 自身的上层产品面**承担 (W2.6 Consent Card 路线), 不依赖 claude 自身的 trust/permission UI.
 3. **`strict` 别名化**: 在 `bot-env.ts` `normalizeBotConsentLevel` 入口把 `strict` alias 为 `plan-only` — 因为 strict 语义 = "ask me for everything" 在无 TTY 环境无法兑现, 最接近的可兑现等价物是 `plan-only` (功能等价于 wb-bot 能保证的最严模式).
 
+**按对话收紧** (2026-12): 聊天里 `/mode plan|auto|default` 可以为单个对话覆盖 level, 存在 `thread_binding.consent_level`. `.env` 的 level 是上限, 覆盖只能更严 (按 `plan-only < normal < relaxed < auto` 比较), 见 `apps/wb-bot/src/commands/mode.ts` `resolveConsentLevel`. 兑现方式与上面一致.
+
 **与 wb-cli 的差异**:
 
 wb-cli (`apps/wb-cli/src/main.ts`) 走 canonical `AgentAdapter.run()`, 直接交给 core CLI mapping, **不附加** `--dangerously-skip-permissions`. 用户在 terminal 自己回答 prompt.

@@ -110,10 +110,11 @@ SC-13 (新, plan v1 §4.4): 卡片渲染严格不发新 message, 仅 patch 现�
   - tool_progress / text_delta / tool_result / done 全部 PATCH 进同一卡片
   - 不允许在 thread 内追加新消息体 (原因: 飞书 thread 已经是天然时间线; 卡片是 active state, 不是事件流)
 
-SC-14 (新, plan v1 §4.4): header 标准化
-  - line 1: <emoji> <displayName> · <agentId>     (e.g. "🧠 Claude Code · claude-code")
-  - line 2: <status badge> · <elapsed> · <cwd-tail>
-    例: "🟢 running · 02:15 · ~/services/api"
+SC-14 (新, plan v1 §4.4): header 标准化 (2026-12 起: 飞书 header title + subtitle + template 颜色)
+  - title:    <emoji> <displayName>     (e.g. "🧠 Claude Code"; 不再重复 agentId)
+  - subtitle: <status badge> · #<session> · <elapsed> · <cwd-tail>
+    例: "🟢 运行中 · #af55 · 02:15 · ~/services/api"; 状态词: 运行中 / 停止中 / 已停止 / 出错 / 完成
+  - 下面的视觉示意是 W2 时的两行纯文本形态
   - emoji 来自 wb-bot 内部 metadata (apps/wb-bot/src/agent-display.ts), 不来自 adapter 字段
     (D.M-3 决议: 跟 §5.1 一致)
 
@@ -209,11 +210,11 @@ wb-bot 内部 static metadata map:
 
 CardRenderer 渲染规则:
   meta = AGENT_DISPLAY[adapter.id] ?? { emoji: '🤖', supportsSubagent: false }
-  header = `${meta.emoji} ${adapter.displayName} · ${adapter.id}`
-  例: "🧠 Claude Code · claude-code"
-      "⚡ Codex · codex"
-      "🔧 Mira · mira-cli"
-      "🤖 Custom-Agent · custom" (注册了 adapter 但未在 metadata map 内)
+  header title = `${meta.emoji} ${adapter.displayName}` (2026-12 前带 ` · ${adapter.id}`)
+  例: "🧠 Claude Code"
+      "⚡ Codex"
+      "🔧 Mira"
+      "🤖 Custom-Agent" (注册了 adapter 但未在 metadata map 内)
 ```
 
 **为什么不进 core types**:
@@ -246,13 +247,13 @@ CardRenderer 渲染规则:
 ### 5.3 cwd 渲染 (W1 已有, W2 调整为 header 第二行)
 
 ```
-卡片 header 形态 (W2, SC-14):
-  line 1: `${emoji} ${displayName} · ${agentId}`
-  line 2: `${statusBadge} · ${elapsed} · ${shortCwd}`
-  
+卡片 header 形态 (SC-14, 2026-12 起):
+  title:    `${emoji} ${displayName}`
+  subtitle: `${statusBadge} · #${session} · ${elapsed} · ${shortCwd}`
+
   例:
-    🧠 Claude Code · claude-code
-    🟢 running · 02:15 · ~/code/foo
+    🧠 Claude Code
+    🟢 运行中 · #af55 · 02:15 · ~/code/foo
 ```
 
 ### 5.4 outcome A vs outcome C UI 对照 (Phase 4 C3 sync, plan v1 §7 D6)

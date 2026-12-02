@@ -7,8 +7,9 @@ import { ClaudeCodeAgent } from '../../packages/core/src/agent/claude-code.js';
 import { runStopSignalPath } from '../../packages/core/src/paths.js';
 import { readStopReason } from '../../packages/core/src/runner/stop-signal.js';
 import { BindingStore } from '../../apps/wb-bot/src/binding/store.js';
-import { EventHandler } from '../../apps/wb-bot/src/feishu/event-handler.js';
-import { createInitialState } from '../../apps/wb-bot/src/feishu/stream-state.js';
+import { EventHandler, runEndReason } from '../../apps/wb-bot/src/feishu/event-handler.js';
+import { createInitialState, reduceStreamState } from '../../apps/wb-bot/src/feishu/stream-state.js';
+import { stopMessage } from '../../packages/core/src/runner/stop-signal.js';
 
 const roots: string[] = [];
 
@@ -60,5 +61,12 @@ describe('stop reasons written by the bot', () => {
     expect(readStopReason(signalPath)).toBe('user');
     handler.dispose();
     store.close();
+  });
+
+  it('treats the error event of a requested stop as a cancel, not a failure', () => {
+    const running = createInitialState('claude-code', 'Claude Code', 'Claude Code');
+    const stopped = reduceStreamState({ ...running, stopState: 'stopping' }, { type: 'error', message: stopMessage('user') });
+    expect(runEndReason(stopped)).toBe('cancelled');
+    expect(runEndReason(reduceStreamState(running, { type: 'error', message: 'child exited with code 1' }))).toBe('failed');
   });
 });

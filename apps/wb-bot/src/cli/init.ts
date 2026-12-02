@@ -84,7 +84,8 @@ function checkCwd(value: string): string | null {
 export async function runInit(opts: { botId?: string; force?: boolean }, deps: InitDeps): Promise<number> {
   const { prompter, print } = deps;
   try {
-    print('生成 wb-bot 配置. 回车使用方括号里的默认值.\n');
+    print('生成 wb-bot 配置. 回车使用方括号里的默认值.');
+    print('\n1/3 飞书应用');
     const botId = await askValid(prompter, 'bot id', (v) => validateBotId(v).reason ?? null, { defaultValue: opts.botId ?? 'default' }, print);
     const target = botEnvPath(deps.configDir, botId);
     if (existsSync(target) && !opts.force) {
@@ -93,19 +94,32 @@ export async function runInit(opts: { botId?: string; force?: boolean }, deps: I
     }
     const appId = await askValid(prompter, '飞书 App ID (cli_ 开头)', (v) => (v.startsWith('cli_') ? null : '应以 cli_ 开头'), {}, print);
     const appSecret = await askValid(prompter, '飞书 App Secret (输入不回显)', (v) => (v ? null : '不能为空'), { secret: true }, print);
+    print('\n2/3 agent');
     const defaultCwd = await askValid(prompter, 'agent 默认工作目录', checkCwd, { defaultValue: process.cwd() }, print);
     const claudeCommand = await askValid(prompter, 'claude 命令', (v) => (v ? null : '不能为空'), { defaultValue: 'claude' }, print);
     const codexCommand = await askValid(prompter, 'codex 命令', (v) => (v ? null : '不能为空'), { defaultValue: 'codex' }, print);
+    const found = {
+      'claude-code': deps.commandExists(splitCommand(claudeCommand).head),
+      codex: deps.commandExists(splitCommand(codexCommand).head),
+    };
+    for (const [agent, ok] of Object.entries(found)) {
+      print(`  ${ok ? '✅' : '⚠️'} ${agent}: ${ok ? '命令可用' : '没有在 PATH 上找到, 装好之前这个 agent 不可用'}`);
+    }
+    print('  claude 权限模式:');
+    print('    auto       直接读写文件和执行命令; 推 main / 动环境变量 / 升级依赖 / 删工作目录外的文件时弹审批卡');
+    print('    plan-only  只出方案不动手');
     const consentLevel = await askValid(
       prompter,
-      'claude 权限模式: auto = 直接读写文件和执行命令, 只有推 main / 动环境变量 / 升级依赖 / 删工作目录外的文件时弹审批卡; plan-only = 只出方案不动手',
+      'claude 权限模式 (auto / plan-only)',
       (v) => (v === 'auto' || v === 'plan-only' ? null : '只能是 auto 或 plan-only'),
       { defaultValue: 'auto' },
       print,
     ) as InitAnswers['consentLevel'];
+    print('\n3/3 谁能用');
+    print('  不知道 open_id 就先留空, 启动后私聊机器人发 /whoami 查到再填');
     const allowedRaw = await askValid(
       prompter,
-      '允许使用机器人的人的 open_id, 逗号分隔 (不知道就先留空, 启动后私聊机器人发 /whoami 查到再填)',
+      '允许使用机器人的人的 open_id, 逗号分隔',
       (v) => {
         try {
           parseAllowedOpenIds(v);
@@ -119,13 +133,6 @@ export async function runInit(opts: { botId?: string; force?: boolean }, deps: I
     );
     const allowedOpenIds = parseAllowedOpenIds(allowedRaw);
 
-    const found = {
-      'claude-code': deps.commandExists(splitCommand(claudeCommand).head),
-      codex: deps.commandExists(splitCommand(codexCommand).head),
-    };
-    for (const [agent, ok] of Object.entries(found)) {
-      print(`  ${ok ? '✅' : '⚠️'} ${agent}: ${ok ? '命令可用' : '没有在 PATH 上找到, 装好之前这个 agent 不可用'}`);
-    }
     const available = Object.entries(found).filter(([, ok]) => ok).map(([agent]) => agent);
     const agentAllowed = available.length > 0 ? available : ['claude-code', 'codex'];
 

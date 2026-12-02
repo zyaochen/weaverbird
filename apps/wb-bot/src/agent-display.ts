@@ -15,6 +15,18 @@ export function getAgentDisplay(agentId: string): AgentDisplayMeta {
   return AGENT_DISPLAY[agentId] ?? FALLBACK;
 }
 
+// Card header logos (agentId → Feishu image_key), set once at startup by the transport. Each bot
+// runs in its own process, so one map per process is one map per Feishu app.
+let agentIcons: Readonly<Record<string, string>> = {};
+
+export function setAgentIcons(icons: Record<string, string>): void {
+  agentIcons = { ...icons };
+}
+
+export function getAgentIcon(agentId: string): string | undefined {
+  return agentIcons[agentId];
+}
+
 function validateEmoji(meta: AgentDisplayMeta, agentId: string): void {
   const { emoji } = meta;
   if (emoji.length === 0 || emoji.length > 4) {

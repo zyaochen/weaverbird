@@ -19,8 +19,10 @@ import { isCaptainEnabled } from '../captain/captain-gate.js';
 import { BindingStore, type InflightCard } from '../binding/store.js';
 import type { TaskIndex } from '../binding/task-index.js';
 import { runCommand } from '../commands/router.js';
+import { resolveConsentLevel } from '../commands/mode.js';
+import { archiveCurrentSession } from '../commands/sessions.js';
 import { allocateSessionShortId, createInitialState, reduceStreamState, type StreamState } from './stream-state.js';
-import { RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, renderCard, renderContinuationCard } from './card-renderer.js';
+import { RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, buttonRow, callbackButton, renderCard, renderContinuationCard } from './card-renderer.js';
 import { ARTIFACT_MAX_BYTES, artifactLabel, findArtifacts } from './artifacts.js';
 import { CardPipeline } from './card-pipeline.js';
 import { validateCwd } from '../security/cwd-guard.js';
@@ -425,6 +427,15 @@ const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info', serializers: er
 /** 回复 / 引用的消息已被撤回. */
 const MESSAGE_WITHDRAWN = 230011;
 
+/**
+ * Why a run that ended with an error event ended. Read after reduceStreamState, which has
+ * already moved a requested stop from 'stopping' to 'stopped'; checking for 'stopping' alone
+ * counted every stop as a failure and sent the "任务异常结束" alert.
+ */
+export function runEndReason(state: Pick<StreamState, 'stopState'>): 'cancelled' | 'failed' {
+  return state.stopState === 'running' ? 'failed' : 'cancelled';
+}
+
 function summarizeState(state: StreamState): Record<string, unknown> {
   return {
     agentId: state.agentId,
@@ -469,20 +480,11 @@ function renderRestartedCard(mode: 'resumed' | 'lost', runIdShort?: string, agen
 //   - action='watchdog_retry':  重发原 prompt(当前版本 toast 提示重发;未来接
 //     session/operator 壳回到 handleMessage).
 function renderActionButtons(actions: Array<{ action: string; label: string; primary?: boolean; value?: Record<string, unknown> }>): Record<string, unknown> {
-  return {
-    tag: 'column_set',
-    columns: actions.map((button) => ({
-      tag: 'column',
-      width: 'weighted',
-      weight: 1,
-      elements: [{
-        tag: 'button',
-        text: { tag: 'plain_text', content: button.label },
-        type: button.primary ? 'primary_filled' : 'default',
-        behaviors: [{ type: 'callback', value: { action: button.action, ...button.value } }],
-      }],
-    })),
-  };
+  return buttonRow(actions.map((button) => callbackButton(
+    button.label,
+    { action: button.action, ...button.value },
+    button.primary ? 'primary_filled' : 'default',
+  )));
 }
 
 function renderCardWithButtons(state: StreamState, actions: Array<{ action: string; label: string; primary?: boolean; value?: Record<string, unknown> }>): Record<string, unknown> {
@@ -1030,6 +1032,7 @@ export class EventHandler {
           ? () => this.captainConcurrency!.metrics.snapshot({ session_id: `${this.botId}:${event.userOpenId}:${event.threadId}` })
           : undefined,
         muteRegistry: this.muteRegistry,
+        defaultConsentLevel: this.claudeConsentLevel,
       });
       if (commandResult !== null) {
         await this.feishu.replyCard(event.messageId, renderCard({
@@ -1074,7 +1077,7 @@ export class EventHandler {
       if (!cwdResult.ok) {
         await this.feishu.replyCard(event.messageId, renderCard({
           ...createInitialState('system', 'Weaverbird', 'bot'),
-          text: '⚠️ bot 当前工作目录不在允许范围, 请先 `/cwd <dir>` 设置',
+          text: `⚠️ bot 当前工作目录不在允许范围 (${cwdResult.reason}), 请先 \`/cwd <dir>\` 设置`,
           includeMeta: false,
           terminalState: 'error',
           errorMessage: cwdResult.reason,
@@ -1380,7 +1383,7 @@ export class EventHandler {
     const homeGroupId = this.homeGroupIdFor(event);
     const botId = config.botId ?? 'default';
     const continuationToken = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id) ?? undefined;
-    const consentLevel = (this.claudeConsentLevel && agent.id === 'claude-code') ? this.claudeConsentLevel : undefined;
+    const consentLevel = this.consentLevelFor(event.userOpenId, event.threadId, agent.id);
 
     // D1: codex 路径 env passthrough 复用 core CodexAgent 的 CODEX_PASSTHROUGH_KEYS,
     // 不在此重复 keys 列表 (单一 source of truth). claude-code 路径维持原 ANTHROPIC_* 透传.
@@ -1546,7 +1549,7 @@ export class EventHandler {
       ...createInitialState(agent.id, agent.displayName, agent.displayName),
       sessionShortId: shortId,
       adminCancelEnabled: captainEnabled,
-      ...(event.notices && event.notices.length > 0 ? { notices: event.notices } : {}),
+      ...this.runNotices(event, agent.id),
     };
     const eventsReader = new EventsFileReader(join(runDir, 'events.ndjson'), 0, runnerEventMapper(agent.id, { cwd, model: codexModel }));
     const activeSession: ActiveSession = {
@@ -1636,10 +1639,11 @@ export class EventHandler {
           break;
         }
         if (output.type === 'error') {
-          const reason = activeSession.state.stopState === 'stopping' ? 'cancelled' : 'failed';
+          const reason = runEndReason(activeSession.state);
+          const cancelled = reason === 'cancelled';
           await observability.onExit({
             status: reason,
-            cancelled: activeSession.state.stopState === 'stopping',
+            cancelled,
             elapsedS: Math.max(0, Math.floor((Date.now() - activeSession.startedAt) / 1000)),
             exitMeta: /^child exited with code (?<exitCode>-?\d+)(?:\n|$)/.test(output.message)
               ? { exit_code: Number(/^child exited with code (?<exitCode>-?\d+)(?:\n|$)/.exec(output.message)?.groups?.['exitCode'] ?? null), signal: null }
@@ -1699,7 +1703,7 @@ export class EventHandler {
       ...(event.images && event.images.length > 0 ? { images: event.images } : {}),
       ...(event.attachments && event.attachments.length > 0 ? { attachments: event.attachments } : {}),
       continuationToken: this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id) ?? undefined,
-      ...(this.claudeConsentLevel && agent.id === 'claude-code' ? { consentLevel: this.claudeConsentLevel as ConsentLevel } : {}),
+      ...this.consentLevelOption(event.userOpenId, event.threadId, agent.id),
     });
     const pipeline = new CardPipeline((card) => this.feishu.updateCard(replyMessageId, card), {
       logger,
@@ -1711,7 +1715,7 @@ export class EventHandler {
       ...createInitialState(agent.id, agent.displayName, agent.displayName),
       sessionShortId: shortId,
       adminCancelEnabled: captainEnabled,
-      ...(event.notices && event.notices.length > 0 ? { notices: event.notices } : {}),
+      ...this.runNotices(event, agent.id),
     };
     const activeSession: ActiveSession = {
       scopeKey,
@@ -1810,7 +1814,7 @@ export class EventHandler {
               transport: this.calendarTransport,
             });
           }
-          await this.onCaptainRunEnded(event.userOpenId, event.threadId, runId, activeSession.state.stopState === 'stopping' ? 'cancelled' : 'failed');
+          await this.onCaptainRunEnded(event.userOpenId, event.threadId, runId, runEndReason(activeSession.state));
           break;
         }
       }
@@ -1831,6 +1835,26 @@ export class EventHandler {
       }, 'cleaning up active session');
       this.cleanupSession(activeSession, event.userOpenId, event.threadId);
     }
+  }
+
+  /** Message notices plus a reminder when /mode has switched this thread to plan. */
+  private runNotices(event: MessageEvent, agentId: string): { notices?: string[] } {
+    const notices = [...(event.notices ?? [])];
+    const level = this.consentLevelFor(event.userOpenId, event.threadId, agentId);
+    if (level === 'plan-only' && this.claudeConsentLevel !== 'plan-only') notices.push('这个对话是 plan 模式, 只出方案不动手; /mode default 恢复');
+    return notices.length > 0 ? { notices } : {};
+  }
+
+  /** Claude consent for this thread: the /mode override, capped by WB_CLAUDE_CONSENT_LEVEL. Other agents ignore it. */
+  private consentLevelFor(userOpenId: string, threadId: string, agentId: string): string | undefined {
+    if (agentId !== 'claude-code') return undefined;
+    const override = this.store.getThreadBinding(this.botId, userOpenId, threadId)?.consentLevel;
+    return resolveConsentLevel(this.claudeConsentLevel, override);
+  }
+
+  private consentLevelOption(userOpenId: string, threadId: string, agentId: string): { consentLevel?: ConsentLevel } {
+    const level = this.consentLevelFor(userOpenId, threadId, agentId);
+    return level ? { consentLevel: level as ConsentLevel } : {};
   }
 
   private buildAgentArgs(agentId: string, prompt: string, cwd: string, continuationToken?: string, consentLevel?: string, model?: string, images?: readonly string[]): string[] {
@@ -2417,7 +2441,7 @@ export class EventHandler {
       prompt: input.prompt,
       cwd,
       continuationToken: this.store.getContinuation(this.botId, input.userOpenId, input.threadId, agent.id) ?? undefined,
-      ...(this.claudeConsentLevel && agent.id === 'claude-code' ? { consentLevel: this.claudeConsentLevel as ConsentLevel } : {}),
+      ...this.consentLevelOption(input.userOpenId, input.threadId, agent.id),
     });
     const timer = setTimeout(() => { void run.stop(); }, HEADLESS_RUN_TIMEOUT_MS);
     timer.unref?.();
@@ -2479,8 +2503,11 @@ export class EventHandler {
       return { toast: { type: 'info', content: '已经处理过了' } };
     }
     if (event.action === RUN_FOLLOW_UP_ACTIONS.reset) {
-      const cleared = this.store.clearContinuation(this.botId, origin.userOpenId, origin.threadId, origin.agentId);
-      return { toast: { type: 'success', content: cleared ? `已清空 ${origin.agentId} 上下文, 下一条消息开新会话` : `${origin.agentId} 当前没有上下文` } };
+      if (this.activeSessionsForThread(origin.userOpenId, origin.threadId).length > 0) {
+        return { toast: { type: 'info', content: '这个对话还有任务在跑, 结束后再开新会话' } };
+      }
+      const archived = archiveCurrentSession({ store: this.store, botId: this.botId, userOpenId: origin.userOpenId, threadId: origin.threadId }, origin.agentId);
+      return { toast: { type: 'success', content: archived ? `旧会话存为「${archived}」, 下一条消息开新会话` : `${origin.agentId} 当前没有上下文` } };
     }
     const base = {
       eventId: `card:${event.action}:${event.messageId}`,

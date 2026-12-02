@@ -13,7 +13,9 @@ import { renderLogs } from './logs.js';
 import { renderHealth } from './health.js';
 import { handleHistory } from './history.js';
 import { renderQueueMetrics } from './queue-metrics.js';
+import { handleMode } from './mode.js';
 import { handleResume } from './resume.js';
+import { handleNewSession, handleSessions, handleSwitchSession } from './sessions.js';
 import { handleWbSync } from './wb-sync.js';
 import { handleWbAudit } from './wb-audit.js';
 import { handleWbApproval } from './wb-approval.js';
@@ -35,6 +37,8 @@ export type CommandContext = {
   setFollowFlag?: (threadId: string) => void;
   queueMetricsSnapshot?: () => MetricsSnapshot;
   muteRegistry?: MuteRegistry;
+  /** WB_CLAUDE_CONSENT_LEVEL; the ceiling for /mode. */
+  defaultConsentLevel?: string;
 };
 
 function summarizeCapabilities(caps: AgentCapabilities): string {
@@ -83,6 +87,10 @@ function renderHelp(ctx: CommandContext): string {
     '/now',
     '/whoami — 你的 open_id, 填进 WB_ALLOWED_OPEN_IDS 用',
     '/reset-context',
+    '/mode [plan|auto|default] — 这个对话里 claude 只出方案还是直接动手',
+    '/new [名字] — 存档当前会话, 开一个新的',
+    '/sessions — 列出存档的会话 (/sessions rm <名字> 删除)',
+    '/switch <名字或序号> — 切回存档的会话',
     '/stop',
     '/follow — 标记当前 thread, 完成时通过新消息额外通知',
     '/help',
@@ -255,10 +263,15 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     const token = ctx.store.getContinuation(ctx.botId, ctx.userOpenId, ctx.threadId, agentId);
     return token ? `已切换到 ${agentId}; 继续之前 ${agentId} 会话` : `已切换到 ${agentId}; ${agentId} 上下文从头开始`;
   }
+  if (command === '/mode') return handleMode(args, ctx);
+  if (command === '/new') return handleNewSession(args, ctx);
+  if (command === '/sessions') return handleSessions(args, ctx);
+  if (command === '/switch') return handleSwitchSession(args, ctx);
   if (command === '/whoami') return `你的 open_id: ${ctx.userOpenId}`;
   if (command === '/now') {
     const binding = ctx.store.getThreadBinding(ctx.botId, ctx.userOpenId, ctx.threadId);
-    return `agent: ${binding?.agentId ?? 'claude-code'}\ncwd: ${binding?.cwd ?? '-'}\n上下文: ${binding && ctx.store.getContinuation(ctx.botId, ctx.userOpenId, ctx.threadId, binding.agentId) ? '有' : '无'}`;
+    const mode = binding?.consentLevel ? `\n模式: ${binding.consentLevel} (/mode)` : '';
+    return `agent: ${binding?.agentId ?? 'claude-code'}\ncwd: ${binding?.cwd ?? '-'}\n上下文: ${binding && ctx.store.getContinuation(ctx.botId, ctx.userOpenId, ctx.threadId, binding.agentId) ? '有' : '无'}${mode}`;
   }
   if (command === '/reset-context') {
     const binding = ctx.store.getThreadBinding(ctx.botId, ctx.userOpenId, ctx.threadId);
@@ -310,5 +323,5 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     ctx.setFollowFlag(ctx.threadId);
     return `⏰ /follow 已设置, 当前 thread (${sessions.length} 个 active run) 完成时将额外通知`;
   }
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /status /logs /health /tasks /queue-metrics /list-bots /help`;
+  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /new /sessions /switch /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /status /logs /health /tasks /queue-metrics /list-bots /help`;
 }

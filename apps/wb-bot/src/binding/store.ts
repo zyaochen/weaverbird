@@ -11,7 +11,22 @@ export type ThreadBinding = {
   threadId: string;
   agentId: string;
   cwd: string | null;
+  /** /mode override of the claude consent level; absent = the bot's configured level. */
+  consentLevel?: string;
+  /** Name of the current session, set by /new <name> or /switch. */
+  sessionName?: string;
 };
+
+export type SavedSession = {
+  name: string;
+  agentId: string;
+  continuationToken: string;
+  cwd: string | null;
+  savedAt: number;
+};
+
+/** Saved sessions kept per thread; the oldest go first. */
+export const SAVED_SESSION_LIMIT = 20;
 
 export type CwdAlias = {
   name: string;
@@ -39,6 +54,8 @@ type ThreadBindingRow = {
   thread_id: string;
   agent_id: string;
   cwd: string | null;
+  consent_level: string | null;
+  session_name: string | null;
 };
 
 type InflightCardRow = Record<string, unknown>;
@@ -129,7 +146,7 @@ export class BindingStore {
 
   private findThreadBindingRow(botId: string, userOpenId: string, threadId: string): ThreadBindingRow | undefined {
     const stmt = this.db.prepare(
-      'SELECT user_open_id, thread_id, agent_id, cwd FROM thread_binding WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?',
+      'SELECT user_open_id, thread_id, agent_id, cwd, consent_level, session_name FROM thread_binding WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?',
     );
     for (const candidate of this.listThreadIdCandidates(botId, userOpenId, threadId)) {
       const row = stmt.get(botId, userOpenId, candidate) as ThreadBindingRow | undefined;
@@ -209,7 +226,14 @@ export class BindingStore {
   getThreadBinding(botId: string, userOpenId: string, threadId: string): ThreadBinding | null {
     const row = this.findThreadBindingRow(botId, userOpenId, threadId);
     if (!row) return null;
-    return { userOpenId: row.user_open_id, threadId: row.thread_id, agentId: row.agent_id, cwd: row.cwd };
+    return {
+      userOpenId: row.user_open_id,
+      threadId: row.thread_id,
+      agentId: row.agent_id,
+      cwd: row.cwd,
+      ...(row.consent_level ? { consentLevel: row.consent_level } : {}),
+      ...(row.session_name ? { sessionName: row.session_name } : {}),
+    };
   }
 
   upsertThreadBinding(botId: string, binding: ThreadBinding): void {
@@ -231,6 +255,59 @@ export class BindingStore {
   setCurrentCwd(botId: string, userOpenId: string, threadId: string, cwd: string | null): void {
     const existing = this.getThreadBinding(botId, userOpenId, threadId);
     this.upsertThreadBinding(botId, { userOpenId, threadId: existing?.threadId ?? threadId, agentId: existing?.agentId ?? 'claude-code', cwd });
+  }
+
+  setConsentLevel(botId: string, userOpenId: string, threadId: string, consentLevel: string | null): void {
+    const existing = this.getThreadBinding(botId, userOpenId, threadId);
+    if (!existing) this.setCurrentAgent(botId, userOpenId, threadId, 'claude-code');
+    const storageThreadId = existing?.threadId ?? threadId;
+    this.db.prepare('UPDATE thread_binding SET consent_level = ? WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?')
+      .run(consentLevel, botId, userOpenId, storageThreadId);
+  }
+
+  setSessionName(botId: string, userOpenId: string, threadId: string, name: string | null): void {
+    const existing = this.getThreadBinding(botId, userOpenId, threadId);
+    if (!existing) this.setCurrentAgent(botId, userOpenId, threadId, 'claude-code');
+    this.db.prepare('UPDATE thread_binding SET session_name = ? WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?')
+      .run(name, botId, userOpenId, existing?.threadId ?? threadId);
+  }
+
+  /** Thread ids a saved session of this thread may be stored under (topic aliases included). */
+  private sessionThreadIds(botId: string, userOpenId: string, threadId: string): string[] {
+    return this.listThreadIdCandidates(botId, userOpenId, threadId);
+  }
+
+  listSavedSessions(botId: string, userOpenId: string, threadId: string): SavedSession[] {
+    const ids = this.sessionThreadIds(botId, userOpenId, threadId);
+    if (ids.length === 0) return [];
+    const rows = this.db.prepare(
+      `SELECT name, agent_id, continuation_token, cwd, saved_at FROM saved_session
+       WHERE bot_id = ? AND user_open_id = ? AND thread_id IN (${ids.map(() => '?').join(', ')})
+       ORDER BY saved_at DESC, name`,
+    ).all(botId, userOpenId, ...ids) as Array<{ name: string; agent_id: string; continuation_token: string; cwd: string | null; saved_at: number }>;
+    return rows.map((row) => ({ name: row.name, agentId: row.agent_id, continuationToken: row.continuation_token, cwd: row.cwd, savedAt: row.saved_at }));
+  }
+
+  saveSession(botId: string, userOpenId: string, threadId: string, session: SavedSession): void {
+    const storageThreadId = this.getThreadBinding(botId, userOpenId, threadId)?.threadId ?? threadId;
+    this.db.prepare(
+      `INSERT INTO saved_session (bot_id, user_open_id, thread_id, name, agent_id, continuation_token, cwd, saved_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(bot_id, user_open_id, thread_id, name)
+       DO UPDATE SET agent_id = excluded.agent_id, continuation_token = excluded.continuation_token, cwd = excluded.cwd, saved_at = excluded.saved_at`,
+    ).run(botId, userOpenId, storageThreadId, session.name, session.agentId, session.continuationToken, session.cwd, session.savedAt);
+    for (const stale of this.listSavedSessions(botId, userOpenId, threadId).slice(SAVED_SESSION_LIMIT)) {
+      this.removeSavedSession(botId, userOpenId, threadId, stale.name);
+    }
+  }
+
+  removeSavedSession(botId: string, userOpenId: string, threadId: string, name: string): boolean {
+    const ids = this.sessionThreadIds(botId, userOpenId, threadId);
+    if (ids.length === 0) return false;
+    const result = this.db.prepare(
+      `DELETE FROM saved_session WHERE bot_id = ? AND user_open_id = ? AND name = ? AND thread_id IN (${ids.map(() => '?').join(', ')})`,
+    ).run(botId, userOpenId, name, ...ids);
+    return result.changes > 0;
   }
 
   getContinuation(botId: string, userOpenId: string, threadId: string, agentId: string): string | null {

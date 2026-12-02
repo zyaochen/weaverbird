@@ -7,8 +7,10 @@ import { migration004 } from './migrations/004-thread-alias-topic-key.js';
 import { migration005 } from './migrations/005-card-entity.js';
 import { migration006 } from './migrations/006-group-setting.js';
 import { migration007 } from './migrations/007-run-card.js';
+import { migration008 } from './migrations/008-thread-consent-level.js';
+import { migration009 } from './migrations/009-saved-session.js';
 
-const ALL_MIGRATIONS: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007];
+const ALL_MIGRATIONS: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008, migration009];
 
 export const CURRENT_SCHEMA_VERSION = ALL_MIGRATIONS.length;
 

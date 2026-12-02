@@ -44,8 +44,10 @@ describe('approval-gate card rendering', () => {
 
   it('M13-E: card header uses the verb-form headline (not raw anchor name)', () => {
     const card = renderApprovalRequestCard(makeRequest());
-    const header = card['header'] as { title: { content: string } };
-    expect(header.title.content).toBe('🚀 准备往 main 提交代码 — 需要审批');
+    const header = card['header'] as { title: { content: string }; subtitle: { content: string }; template: string };
+    expect(header.title.content).toBe('🚀 准备往 main 提交代码');
+    expect(header.subtitle.content).toMatch(/^需要审批 · ⏱️ /);
+    expect(header.template).toBe('orange');
   });
 
   it('M13-E: mention line gives the "why + next step" alongside the @ 列表', () => {
@@ -69,22 +71,41 @@ describe('approval-gate card rendering', () => {
     expect(card).toContain('approval_gate_transfer');
   });
 
-  it('countdown shows mm:ss while inside window, "已超时" afterwards', () => {
+  it('shows the operation as code and keeps the request id only in the button values', () => {
+    const card = renderApprovalRequestCard(makeRequest());
+    const elements = (card['body'] as { elements: Array<{ tag: string; content?: string; columns?: Array<{ width: string }> }> }).elements;
+    expect(elements.map((element) => element.content)).toContain('```\npush to main\n```');
+    expect(elements.map((element) => element.content)).toContain('⚡ codex · /repo');
+    expect(elements.find((element) => element.tag === 'column_set')?.columns?.map((column) => column.width)).toEqual(['auto', 'auto', 'auto']);
+    expect(JSON.stringify(elements.filter((element) => element.tag === 'markdown'))).not.toContain('req-1');
+  });
+
+  it('countdown shows whole minutes while inside window, "已超时" afterwards', () => {
     const request = makeRequest();
     const inWindow = renderApprovalCountdownText(request, Date.parse(request.createdAt) + 60_000);
-    expect(inWindow).toMatch(/^⏱️ 剩余 \d+m\d\ds$/);
+    expect(inWindow).toBe('⏱️ 约 29 分钟后自动拒绝');
+    expect(renderApprovalCountdownText(request, Date.parse(request.deadlineAt) - 30_000)).toBe('⏱️ 不到 1 分钟后自动拒绝');
     const atDeadline = renderApprovalCountdownText(request, Date.parse(request.deadlineAt));
     expect(atDeadline).toContain('已超时');
   });
 
-  it('resolved card shows status label + resolved_by', () => {
-    const card = JSON.stringify(renderApprovalResolvedCard(makeRequest({
+  it('resolved card says who resolved it, without the raw reason or request id', () => {
+    const card = renderApprovalResolvedCard(makeRequest({
       status: APPROVAL_REQUEST_STATUS.APPROVED,
-      resolutionReason: 'ok',
+      resolutionReason: 'approved by configured approver',
       resolvedBy: 'ou-admin',
-    })));
-    expect(card).toContain('已批准');
-    expect(card).toContain('ou-admin');
+    }));
+    expect(card['header']).toEqual({ title: { tag: 'plain_text', content: '✅ 已批准 · 准备往 main 提交代码' }, template: 'green' });
+    const json = JSON.stringify(card);
+    expect(json).toContain('由 <at id=\\"ou-admin\\"></at> 批准 · ⚡ codex · /repo');
+    expect(json).not.toContain('approved by configured approver');
+    expect(json).not.toContain('req-1');
+  });
+
+  it('resolved card explains a timeout', () => {
+    const card = JSON.stringify(renderApprovalResolvedCard(makeRequest({ status: APPROVAL_REQUEST_STATUS.EXPIRED, resolutionReason: 'approval timeout' })));
+    expect(card).toContain('⌛ 已超时 · 准备往 main 提交代码');
+    expect(card).toContain('没人在时限内处理, 已按拒绝处理');
   });
 });
 

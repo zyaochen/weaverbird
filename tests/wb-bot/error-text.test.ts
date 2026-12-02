@@ -1,0 +1,57 @@
+import { describe, expect, it } from 'vitest';
+import { stopMessage } from '../../packages/core/src/runner/stop-signal.js';
+import { describeRunError } from '../../apps/wb-bot/src/feishu/error-text.js';
+import { createInitialState, type StreamState } from '../../apps/wb-bot/src/feishu/stream-state.js';
+
+function failed(errorMessage: string, overrides: Partial<StreamState> = {}): StreamState {
+  return { ...createInitialState('claude-code', 'Claude Code', 'Claude Code'), terminalState: 'error', errorMessage, ...overrides };
+}
+
+describe('describeRunError', () => {
+  it('says nothing more about a stop the header already shows', () => {
+    expect(describeRunError(failed(stopMessage('user'), { stopState: 'stopped' }))).toBeNull();
+    expect(describeRunError(failed(stopMessage('user')))).toEqual({ headline: '⏹ 任务已被停止' });
+  });
+
+  it('explains a shutdown stop and offers a retry', () => {
+    expect(describeRunError(failed(stopMessage('shutdown')))).toEqual({
+      headline: '⏹ wb-bot 重启或关闭, 这次任务被停了',
+      hint: '点「重试」重新跑这条消息',
+    });
+  });
+
+  it('translates the approval deny reasons', () => {
+    expect(describeRunError(failed('approval timeout'))?.headline).toBe('🛑 审批超时, 已按拒绝处理, 任务已停止');
+    expect(describeRunError(failed('denied by configured approver'))?.headline).toBe('🛑 审批被拒绝, 任务已停止');
+    expect(describeRunError(failed('approval dispatch failed'))?.headline).toBe('🛑 审批卡没发出去, 已按拒绝处理, 任务已停止');
+  });
+
+  it('folds the output of a crashed agent', () => {
+    expect(describeRunError(failed('child exited with code 1\nline a\nline b'))).toEqual({
+      headline: '❌ agent 进程异常退出 (退出码 1)',
+      detail: 'line a\nline b',
+      collapsed: true,
+      hint: '点「重试」再跑一次, 或点「新会话」换个干净的上下文; 反复出现就发 /logs 看日志',
+    });
+    expect(describeRunError(failed('child exited with code 137'))).not.toHaveProperty('detail');
+  });
+
+  it('points at doctor when the agent command cannot start', () => {
+    expect(describeRunError(failed('spawn failed: spawn claude ENOENT'))).toMatchObject({
+      headline: '❌ agent 命令没能启动',
+      detail: 'spawn claude ENOENT',
+    });
+  });
+
+  it('keeps unknown errors verbatim', () => {
+    expect(describeRunError(failed('API Error: 529 overloaded'))).toMatchObject({ headline: '❌ 出错了', detail: 'API Error: 529 overloaded' });
+  });
+
+  it('drops the hint once the follow-up buttons are gone', () => {
+    expect(describeRunError(failed('API Error: 529 overloaded', { stopState: 'stopping' }))).not.toHaveProperty('hint');
+  });
+
+  it('leaves system cards to their own text', () => {
+    expect(describeRunError({ ...failed('watchdog auto-recovered stale run'), agentId: 'system' })).toBeNull();
+  });
+});

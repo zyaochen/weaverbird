@@ -112,12 +112,11 @@ describe('D3 · card-renderer 用户卡片不泄漏内部 AgentEvent type 字面
     const card = renderCard({
       ...createInitialState('claude-code', 'Claude Code', 'Claude Code'),
       terminalState: 'done',
-    }) as { header: { title: { content: string } } };
+    }) as { header: { subtitle: { content: string } } };
     // user-friendly 替代项: "✅ 完成".
-    expect(card.header.title.content).toContain('✅ 完成');
-    // 字面 "done" 不再出现在徽章里 (badge 行).
-    const badgeLine = card.header.title.content.split('\n')[1] ?? '';
-    expect(badgeLine).not.toContain('done');
+    expect(card.header.subtitle.content).toContain('✅ 完成');
+    // 字面 "done" 不再出现在徽章里 (subtitle).
+    expect(card.header.subtitle.content).not.toContain('done');
   });
 });
 

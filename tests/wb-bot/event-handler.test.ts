@@ -631,8 +631,8 @@ describe('event handler', () => {
     });
 
     await handler.markRestarted('m1');
-    const reply = replies[0] as { header: { title: { content: string } }; body: { elements: Array<{ content?: string }> } };
-    expect(reply.header.title.content).toContain('🔴 error');
+    const reply = replies[0] as { header: { subtitle: { content: string } }; body: { elements: Array<{ content?: string }> } };
+    expect(reply.header.subtitle.content).toContain('🔴 出错');
     expect(JSON.stringify(reply)).not.toContain('操作: 已停止');
   });
 

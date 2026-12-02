@@ -1,0 +1,65 @@
+import { stopMessage } from '../../../../packages/core/src/runner/stop-signal.js';
+import type { StreamState } from './stream-state.js';
+
+/** How a run error is shown on the card: what happened, raw details, and what to do next. */
+export type RunErrorView = {
+  headline: string;
+  /** Raw text worth keeping (stderr tail, API error); folded when `collapsed`. */
+  detail?: string;
+  collapsed?: boolean;
+  hint?: string;
+};
+
+const RETRY_HINT = '点「重试」再跑一次, 或点「新会话」换个干净的上下文';
+
+// Messages the bot itself writes when it denies an approval; they are also sent back to the
+// agent as the deny reason, so they stay English at the source and are translated only here.
+const APPROVAL_MESSAGES: Record<string, string> = {
+  'approval timeout': '审批超时, 已按拒绝处理, 任务已停止',
+  'denied by configured approver': '审批被拒绝, 任务已停止',
+  'approval dispatch failed': '审批卡没发出去, 已按拒绝处理, 任务已停止',
+};
+
+function describeMessage(message: string): RunErrorView {
+  if (message === stopMessage('user')) return { headline: '⏹ 任务已被停止' };
+  if (message === stopMessage('shutdown')) {
+    return { headline: '⏹ wb-bot 重启或关闭, 这次任务被停了', hint: '点「重试」重新跑这条消息' };
+  }
+  const approval = APPROVAL_MESSAGES[message];
+  if (approval) return { headline: `🛑 ${approval}` };
+  const exited = /^child exited with code (-?\d+)(?:\n([\s\S]*))?$/.exec(message);
+  if (exited) {
+    const output = exited[2]?.trim();
+    return {
+      headline: `❌ agent 进程异常退出 (退出码 ${exited[1]})`,
+      ...(output ? { detail: output, collapsed: true } : {}),
+      hint: `${RETRY_HINT}; 反复出现就发 /logs 看日志`,
+    };
+  }
+  const spawnFailed = /^spawn failed: ([\s\S]*)$/.exec(message);
+  if (spawnFailed) {
+    return {
+      headline: '❌ agent 命令没能启动',
+      detail: spawnFailed[1]!.trim(),
+      hint: '检查配置里的 claude / codex 命令在 PATH 上, 可以在终端跑 wb-bot doctor',
+    };
+  }
+  return { headline: '❌ 出错了', detail: message, hint: RETRY_HINT };
+}
+
+/**
+ * Plain-language view of `state.errorMessage`, or null when there is nothing to add: system
+ * cards explain themselves in their text, and a stop the user asked for is already in the header.
+ * The hint only shows while the follow-up buttons it refers to are on the card.
+ */
+export function describeRunError(state: StreamState): RunErrorView | null {
+  const message = state.errorMessage?.trim();
+  if (!message || state.agentId === 'system') return null;
+  if (state.stopState === 'stopped' && message === stopMessage('user')) return null;
+  const view = describeMessage(message);
+  if (state.stopState !== 'running' && view.hint) {
+    const { hint: _hint, ...rest } = view;
+    return rest;
+  }
+  return view;
+}

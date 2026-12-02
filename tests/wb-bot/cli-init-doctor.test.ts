@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { renderBotEnv, runInit, type Prompter } from '../../apps/wb-bot/src/cli/init.js';
-import { renderDoctorReport, runDoctorChecks, type DoctorDeps } from '../../apps/wb-bot/src/cli/doctor.js';
+import { needsSetupChecklist, renderDoctorReport, runDoctorChecks, type DoctorDeps } from '../../apps/wb-bot/src/cli/doctor.js';
 import { parseArgs } from '../../apps/wb-bot/src/cli/parse-args.js';
 import { loadBotEnvFromFile } from '../../apps/wb-bot/src/config/bot-env.js';
 
@@ -62,6 +62,9 @@ describe('wb-bot init', () => {
     expect(lines.join('\n')).not.toContain('WB_ALLOWED_OPEN_IDS');
     expect(lines.join('\n')).toContain('wb-bot --bot default');
     expect(lines.join('\n')).toContain('im.message.receive_v1');
+    expect(lines.filter((line) => /^\n?\d\/3 /.test(line)).map((line) => line.trim())).toEqual(['1/3 飞书应用', '2/3 agent', '3/3 谁能用']);
+    // The agent check comes right after the command questions, before the consent question.
+    expect(lines.findIndex((line) => line.includes('claude-code: 命令可用'))).toBeLessThan(lines.findIndex((line) => line.includes('plan-only  只出方案不动手')));
   });
 
   it('re-asks on invalid input and refuses to overwrite without --force', async () => {
@@ -112,15 +115,21 @@ describe('wb-bot doctor', () => {
     writeConfig();
     const results = await runDoctorChecks('default', baseDeps());
     expect(results.map((r) => r.status)).not.toContain('error');
-    expect(renderDoctorReport(results)).toContain('✅ 飞书凭证: 应用「Bear」');
+    const report = renderDoctorReport(results);
+    expect(report).toContain('✅ 飞书凭证           应用「Bear」');
     expect(results.find((r) => r.name === '使用名单')).toMatchObject({ status: 'warn' });
-    expect(results.find((r) => r.name === '应用权限')).toMatchObject({ status: 'ok', detail: expect.stringContaining('可选未开: 群里不 @ 也响应') });
+    expect(results.find((r) => r.name === '应用权限')).toMatchObject({ status: 'ok', notes: expect.arrayContaining(['· 群里不 @ 也响应 (im:message.group_msg)']) });
+    expect(report).toContain(`\n${' '.repeat(22)}· 群里不 @ 也响应 (im:message.group_msg)\n`);
+    expect(report.split('\n').at(-1)).toMatch(/^共 \d+ 项: \d+ 通过 · 1 提醒 · 0 失败$/);
+    expect(needsSetupChecklist(results)).toBe(false);
   });
 
   it('reports missing scopes, and only warns when the scope list cannot be read', async () => {
     writeConfig();
     const missing = await runDoctorChecks('default', { ...baseDeps(), fetchGrantedScopes: async () => ['im:message', 'cardkit:card:write'] });
-    expect(missing.find((r) => r.name === '应用权限')).toMatchObject({ status: 'error', detail: expect.stringContaining('下载图片和文件 (im:resource)') });
+    expect(missing.find((r) => r.name === '应用权限')).toMatchObject({ status: 'error', detail: '缺少 1 项必需权限, 开通后要发布新版本才生效', notes: ['· 下载图片和文件 (im:resource)', '可选未开 2 项:', '· 群里不 @ 也响应 (im:message.group_msg)', '· 合并转发里显示发送人名字 (contact:user.base:readonly)'] });
+    expect(renderDoctorReport(missing)).toContain('先处理 ❌ 项');
+    expect(needsSetupChecklist(missing)).toBe(true);
     const unreadable = await runDoctorChecks('default', { ...baseDeps(), fetchGrantedScopes: async () => { throw new Error('code 99991672'); } });
     expect(unreadable.find((r) => r.name === '应用权限')).toMatchObject({ status: 'warn' });
   });
@@ -147,7 +156,8 @@ describe('wb-bot doctor', () => {
   it('reports a missing config with the init hint and still checks the data dir', async () => {
     const results = await runDoctorChecks('default', baseDeps());
     expect(results.find((r) => r.name === '配置文件')).toMatchObject({ status: 'error' });
-    expect(results.find((r) => r.name === '配置文件')?.detail).toContain('wb-bot init --bot default');
+    expect(results.find((r) => r.name === '配置文件')?.notes).toEqual(['可以用 wb-bot init --bot default 生成']);
+    expect(needsSetupChecklist(results)).toBe(true);
     expect(results.at(-1)?.name).toBe('数据目录');
   });
 

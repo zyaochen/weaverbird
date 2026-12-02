@@ -23,8 +23,8 @@ npm run wb-bot:dev -- --bot mybot          # 用这份配置启动
 ```
 
 - `init` 依次问 bot id、App ID、App Secret（不回显）、agent 默认工作目录、claude / codex 命令、claude 权限模式（`auto` / `plan-only`）、允许使用的人的 open_id（可留空）；会在 PATH 上探测两个命令，只把找得到的写进 `AGENT_ALLOWED`。文件权限 600；目标文件已存在时要加 `--force` 才覆盖。只能在交互式终端里运行。
-- `doctor` 逐项输出 ✅ / ⚠️ / ❌：Node ≥ 22、配置文件能通过校验、用 App ID / Secret 实际取一次 bot 信息、应用已开通的权限（读 `application/v6/scopes`，缺必需权限是 ❌，读不到是 ⚠️）、agent 命令在 PATH 上、默认工作目录合法、`WB_ALLOWED_OPEN_IDS`（没设是 ⚠️）、数据目录（默认 `~/.weaverbird`，`WB_DATA_DIR` 可改）可写且 better-sqlite3 可用（换过 Node 主版本时给出重装命令）。有 ❌ 时退出码为 1。
-- 事件订阅没有接口可查，两个命令都打印下面「飞书平台配置」的清单，需要你在开放平台上自己核对。
+- `doctor` 逐项输出 ✅ / ⚠️ / ❌：Node ≥ 22、配置文件能通过校验、用 App ID / Secret 实际取一次 bot 信息、应用已开通的权限（读 `application/v6/scopes`，缺必需权限是 ❌，读不到是 ⚠️）、agent 命令在 PATH 上、默认工作目录合法、`WB_ALLOWED_OPEN_IDS`（没设是 ⚠️）、数据目录（默认 `~/.weaverbird`，`WB_DATA_DIR` 可改）可写且 better-sqlite3 可用（换过 Node 主版本时给出重装命令）。最后一行是通过 / 提醒 / 失败的计数，有 ❌ 时退出码为 1。
+- 事件订阅没有接口可查，`init` 结束时打印下面「飞书平台配置」的清单，需要你在开放平台上自己核对；`doctor` 只在权限没有确认齐全时打印这份清单。
 - 配置目录默认 `~/.weaverbird/configs/`，可用 `WB_CONFIG_DIR` 改；不带 `--bot` 时仍读 `apps/wb-bot/.env` 和环境变量。配置文件里其他 `WB_*` 变量（如 `WB_ALLOWED_OPEN_IDS`、`WB_GROUP_REPLY_IN_THREAD`、`WB_DATA_DIR`）启动时原样生效。
 
 ### 限制谁能用
@@ -89,6 +89,9 @@ wb-bot service uninstall --bot mybot
 | `WB_CARD_SHOW_THINKING` | 开 | `0` 不在卡片上显示思考内容 |
 | `WB_DOC_COMMENTS` | 开 | `0` 不处理云文档评论事件 |
 | `WB_GROUP_REPLY_IN_THREAD` | 开 | `0` 普通群消息改为引用回复，只有话题里的消息和话题群消息回进话题 |
+| `WB_AGENT_ICON_DIR` | `<配置目录>/icons` | 卡片标题的 agent 图标目录，见下 |
+
+**卡片标题图标**：在图标目录放 `<agentId>.png`（也认 `.jpg` / `.jpeg` / `.webp`，不超过 1 MB），例如 `claude-code.png`、`codex.png`，bot 启动时上传到飞书，运行卡标题前的 emoji 换成这张图。图片不随仓库分发，自己准备；没有图或上传失败时仍用 emoji。上传结果按应用和文件内容缓存在数据目录的 `agent-icons.json`，换图后重启即重新上传。
 
 ## 运行
 
@@ -109,6 +112,10 @@ WB_CLAUDE_COMMAND=claude-w WB_CODEX_COMMAND=codex-w npm run wb-bot:dev
 - `/now`
 - `/whoami` — 显示你的 open_id，填 `WB_ALLOWED_OPEN_IDS` 用
 - `/reset-context`
+- `/mode [plan|auto|default]` — 只对 claude-code 生效：`plan` 只出方案不动手，`auto` 直接读写文件和执行命令，`default` 回到 `WB_CLAUDE_CONSENT_LEVEL`。只影响当前对话，从下一条消息开始；只能比配置更严，不能放宽（配置是 `plan-only` 时 `/mode auto` 会被拒绝）。plan 模式下运行卡顶部会提示
+- `/new [名字]` — 把当前会话存档（有名字用名字，没有就用时间），开一个新会话；结束卡上的「新会话」按钮也是存档而不是丢弃
+- `/sessions` — 列出当前对话存档的会话（每个对话最多留 20 个，超出删最早的）；`/sessions rm <名字>` 删除
+- `/switch <名字或序号>` — 切回存档的会话，连同它的 agent 和工作目录；当前会话先存档。对话里有任务在跑时不能切。和 `/reset-context` 的区别：后者直接丢弃上下文
 - `/stop`
 - `/follow` — 当前 thread 有 active run 时，完成后额外推一条通知
 - `/status` — 本 bot active run 摘要；Captain 启用时显示跨 bot 汇总
