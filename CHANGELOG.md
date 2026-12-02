@@ -1,3 +1,14 @@
+## 0.1.2 (2026-12-02)
+- Run card: header shows a built-in pixel weaverbird avatar (orange for claude-code, green for codex), the status, run id, elapsed time and working directory, coloured by status; the footer is one line (model · new or continued conversation · tokens · cost); buttons keep their natural width.
+- Errors are explained in plain language, with the raw output folded under 「📄 详细输出」.
+- Approval and alert cards rewritten: no raw ids, countdown in minutes, who approved.
+- `wb-bot init` / `doctor`: grouped questions, aligned report with a summary line; the Feishu checklist only appears when something is missing.
+- `/mode plan|auto|default` per conversation, capped by `WB_CLAUDE_CONSENT_LEVEL`.
+- `/new`, `/sessions`, `/switch` keep named sessions in a conversation; the New session button archives instead of dropping context.
+- Your own header images: put `<agent>.png` in `~/.weaverbird/configs/icons/` (or `WB_AGENT_ICON_DIR`).
+- Fixes: a user stop is no longer reported as a failed run; cards say why a run stopped (user, shutdown, approval).
+- Dropped the unimplemented `mira-cli` placeholder.
+
 ## M11-D · F18 session revision 乐观锁 + attach revision_mismatch 出口 (2026-08-04)
 - `SessionRecord.revision: integer(default 0)` additive 入 `packages/core/src/captain/contracts.ts`;reader 遇到缺字段视为 0，既不动存量行。
 - `packages/core/src/captain/session-store.ts` 增 `upsertWithRevision(record, expectedRevision)`:字段检查 → remote `revision === expectedRevision` 才写,写入字段升 +1;mismatch 抛 `CaptainError(E_REVISION_MISMATCH)`;初次建立也走同一路径受 expectedRevision+1。
