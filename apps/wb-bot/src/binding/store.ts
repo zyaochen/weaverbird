@@ -28,6 +28,56 @@ export type SavedSession = {
 /** Saved sessions kept per thread; the oldest go first. */
 export const SAVED_SESSION_LIMIT = 20;
 
+export type ScheduledTaskStatus = 'started' | 'skipped_busy' | 'failed' | 'disabled_not_allowed';
+
+export type ScheduledTask = {
+  id: number;
+  ownerOpenId: string;
+  chatId: string;
+  chatType: string | null;
+  schedule: string;
+  prompt: string;
+  enabled: boolean;
+  createdAt: number;
+  lastFiredAt: number | null;
+  lastStatus: ScheduledTaskStatus | null;
+};
+
+/** The binding scope (thread id) a scheduled task runs in. */
+export function scheduledTaskThreadId(id: number): string {
+  return `cron:${id}`;
+}
+
+type ScheduledTaskRow = {
+  id: number;
+  owner_open_id: string;
+  chat_id: string;
+  chat_type: string | null;
+  schedule: string;
+  prompt: string;
+  enabled: number;
+  created_at: number;
+  last_fired_at: number | null;
+  last_status: string | null;
+};
+
+const SCHEDULED_TASK_COLUMNS = 'id, owner_open_id, chat_id, chat_type, schedule, prompt, enabled, created_at, last_fired_at, last_status';
+
+function toScheduledTask(row: ScheduledTaskRow): ScheduledTask {
+  return {
+    id: row.id,
+    ownerOpenId: row.owner_open_id,
+    chatId: row.chat_id,
+    chatType: row.chat_type,
+    schedule: row.schedule,
+    prompt: row.prompt,
+    enabled: row.enabled === 1,
+    createdAt: row.created_at,
+    lastFiredAt: row.last_fired_at,
+    lastStatus: row.last_status as ScheduledTaskStatus | null,
+  };
+}
+
 export type CwdAlias = {
   name: string;
   path: string;
@@ -114,7 +164,7 @@ export class BindingStore {
       out.push(normalized.slice('chat:'.length));
       return out;
     }
-    if (normalized.startsWith('root:')) return out;
+    if (normalized.startsWith('root:') || normalized.startsWith('cron:')) return out;
     const chatKey = toChatTopicKey(normalized);
     if (chatKey && chatKey !== normalized) out.push(chatKey);
     return out;
@@ -221,6 +271,25 @@ export class BindingStore {
        ON CONFLICT(bot_id, user_open_id, alias_thread_id)
        DO UPDATE SET target_thread_id = excluded.target_thread_id`,
     ).run(botId, userOpenId, aliasThreadId, targetThreadId);
+  }
+
+  getThreadAliasTarget(botId: string, userOpenId: string, aliasThreadId: string): string | null {
+    const row = this.db.prepare(
+      'SELECT target_thread_id FROM thread_alias WHERE bot_id = ? AND user_open_id = ? AND alias_thread_id = ?',
+    ).get(botId, userOpenId, aliasThreadId) as { target_thread_id: string } | undefined;
+    return row?.target_thread_id ?? null;
+  }
+
+  /** Drops everything stored under exactly this thread id: binding, continuations, saved sessions and aliases to it. */
+  clearThreadScope(botId: string, userOpenId: string, threadId: string): void {
+    if (this.readOnly) return;
+    const clear = this.db.transaction(() => {
+      for (const table of ['thread_binding', 'agent_continuation', 'saved_session']) {
+        this.db.prepare(`DELETE FROM ${table} WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?`).run(botId, userOpenId, threadId);
+      }
+      this.db.prepare('DELETE FROM thread_alias WHERE bot_id = ? AND user_open_id = ? AND target_thread_id = ?').run(botId, userOpenId, threadId);
+    });
+    clear();
   }
 
   getThreadBinding(botId: string, userOpenId: string, threadId: string): ThreadBinding | null {
@@ -439,6 +508,60 @@ export class BindingStore {
   pruneRunCards(olderThanMs: number): number {
     if (this.readOnly) return 0;
     return this.db.prepare('DELETE FROM run_card WHERE updated_at < ?').run(Date.now() - olderThanMs).changes;
+  }
+
+  createScheduledTask(botId: string, task: Pick<ScheduledTask, 'ownerOpenId' | 'chatId' | 'chatType' | 'schedule' | 'prompt'>): ScheduledTask {
+    if (this.readOnly) throw new Error('binding store is read-only (migration failed); cannot add scheduled tasks');
+    const insert = this.db.transaction(() => {
+      const row = this.db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS next FROM scheduled_task WHERE bot_id = ?').get(botId) as { next: number };
+      this.db.prepare(
+        `INSERT INTO scheduled_task (bot_id, id, owner_open_id, chat_id, chat_type, schedule, prompt, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      ).run(botId, row.next, task.ownerOpenId, task.chatId, task.chatType, task.schedule, task.prompt, Date.now());
+      return row.next;
+    });
+    return this.getScheduledTask(botId, insert())!;
+  }
+
+  getScheduledTask(botId: string, id: number): ScheduledTask | null {
+    const row = this.db.prepare(`SELECT ${SCHEDULED_TASK_COLUMNS} FROM scheduled_task WHERE bot_id = ? AND id = ?`)
+      .get(botId, id) as ScheduledTaskRow | undefined;
+    return row ? toScheduledTask(row) : null;
+  }
+
+  /** All tasks of the bot, or only `ownerOpenId`'s, oldest first. */
+  listScheduledTasks(botId: string, ownerOpenId?: string): ScheduledTask[] {
+    const rows = ownerOpenId === undefined
+      ? this.db.prepare(`SELECT ${SCHEDULED_TASK_COLUMNS} FROM scheduled_task WHERE bot_id = ? ORDER BY id`).all(botId)
+      : this.db.prepare(`SELECT ${SCHEDULED_TASK_COLUMNS} FROM scheduled_task WHERE bot_id = ? AND owner_open_id = ? ORDER BY id`).all(botId, ownerOpenId);
+    return (rows as ScheduledTaskRow[]).map(toScheduledTask);
+  }
+
+  setScheduledTaskEnabled(botId: string, id: number, enabled: boolean): boolean {
+    if (this.readOnly) return false;
+    return this.db.prepare('UPDATE scheduled_task SET enabled = ? WHERE bot_id = ? AND id = ?').run(enabled ? 1 : 0, botId, id).changes > 0;
+  }
+
+  deleteScheduledTask(botId: string, id: number): boolean {
+    if (this.readOnly) return false;
+    return this.db.prepare('DELETE FROM scheduled_task WHERE bot_id = ? AND id = ?').run(botId, id).changes > 0;
+  }
+
+  /**
+   * Marks the task as fired for `minuteKey`. Returns false when it already fired in that minute,
+   * so a fire happens at most once even if two ticks (or a restart) land in the same minute.
+   */
+  claimScheduledFire(botId: string, id: number, minuteKey: string): boolean {
+    if (this.readOnly) return false;
+    return this.db.prepare(
+      `UPDATE scheduled_task SET last_fired_minute = ?, last_fired_at = ?
+       WHERE bot_id = ? AND id = ? AND (last_fired_minute IS NULL OR last_fired_minute <> ?)`,
+    ).run(minuteKey, Date.now(), botId, id, minuteKey).changes > 0;
+  }
+
+  setScheduledTaskStatus(botId: string, id: number, status: ScheduledTaskStatus): void {
+    if (this.readOnly) return;
+    this.db.prepare('UPDATE scheduled_task SET last_status = ? WHERE bot_id = ? AND id = ?').run(status, botId, id);
   }
 
   /** 群里是否必须 @bot 才响应; 没设置过默认 true. */

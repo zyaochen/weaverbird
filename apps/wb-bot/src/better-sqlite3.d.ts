@@ -12,6 +12,7 @@ declare module 'better-sqlite3' {
     exec(source: string): void;
     close(): void;
     prepare(source: string): Statement;
+    transaction<T>(fn: () => T): () => T;
   }
 
   interface DatabaseConstructor {
