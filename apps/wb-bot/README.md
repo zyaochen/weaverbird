@@ -42,7 +42,7 @@ wb-bot service uninstall --bot mybot
 - 只支持编译后的版本（npm 安装，或 `npm run build` 之后从 `dist/` 运行）；源码运行用 `deploy/launchd` 模板。
 - 服务登录后自动启动、退出后自动拉起。只从当前 shell 带过去 `PATH`、`LANG`、`WB_CONFIG_DIR`、`WB_DATA_DIR`，`ANTHROPIC_*` 之类的模型设置不会带进去。
 - stdout 丢弃，stderr（启动失败的原因）写到 `<数据目录>/logs/<bot id>/service.err.log`；运行日志照旧在 `logs/<bot id>/` 下（按天轮转）。
-- 重新 `install`、重启或停掉服务时，bot 会先停掉正在跑的任务（卡片显示 `stopped by user`），挑没有任务在跑的时候做。
+- 重新 `install`、重启或停掉服务时，bot 会先停掉正在跑的任务（卡片显示 `stopped because wb-bot shut down …`），挑没有任务在跑的时候做。
 - 改了 PATH 后重新 `install`；`--dry-run` 只打印将要写的文件。Linux 上想在没登录时也运行，执行 `loginctl enable-linger $USER`。
 
 ## 飞书平台配置 (6 步)

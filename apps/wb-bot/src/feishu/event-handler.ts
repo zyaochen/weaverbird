@@ -70,6 +70,7 @@ import { errorSerializers } from './log-redact.js';
 import { siblingEntry } from '../boot/entry-path.js';
 import { feishuErrorCode } from './card-transport.js';
 import { logSink } from '../boot/log-sink.js';
+import { writeStopSignal, type StopReason } from '../../../../packages/core/src/runner/stop-signal.js';
 
 const PREFERRED_AGENT_ORDER = ['claude-code', 'codex'] as const;
 const STALE_SELF_HEAL_MAX_ATTEMPTS = 1;
@@ -2345,14 +2346,13 @@ export class EventHandler {
     }
   }
 
-  private async stopSession(session: ActiveSession): Promise<void> {
+  private async stopSession(session: ActiveSession, reason: StopReason = 'user'): Promise<void> {
     this.dropFollowUps(session.scopeKey);
     if (session.run) {
       await session.run.stop();
     } else if (session.runId && this.runnerConfig) {
       const botId = this.runnerConfig.botId ?? 'default';
-      const stopSignalPath = runStopSignalPath(this.runnerConfig.dataDir, session.runId, botId);
-      writeFileSync(stopSignalPath, String(Date.now()));
+      writeStopSignal(runStopSignalPath(this.runnerConfig.dataDir, session.runId, botId), reason);
     }
   }
 
@@ -2711,9 +2711,9 @@ export class EventHandler {
     this.draining = true;
   }
 
-  async stopAllSessions(deadlineMs?: number): Promise<void> {
+  async stopAllSessions(deadlineMs?: number, reason: StopReason = 'user'): Promise<void> {
     const sessions = Array.from(this.activeSessions.values());
-    await Promise.allSettled(sessions.map((session) => this.stopSession(session).catch((err) => {
+    await Promise.allSettled(sessions.map((session) => this.stopSession(session, reason).catch((err) => {
       logger.error({ scopeKey: session.scopeKey, err }, 'stop failed during shutdown');
       void sendAdminAlert(this.alertSink, this.alertDataDir, `stop failed during shutdown: ${session.scopeKey}`, 'error');
     })));

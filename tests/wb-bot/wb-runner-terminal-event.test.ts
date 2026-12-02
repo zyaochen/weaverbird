@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WbRunner, type RunSpec } from '../../packages/core/src/runner/wb-runner.js';
+import { writeStopSignal } from '../../packages/core/src/runner/stop-signal.js';
 
 const roots: string[] = [];
 
@@ -104,6 +105,27 @@ describe('D0 wb-runner terminal-event fallback', () => {
     expect(last['type']).toBe('error');
     expect(String(last['message'] ?? '')).toContain('stopped by user');
     expect(last['schemaVersion']).toBe(1);
+    expect(readFileSync(join(runDir, 'status'), 'utf8').trim()).toBe('stopped');
+  });
+
+  it('says the bot shut down when the stop signal carries the shutdown reason', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-runner-term-'));
+    roots.push(dir);
+    const spec = makeSpec(dir, 'run-shutdown', ['-e', 'setTimeout(() => process.exit(0), 30000)']);
+    const runner = new WbRunner(dir, spec);
+    const runPromise = runner.start();
+
+    await new Promise((r) => setTimeout(r, 200));
+
+    const runDir = join(dir, 'runs', 'default', 'run-shutdown');
+    writeStopSignal(join(runDir, 'stop.signal'), 'shutdown');
+
+    await runPromise;
+
+    const events = readEvents(runDir);
+    const last = events[events.length - 1]!;
+    expect(last['type']).toBe('error');
+    expect(last['message']).toBe('stopped because wb-bot shut down (restart, service reinstall or uninstall)');
     expect(readFileSync(join(runDir, 'status'), 'utf8').trim()).toBe('stopped');
   });
 

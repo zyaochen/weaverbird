@@ -14,6 +14,7 @@ import {
   runStatusPath,
   runStopSignalPath,
 } from '../paths.js';
+import { readStopReason, stopMessage, type StopReason } from './stop-signal.js';
 
 
 const STDERR_TAIL_BYTES = 4096;
@@ -93,6 +94,7 @@ export class WbRunner {
   private stopPollTimer: ReturnType<typeof setInterval> | null = null;
   private eventTailTimer: ReturnType<typeof setInterval> | null = null;
   private handlingStop = false;
+  private stopReason: StopReason = 'user';
 
   constructor(
     private readonly dataDir: string,
@@ -161,7 +163,7 @@ export class WbRunner {
         this.cleanup();
         if (this.handlingStop) {
           if (!this.hasTerminalEvent()) {
-            this.appendErrorEvent('stopped by user');
+            this.appendErrorEvent(stopMessage(this.stopReason));
           }
           this.writeStatus('stopped');
         } else if (code === 0) {
@@ -288,6 +290,7 @@ export class WbRunner {
     if (!existsSync(signalPath)) return;
 
     this.handlingStop = true;
+    this.stopReason = readStopReason(signalPath);
     if (this.child && this.child.exitCode === null) {
       this.child.kill('SIGTERM');
       setTimeout(() => {

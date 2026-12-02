@@ -144,7 +144,7 @@ async function main(): Promise<void> {
     clearInterval(taskIndexInterval);
     botHeartbeat.stop();
     handler.beginDraining();
-    await handler.stopAllSessions(SHUTDOWN_GRACE_MS);
+    await handler.stopAllSessions(SHUTDOWN_GRACE_MS, 'shutdown');
     process.stdout.write(`${DRAIN_MARKER}\n`);
     await close();
     store.close();

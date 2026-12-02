@@ -698,4 +698,4 @@ codex             · agents=[...] · 在线 ✓
 - D35 ✅ D36 ✅（服务环境里没有 `ANTHROPIC_*`）。
 - D37 ✅ 群话题里第二问直接读了第一个文件。
 - 另修：服务模式下模块日志只进 stdout（被丢弃），日志文件里只有启动行（`c126ac8`）；agent 非零退出时卡片带 stderr 末尾几行（`5a8b890`）。
-- 已知未修：重启服务停掉的任务也显示 `stopped by user`（停止信号不带原因）。
+- ~~已知未修：重启服务停掉的任务也显示 `stopped by user`~~ → 停止信号带原因，退出时停掉的任务显示 `stopped because wb-bot shut down …`。

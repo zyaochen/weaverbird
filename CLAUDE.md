@@ -119,6 +119,7 @@ Match checks to the change:
 - Claude stream mapping / event translation → `tests/claude-code.mapping.test.ts`
 - Claude end-to-end behavior → `tests/claude-code.e2e.test.ts`
 - Contract or type-surface changes → `packages/core/src/agent/types.ts` + `npm run typecheck`
+- Approval gate / Claude CLI args → `npm run test:e2e -- tests/wb-bot/approval-hook.e2e.test.ts` (runs the real `claude`; set `WB_CLAUDE_COMMAND` for a wrapper, from a shell without `ANTHROPIC_*` set; skipped when the command is missing)
 
 ## Verification caveats
 
