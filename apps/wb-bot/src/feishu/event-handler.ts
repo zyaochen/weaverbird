@@ -60,6 +60,7 @@ import { writeApprovalAudit } from '../approval-gate/audit.js';
 import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
+import { ADOPT_SESSION_ACTION, adoptLocalSession, listLocalSessions, renderAdoptCard } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
 import type { ApiMessageItem } from '@larksuiteoapi/node-sdk';
@@ -403,6 +404,8 @@ type ActiveSession = {
   quietReminded?: boolean;
 };
 
+const ADOPT_BUSY = '这个对话还有任务在跑, 等它结束或 /stop 之后再接';
+
 const DEFAULT_QUIET_NOTICE_MS = 5 * 60 * 1000;
 
 /** WB_QUIET_NOTICE_MS: how long without progress before the run card says so. Lowered only to try it out. */
@@ -573,6 +576,8 @@ export class EventHandler {
   private readonly recentInputs = new Map<string, MessageEvent>();
   private readonly runCards = new Map<string, RunCardOrigin>();
   private readonly runArtifacts = new Map<string, string[]>();
+  /** /adopt 列表卡 → 发起人与对话, 按钮回调里定位 scope. */
+  private readonly adoptCards = new Map<string, { userOpenId: string; threadId: string; cwd: string }>();
   private readonly headlessScopes = new Set<string>();
   private staleRunSweepTimer: ReturnType<typeof setInterval> | null = null;
   private staleRunSweepInFlight = false;
@@ -1001,6 +1006,12 @@ export class EventHandler {
         includeMeta: false,
         terminalState: 'done',
       }));
+      return;
+    }
+
+    const adoptMatch = trimmedText.match(/^\/adopt(?:\s+(\S+))?\s*$/);
+    if (adoptMatch) {
+      await this.handleAdopt(event, adoptMatch[1]);
       return;
     }
 
@@ -2747,6 +2758,42 @@ export class EventHandler {
     return state.terminalState === 'error' ? { text: state.text, error: state.errorMessage ?? 'agent 出错' } : { text: state.text };
   }
 
+  /** The cwd the next run of the thread would use. */
+  private threadCwd(userOpenId: string, threadId: string): string {
+    return this.store.getThreadBinding(this.botId, userOpenId, threadId)?.cwd ?? this.defaultCwd ?? process.cwd();
+  }
+
+  private async handleAdopt(event: MessageEvent, key: string | undefined): Promise<void> {
+    if (!this.registry.lookup('claude-code')) {
+      await this.replySystemCard(event.messageId, '/adopt 只接 Claude Code 的会话, 这个机器人没有启用 claude-code');
+      return;
+    }
+    const cwd = this.threadCwd(event.userOpenId, event.threadId);
+    if (key) {
+      const busy = this.activeSessionsForThread(event.userOpenId, event.threadId).length > 0;
+      await this.replySystemCard(event.messageId, busy ? ADOPT_BUSY : adoptLocalSession(this.adoptScope(event.userOpenId, event.threadId), cwd, key));
+      return;
+    }
+    const currentId = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, 'claude-code');
+    const cardId = await this.feishu.replyCard(event.messageId, renderAdoptCard(listLocalSessions(cwd), cwd, currentId));
+    rememberBounded(this.adoptCards, cardId, { userOpenId: event.userOpenId, threadId: event.threadId, cwd });
+  }
+
+  private adoptScope(userOpenId: string, threadId: string) {
+    return { store: this.store, botId: this.botId, userOpenId, threadId };
+  }
+
+  private async handleAdoptAction(event: CardActionEvent): Promise<Record<string, unknown>> {
+    const origin = this.adoptCards.get(event.messageId);
+    if (!origin || !event.requestId) return { toast: { type: 'info', content: '这张卡已经过期, 重新发 /adopt' } };
+    if (origin.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发 /adopt 的人能接' } };
+    if (this.activeSessionsForThread(origin.userOpenId, origin.threadId).length > 0) return { toast: { type: 'info', content: ADOPT_BUSY } };
+    const text = adoptLocalSession(this.adoptScope(origin.userOpenId, origin.threadId), origin.cwd, event.requestId);
+    this.adoptCards.delete(event.messageId);
+    const card = renderCard({ ...createInitialState('system', 'Weaverbird', 'bot'), text, includeMeta: false, terminalState: 'done' });
+    return { toast: { type: 'success', content: '已接上' }, card: { type: 'raw', data: card } };
+  }
+
   private async replySystemCard(messageId: string, text: string): Promise<void> {
     await this.feishu.replyCard(messageId, renderCard({
       ...createInitialState('system', 'Weaverbird', 'bot'),
@@ -2830,7 +2877,7 @@ export class EventHandler {
       return { toast: { type: 'info', content: 'duplicate' } };
     }
     // M13-H: 未知 action 提前动手, 给用户真话不是 "duplicate".
-    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
+    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, ADOPT_SESSION_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
     if (!KNOWN_ACTIONS.has(event.action)) {
       logger.warn({ action: event.action, messageId: event.messageId }, 'unknown card action');
       return { toast: { type: 'error', content: `未知操作: ${event.action}, 请联系 owner` } };
@@ -2841,6 +2888,7 @@ export class EventHandler {
     if (event.action === SEND_ARTIFACT_ACTION) return this.handleSendArtifact(event);
     if (event.action === AGENT_ASK_ANSWER_ACTION) return this.handleAskAnswer(event);
     if (event.action === FOLLOW_UP_INTERRUPT_ACTION) return this.handleFollowUpInterrupt(event);
+    if (event.action === ADOPT_SESSION_ACTION) return this.handleAdoptAction(event);
     const reverseAtThreadId = this.reverseAtThreadIdFor(event);
     const clickedSession = this.activeSessionsByMessageId.get(event.messageId);
     logger.info({
