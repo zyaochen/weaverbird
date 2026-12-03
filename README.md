@@ -231,7 +231,6 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 | 卡片显示「agent 进程异常退出 (退出码 1)」，「详细输出」里写着打不开 TTY 之类 | `WB_CLAUDE_COMMAND` 是个要交互的包装脚本（比如启动时让你选模型），bot 在后台没有终端 | 在命令里把参数写全，比如 `WB_CLAUDE_COMMAND="my-claude --model <模型>"` |
 | ACP agent 的卡片报「agent 要求先登录」 | agent 还没登录，或者需要的凭证变量没传过去 | 在终端里登录一次这个 agent；用 API key 的话，把变量名写进 `WB_ACP_ENV`；凭证要靠包装脚本拿（像 `WB_CLAUDE_COMMAND` 里的那种）的话，写一个设好凭证再 `exec` agent 的脚本，把它填进 `WB_ACP_AGENTS` |
 | ACP agent 的卡片报「agent closed its output」，后面跟着一行报错 | agent 进程启动后就退出了，后面那行是它 stderr 的最后一行 | 按那行报错处理；在终端里直接运行 `WB_ACP_AGENTS` 里的命令也能看到 |
-| 启动时报 `NODE_MODULE_VERSION` 不匹配 | 换过 Node 主版本 | 用现在的 Node 重新 `npm i -g @zyaochen/weaverbird` |
 | 安装时提示 install scripts 被拦，运行时找不到 `better_sqlite3.node` | npm 没有执行 `better-sqlite3` 的安装脚本 | `npm i -g --allow-scripts=better-sqlite3 @zyaochen/weaverbird` |
 | 机器人回「你不在这个机器人的使用名单里」 | 设了 `WB_ALLOWED_OPEN_IDS`，发消息的人不在里面 | 把回复里的 open_id 加进配置文件，重启 bot；装成服务的话重新 `wb-bot service install` |
 | 装成服务后机器人没反应 | 服务启动失败 | 看 `wb-bot service status` 和 `~/.weaverbird/logs/<bot id>/service.err.log` |

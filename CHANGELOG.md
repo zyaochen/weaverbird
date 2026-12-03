@@ -3,6 +3,7 @@
 - ACP agents: `WB_ACP_AGENTS="id=command args; ..."` adds any agent that speaks the Agent Client Protocol (tested with `claude-agent-acp`). Runs go through an ACP bridge: sessions are resumed with the session id, `/mode plan` switches the agent to its plan mode and shows its plan as the answer, and approval cards gate its permission requests (the agent is switched to its ask mode). The agent env is an allowlist plus `WB_ACP_ENV`. `doctor` checks the commands; unknown agents get a built-in avatar picked by id.
 - `/mode` now applies to ACP agents as well as `claude`.
 - Approvals: denying a request ends the run, as the card says, and the run card shows 「审批被拒绝, 任务已停止」 without a failure alert; an approval still pending when its run ends (stopped, finished or failed) turns into 「⏹ 已作废」.
+- Installs on Node 26: `better-sqlite3` 13 is built on Node-API, so its prebuilt binary works across Node versions. `npm i -g` no longer fails to compile on new Node releases, and switching Node versions no longer needs a reinstall. CI runs on Node 22 and 26.
 - Fixes: the card footer said 「接着上次的对话」 on every first run; it now says whether the run started from an earlier session. The stale-run watchdog no longer flags a run that just finished while its card was still catching up.
 
 ## 0.1.2 (2026-12-02)
