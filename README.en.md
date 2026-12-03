@@ -97,7 +97,7 @@ The following are optional; without them only the listed feature is affected:
 
 ## What it does
 
-**Run a task.** Message the bot directly, or @ it in a group. The run card shows the latest reasoning, the last 3 tool calls, the phase and elapsed time; when the run ends it shows tokens and cost (if the agent reports them). In groups the reply goes into a thread rooted at your message; @ the bot again inside that thread to continue the same session.
+**Run a task.** Message the bot directly, or @ it in a group. The run card shows the latest reasoning, the last 3 tool calls, the phase and elapsed time; when the run ends it shows tokens and cost (if the agent reports them). In groups the reply goes into a thread rooted at your message; @ the bot again inside that thread to continue the same session. After 5 minutes without new output the card says how long the run has been quiet, and at 15 minutes the thread gets one reminder. The bot only tells you; it does not retry or stop the run, and time spent waiting for an approval or for your answer does not count.
 
 ![A teammate @s the bot in a group; the reply appears in that message's thread, and a second @ in the thread continues the same session](docs/images/group-thread.en.svg)
 
@@ -112,6 +112,8 @@ The following are optional; without them only the listed feature is affected:
 /sessions
 /switch 1
 ```
+
+**Pick up a session from your computer.** Halfway through a Claude Code session on your computer and heading out? Send `/adopt`: the bot lists the 8 most recent Claude Code sessions of the current working directory; press 接上 (continue) and your next message continues that session, while the current one is archived as `/new` does. The card also shows `claude --resume <id>` for this conversation's current session; run it in that directory when you are back at the computer to continue in the terminal. `/adopt <first characters of the session id>` does it in one step.
 
 **Plan first, change later.** Send `/mode plan` in a conversation and the agent only reads code and proposes a plan there, without changing files; `/mode default` goes back. `/mode` can only be more careful than `WB_CLAUDE_CONSENT_LEVEL` in the config, never looser. It applies to `claude` and ACP agents, not to `codex`.
 
@@ -152,7 +154,7 @@ After a restart, `/list-agents` shows both and `/use gemini` switches to it. Car
 
 **Send images, files and chat history.** Images, files, audio and video, rich text and forwarded chat bundles are parsed; attachments are downloaded locally and handed to the agent. Quote a message when you ask, and the quoted text goes in front of your question. If you @ other people, the agent gets their names and open_ids.
 
-**Stop.** Press Stop on the card or send `/stop`. Messages sent while a run is going are queued and merged into the next run.
+**Stop, or interrupt.** Press Stop on the card or send `/stop`. Messages sent while a run is going are queued and merged into the next run. To have it drop the current run and handle the new message now, press 停下当前, 先处理这条 (stop the current run, handle this one first) on the queued-message notice; 全部停止 (stop all) also drops the queued messages.
 
 **Get the outputs back.** Files created or changed in the working directory during the run (up to 20 MB each, at most 3) are listed on the final card, one per row. A file is only uploaded when you press the Send button next to it.
 
@@ -161,6 +163,8 @@ After a restart, `/list-agents` shows both and `/use gemini` switches to it. Car
 ![Approval card titled 'about to push to main', with the run, directory, command, time left, and Approve / Deny / Reassign buttons](docs/images/approval.en.svg)
 
 *The approval card only covers these four kinds of action; other commands run without asking, see [Limitations](#limitations).*
+
+**Answer the agent's questions.** When `claude` wants to ask before going on (its AskUserQuestion tool), a question card appears under the run card: one button per option when there is a single single-choice question, otherwise dropdowns with an "other" text box. Pressing an option, submitting the form, or simply replying in the thread answers it, and `claude` carries on with the same run. If nobody answers in 30 minutes, it writes the questions into its reply and ends the run.
 
 **Ask in cloud-doc comments.** @ the bot in a comment on a doc, docx or sheet, and the answer goes into the same comment thread.
 
@@ -179,6 +183,7 @@ Common commands:
 | `/new [name]` | archive the current session and start a new one |
 | `/sessions` | list archived sessions; `/sessions rm <name>` deletes one |
 | `/switch <name or number>` | go back to an archived session |
+| `/adopt [session id]` | continue a Claude Code session from your computer, and get the command to go back to it there |
 | `/cron add <time> <prompt>` | add a scheduled task; manage with `/cron list`, `run`, `pause`, `resume`, `rm <number>` |
 | `/status` | tasks that are running |
 | `/tasks [N]` | recent tasks |
@@ -215,6 +220,8 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 - **The agent does not ask before each step.** `WB_CLAUDE_CONSENT_LEVEL` defaults to `auto`, which runs `claude` with `bypassPermissions`: it reads and writes files and runs commands without stopping to ask. Only the four kinds of action above trigger an approval card, and they are matched on the command text: deletion is caught only for a plain `rm`, not `find -delete` or a delete inside a script. Set it to `plan-only` if you want plans without changes, or send `/mode plan` in a single conversation. `codex` runs through `codex exec` with whatever sandbox and approval settings your `codex` config has.
 - **`claude` in the bot uses your own config.** It reads your `~/.claude`: CLAUDE.md, rules, skills, hooks and the rules under `permissions` all apply, and the approval-card hook is added on top with `--settings`. To keep the bot away from them, set `CLAUDE_CONFIG_DIR` to another directory in the config file.
 - **An ACP agent is only gated when it asks.** The bot can only stop an ACP agent when the agent sends a permission request, so at the start of every run it switches the agent to its ask-first mode (the mode whose id is `default`, `ask` or `manual`) and judges the requests with the same rules as the approval cards. An agent without such a mode, or one that never asks, is not stopped by approval cards. The bot offers ACP agents no file, terminal or MCP services; they use their own tools. Image attachments are passed as local paths in the message. Tested with `claude-agent-acp` (continuing, `/mode plan`, approval deny and allow); Gemini CLI and OpenCode are wired by the protocol but have not been run. `codex-acp` 0.16 could not read my `~/.codex` config and did not start. The cost in the card footer is what the agent reports (shown only in USD); it may be off when a gateway swaps the model.
+- **Question cards only work with `claude`.** `codex` has no such question tool, and questions from ACP agents do not get a card. Only the person who started the run can answer; a plain text reply is used as the answer to every question.
+- **`/adopt` only looks at the current working directory.** Claude Code keeps sessions per directory: for a session from another directory, `/cwd` there first. After adopting, the computer and Feishu share one session, so don't use both at the same time; the card warns when the session was written in the last 2 minutes and may still be open.
 - **Scheduled tasks only fire while the bot is running.** Times missed while the computer sleeps or the bot is stopped are not made up; if the previous run is still going, the run is skipped and `/cron list` shows 「上一轮没跑完, 跳过」 (previous run not finished, skipped). Each person can have up to 20 tasks, prompts are at most 2000 characters and cannot start with `/`. With `WB_ALLOWED_OPEN_IDS` set, tasks whose owner is no longer on the list are paused.
 - **The agent works on the computer the bot runs on.** If that computer sleeps or loses the network, the bot stops responding; it reconnects when the network is back.
 - **The background service is macOS and Linux only.** `wb-bot service install` creates a launchd agent or a systemd user unit that starts at login; on Linux, run `loginctl enable-linger $USER` if it should run while you are logged out. On Windows you need another supervisor.
