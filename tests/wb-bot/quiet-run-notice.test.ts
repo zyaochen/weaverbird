@@ -66,6 +66,7 @@ describe('quiet run notice', () => {
       expect(t.texts).toHaveLength(1);
       expect(t.texts[0]).toMatchObject({ id: 'reply-1' });
       expect(t.texts[0]!.text).toContain('16 分钟没有新输出');
+      expect(t.texts[0]!.text).toContain('<at user_id="u1"></at>');
     } finally {
       t.close();
     }

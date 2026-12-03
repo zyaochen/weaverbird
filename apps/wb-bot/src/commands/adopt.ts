@@ -19,9 +19,15 @@ const TITLE_MAX = 40;
 const RECENT_MS = 2 * 60 * 1000;
 const HEAD_BYTES = 64 * 1024;
 const TAIL_BYTES = 256 * 1024;
+/** Files read to find the newest sessions started in a terminal; the rest are runs of bots and scripts. */
+const SCAN_LIMIT = 100;
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export type LocalSession = { id: string; title: string; updatedAt: number };
+/**
+ * `fromTerminal` is false for sessions started with `claude -p` (entrypoint `sdk-cli`), which is
+ * how this bot and other scripts run claude; files without an entrypoint count as terminal ones.
+ */
+export type LocalSession = { id: string; title: string; updatedAt: number; fromTerminal: boolean };
 
 export function claudeProjectDir(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
   const configDir = env['CLAUDE_CONFIG_DIR']?.trim() || join(homedir(), '.claude');
@@ -65,13 +71,18 @@ function userText(record: Record<string, unknown>): string | null {
   return trimmed && !trimmed.startsWith('<') ? trimmed : null;
 }
 
-function titleOf(path: string, size: number): string {
+function entrypointOf(head: Array<Record<string, unknown>>): string | undefined {
+  const value = head.find((record) => typeof record['entrypoint'] === 'string')?.['entrypoint'];
+  return typeof value === 'string' ? value : undefined;
+}
+
+function titleOf(path: string, size: number, head: Array<Record<string, unknown>>): string {
   const tail = parseLines(readSlice(path, Math.max(0, size - TAIL_BYTES), Math.min(size, TAIL_BYTES)));
   for (const record of tail.reverse()) {
     const title = record['type'] === 'custom-title' ? record['customTitle'] : record['type'] === 'ai-title' ? record['aiTitle'] : record['type'] === 'summary' ? record['summary'] : undefined;
     if (typeof title === 'string' && title.trim()) return title.trim();
   }
-  for (const record of parseLines(readSlice(path, 0, Math.min(size, HEAD_BYTES)))) {
+  for (const record of head) {
     const text = userText(record);
     if (text) return text;
   }
@@ -82,21 +93,29 @@ function clip(text: string, max: number): string {
   return [...text].length <= max ? text : `${[...text].slice(0, max).join('')}…`;
 }
 
-/** The most recently written Claude Code sessions of `cwd`, newest first. */
-export function listLocalSessions(cwd: string, options: { env?: NodeJS.ProcessEnv; limit?: number } = {}): LocalSession[] {
+/**
+ * The most recently written Claude Code sessions of `cwd`, newest first; only those started in a
+ * terminal unless `includeHeadless` is set.
+ */
+export function listLocalSessions(cwd: string, options: { env?: NodeJS.ProcessEnv; limit?: number; includeHeadless?: boolean } = {}): LocalSession[] {
   const dir = claudeProjectDir(cwd, options.env);
   if (!existsSync(dir)) return [];
   const files = readdirSync(dir)
     .filter((name) => name.endsWith('.jsonl') && SESSION_ID.test(name.slice(0, -'.jsonl'.length)))
     .map((name) => ({ name, stat: statSync(join(dir, name)) }))
     .filter((file) => file.stat.isFile() && file.stat.size > 0)
-    .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)
-    .slice(0, options.limit ?? LIST_LIMIT);
-  return files.map(({ name, stat }) => ({
-    id: name.slice(0, -'.jsonl'.length),
-    title: clip(titleOf(join(dir, name), stat.size), TITLE_MAX),
-    updatedAt: stat.mtimeMs,
-  }));
+    .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  const limit = options.limit ?? LIST_LIMIT;
+  const sessions: LocalSession[] = [];
+  for (const { name, stat } of options.includeHeadless ? files : files.slice(0, SCAN_LIMIT)) {
+    if (sessions.length >= limit) break;
+    const path = join(dir, name);
+    const head = parseLines(readSlice(path, 0, Math.min(stat.size, HEAD_BYTES)));
+    const fromTerminal = entrypointOf(head) !== 'sdk-cli';
+    if (!fromTerminal && !options.includeHeadless) continue;
+    sessions.push({ id: name.slice(0, -'.jsonl'.length), title: clip(titleOf(path, stat.size, head), TITLE_MAX), updatedAt: stat.mtimeMs, fromTerminal });
+  }
+  return sessions;
 }
 
 function pad(n: number): string {
@@ -119,9 +138,9 @@ export function renderAdoptCard(sessions: LocalSession[], cwd: string, currentId
   }
   const others = sessions.filter((session) => session.id !== currentId);
   if (others.length === 0) {
-    elements.push({ tag: 'markdown', content: `${shortCwd(cwd)} 下没有别的 Claude Code 会话. 先 /cwd 切到电脑上用的那个目录再试.` });
+    elements.push({ tag: 'markdown', content: `${shortCwd(cwd)} 下没有在终端里开的 Claude Code 会话. 先 /cwd 切到电脑上用的那个目录再试.` });
   } else {
-    elements.push({ tag: 'markdown', content: `${shortCwd(cwd)} 下最近的 Claude Code 会话, 接上后这个对话的下一条消息就接着它聊:`, text_size: 'notation' });
+    elements.push({ tag: 'markdown', content: `${shortCwd(cwd)} 下最近在终端里开的 Claude Code 会话 (不含机器人和脚本跑的), 接上后这个对话的下一条消息就接着它聊:`, text_size: 'notation' });
     for (const session of others) {
       const open = nowMs - session.updatedAt < RECENT_MS ? ' · ⚠️ 电脑上可能还开着' : '';
       elements.push({
@@ -148,7 +167,8 @@ export type AdoptScope = { store: BindingStore; botId: string; userOpenId: strin
  * /new does, then the next message resumes `sessionId`. Returns the reply text.
  */
 export function adoptLocalSession(scope: AdoptScope, cwd: string, key: string, options: { env?: NodeJS.ProcessEnv; nowMs?: number } = {}): string {
-  const sessions = listLocalSessions(cwd, { env: options.env, limit: Number.MAX_SAFE_INTEGER });
+  // An explicit id may name any session, a bot run included.
+  const sessions = listLocalSessions(cwd, { env: options.env, limit: Number.MAX_SAFE_INTEGER, includeHeadless: true });
   const matches = sessions.filter((session) => session.id.startsWith(key.toLowerCase()));
   if (matches.length === 0) return `${shortCwd(cwd)} 下没有以 ${key} 开头的 Claude Code 会话, 发 /adopt 看列表`;
   if (matches.length > 1) return `有 ${matches.length} 个会话以 ${key} 开头, 多写几位`;
@@ -159,8 +179,10 @@ export function adoptLocalSession(scope: AdoptScope, cwd: string, key: string, o
   }
   const archived = archiveCurrentSession(scope, 'claude-code', options.nowMs);
   store.setCurrentAgent(botId, userOpenId, threadId, 'claude-code');
+  // Claude finds a session by the directory it runs in: the thread must run where the session lives.
+  store.setCurrentCwd(botId, userOpenId, threadId, cwd);
   store.upsertContinuation(botId, userOpenId, threadId, 'claude-code', target.id);
-  const open = (options.nowMs ?? Date.now()) - target.updatedAt < RECENT_MS;
+  const open = target.fromTerminal && (options.nowMs ?? Date.now()) - target.updatedAt < RECENT_MS;
   return [
     `已接上「${target.title}」, 下一条消息接着它聊`,
     ...(open ? ['⚠️ 它刚刚还在写, 电脑上可能还开着: 两边不要同时用, 先退出电脑上的那个'] : []),

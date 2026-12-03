@@ -215,6 +215,32 @@ describe('EventHandler and agent questions', () => {
     }
   });
 
+  it('posts a question once even when posting is slower than the sweep interval', async () => {
+    const dataDir = mkDataDir();
+    createRequest(dataDir);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let posted = 0;
+    const store = new BindingStore(join(dataDir, 'wb-bot.db'));
+    const handler = new EventHandler(new DefaultAgentRegistry([{ agent: new ClaudeCodeAgent(), command: 'claude' }]), store, {
+      async replyCard() { posted += 1; await gate; return 'card-1'; },
+      async updateCard() {},
+      async replyText() { return 'text-1'; },
+    }, '/tmp', undefined, { dataDir, wbRunnerMainPath: '/dev/null', botId: 'default' });
+    try {
+      const sweep = (handler as unknown as { sweepStaleRuns(): Promise<void> }).sweepStaleRuns.bind(handler);
+      const first = sweep();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await sweep();
+      release();
+      await first;
+      expect(posted).toBe(1);
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  });
+
   it('lets a form be submitted again after a question was left empty', async () => {
     const dataDir = mkDataDir();
     const request = createRequest(dataDir, [COLOR, TOPPINGS]);
