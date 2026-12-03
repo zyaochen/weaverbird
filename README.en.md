@@ -73,7 +73,7 @@ wb-bot service install --bot default    # launchd on macOS, systemd --user on Li
 wb-bot service status --bot default
 ```
 
-Reinstalling, restarting or uninstalling the service stops any task that is still running, so do it when the bot is idle.
+After changing the config file, restart with `wb-bot service restart --bot default`. It waits until the running tasks have finished, for up to 30 minutes (`--timeout <minutes>` changes that); messages sent meanwhile are queued and handled after the restart. `--now` restarts right away and stops the running tasks. Reinstalling and uninstalling also stop running tasks, so do those when the bot is idle.
 
 ## Create the Feishu app
 
@@ -154,7 +154,7 @@ After a restart, `/list-agents` shows both and `/use gemini` switches to it. Car
 
 **Send images, files and chat history.** Images, files, audio and video, rich text and forwarded chat bundles are parsed; attachments are downloaded locally and handed to the agent. Quote a message when you ask, and the quoted text goes in front of your question. If you @ other people, the agent gets their names and open_ids.
 
-**Stop, or interrupt.** Press Stop on the card or send `/stop`. Messages sent while a run is going are queued and merged into the next run. To have it drop the current run and handle the new message now, press 停下当前, 先处理这条 (stop the current run, handle this one first) on the queued-message notice; 全部停止 (stop all) also drops the queued messages.
+**Stop, or interrupt.** Press Stop on the card or send `/stop`. Messages sent while a run is going are queued and merged into the next run; the queue is kept in the local database, so a restart does not lose it and the messages are handled after it (ones queued for more than a day are dropped). To have it drop the current run and handle the new message now, press 停下当前, 先处理这条 (stop the current run, handle this one first) on the queued-message notice; 全部停止 (stop all) also drops the queued messages.
 
 **Get the outputs back.** Files created or changed in the working directory during the run (up to 20 MB each, at most 3) are listed on the final card, one per row. A file is only uploaded when you press the Send button next to it.
 
@@ -238,7 +238,7 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 | The card says 「agent 进程异常退出 (退出码 1)」 (exited with code 1), and 「详细输出」 (details) shows something like "could not open a TTY" | `WB_CLAUDE_COMMAND` is a wrapper that wants input (say, a model picker), and the bot has no terminal | pass everything on the command line, e.g. `WB_CLAUDE_COMMAND="my-claude --model <model>"` |
 | An ACP agent's card says 「agent 要求先登录」 (the agent wants you to log in) | the agent is not logged in, or the credential variable it needs was not passed | log in to the agent once in a terminal; for an API key, add its name to `WB_ACP_ENV`; if the credentials come from a wrapper (like the ones used in `WB_CLAUDE_COMMAND`), write a script that sets them and `exec`s the agent, and put that script in `WB_ACP_AGENTS` |
 | An ACP agent's card says "agent closed its output" followed by an error line | the agent exited right after starting; the line is the last line of its stderr | fix what that line says; running the `WB_ACP_AGENTS` command in a terminal shows it too |
-| The bot replies that you are not on its list (你不在这个机器人的使用名单里) | `WB_ALLOWED_OPEN_IDS` is set and the sender is not in it | add the open_id from that reply to the config file and restart; for a service, run `wb-bot service install` again |
+| The bot replies that you are not on its list (你不在这个机器人的使用名单里) | `WB_ALLOWED_OPEN_IDS` is set and the sender is not in it | add the open_id from that reply to the config file and restart the bot; for a service, run `wb-bot service restart` |
 | No response after installing the service | the service failed to start | check `wb-bot service status` and `~/.weaverbird/logs/<bot id>/service.err.log` |
 
 `wb-bot doctor --bot <id>` finds most config problems; for a running bot, send `/health` in Feishu.

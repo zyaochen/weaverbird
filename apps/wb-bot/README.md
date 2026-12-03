@@ -38,13 +38,15 @@ npm run wb-bot:dev -- --bot mybot          # 用这份配置启动
 ```bash
 wb-bot service install --bot mybot     # macOS: ~/Library/LaunchAgents/com.weaverbird.wb-bot.mybot.plist
 wb-bot service status --bot mybot      # Linux: ~/.config/systemd/user/wb-bot-mybot.service
+wb-bot service restart --bot mybot     # 等在跑的任务结束再重启; --now 立即重启
 wb-bot service uninstall --bot mybot
 ```
 
 - 只支持编译后的版本（npm 安装，或 `npm run build` 之后从 `dist/` 运行）；源码运行用 `deploy/launchd` 模板。
 - 服务登录后自动启动、退出后自动拉起。只从当前 shell 带过去 `PATH`、`LANG`、`WB_CONFIG_DIR`、`WB_DATA_DIR`，`ANTHROPIC_*` 之类的模型设置不会带进去。
 - stdout 丢弃，stderr（启动失败的原因）写到 `<数据目录>/logs/<bot id>/service.err.log`；运行日志照旧在 `logs/<bot id>/` 下（按天轮转）。
-- 重新 `install`、重启或停掉服务时，bot 会先停掉正在跑的任务（卡片显示 `stopped because wb-bot shut down …`），挑没有任务在跑的时候做。
+- `service restart` 在数据目录的 `service/<bot id>/` 下放一个重启请求。bot 看到后，新消息一律排队不开跑，等正在跑的任务（含等审批、等回答的）都结束就退出，由 launchd / systemd 拉起新进程；命令行一直跟到新进程起来，打印新 pid。默认最多等 30 分钟（`--timeout <分钟>`），到时没等到就不重启，排着的消息照常开跑；等的过程中 Ctrl-C 取消，效果相同。0.3.0 之前的 bot 不认这个请求，命令等 15 秒没回应就提示改用 `--now`。
+- `service restart --now`、重新 `install` 和停掉服务会先停掉正在跑的任务（卡片显示 `stopped because wb-bot shut down …`）。排队的消息不受影响：它们存在 `wb-bot.db` 的 `follow_up` 表里，bot 起来后接着处理；排了超过一天，或者对应的 agent 已经不在配置里的，不再处理，排队提示卡上会写明。
 - 改了 PATH 后重新 `install`；`--dry-run` 只打印将要写的文件。Linux 上想在没登录时也运行，执行 `loginctl enable-linger $USER`。
 
 ## 飞书平台配置 (6 步)
@@ -71,7 +73,7 @@ wb-bot service uninstall --bot mybot
 
 - **输入**：文本、富文本（post）、图片、文件、音视频、合并转发都会解析；图片和文件下载到 `<dataDir>/media/`；codex 通过 `--image` 接收图片，claude 与其余附件以本地路径写进输入，由 agent 自己打开。引用回复会把被引用的消息作为 `> 引用消息` 放在输入前面。消息里 @ 了别人时，输入末尾附一段「提到的人」列出名字和 open_id，agent 可以拿去用飞书工具查人（bot 自己和 `/` 命令不附）。
 - **回执**：开始处理的消息会被打上「敲键盘」表情，结束后撤掉；缺表情权限时只记日志。
-- **连发合并**：同一会话 600ms 内的连发合并成一次（`/` 开头的命令不等）。运行中再发的消息排队，卡片上显示排队数，本轮结束后合并成下一轮。排队提示卡上有两个按钮：「停下当前, 先处理这条」停掉正在跑的这轮、保留队列，排队消息随即开始；「全部停止」连排队消息一起丢掉（运行卡上的「停止」和 `/stop` 也是这样）。只有发这条消息的人能点。
+- **连发合并**：同一会话 600ms 内的连发合并成一次（`/` 开头的命令不等）。运行中再发的消息排队，卡片上显示排队数，本轮结束后合并成下一轮；队列存在数据库里，重启不丢。排队提示卡上有两个按钮：「停下当前, 先处理这条」停掉正在跑的这轮、保留队列，排队消息随即开始；「全部停止」连排队消息一起丢掉（运行卡上的「停止」和 `/stop` 也是这样）。只有发这条消息的人能点。
 - **运行卡**：进行中显示最近的思考、最近 3 个工具调用和阶段/耗时；结束后思考与工具收进折叠面板，页脚显示 tokens 与费用（agent 上报了才有）。正文超过约 12000 字时，后面的部分以「续 k/N」卡接着发，不切断代码块。
 - **结束卡按钮**：「继续」「重试」「新会话」只有发起人能点。「继续」等于发一句 `继续`，「重试」重发原消息，「新会话」清掉这张卡所属 agent 的上下文。按钮需要的上下文存在数据库里，bot 重启后旧卡照样能点，7 天后清理。
 - **产物回传**：本轮在 cwd 里新写或改过的文件（≤20MB，最多 3 个）会列在结束卡上，一行一个文件，点右边的「发送」才上传，不会自动外发。
