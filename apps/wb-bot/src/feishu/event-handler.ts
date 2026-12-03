@@ -1,6 +1,6 @@
 import pino from 'pino';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { AgentAdapter, AgentRegistry, AgentRun, ConsentLevel } from '../../../../packages/core/src/index.js';
 import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS } from '../../../../packages/core/src/index.js';
 import { nodeEntryCommand } from '../../../../packages/core/src/agent/acp-bridge-main.js';
@@ -1910,9 +1910,6 @@ export class EventHandler {
     // claude-code 维持原 argv 末尾 prompt + stdio[0]='ignore' 不变.
     const stdinInput = agent.id === 'codex' ? `${event.text}\n` : undefined;
 
-    if (agent.id === 'claude-code' && this.approvalHookFiles) {
-      agentEnv['CLAUDE_CONFIG_DIR'] = dirname(this.approvalHookFiles.claudeSettingsPath);
-    }
     if (agent.id === 'codex' && this.approvalHookFiles) {
       agentEnv['CODEX_HOME'] = this.approvalHookFiles.codexHome;
     }

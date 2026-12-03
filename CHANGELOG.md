@@ -1,5 +1,7 @@
 ## 0.2.1 (2026-12-03)
 - Fix: `wb-bot --bot default` crashed on a fresh install with `captain-store config is missing`. The default bot now turns Captain on only when a captain-store config exists, and otherwise runs without it.
+- `claude` in the bot now runs with your own `~/.claude` (CLAUDE.md, rules, skills, hooks, permission rules); before, it ran with an empty config dir of its own and none of them applied. The approval hook still comes in through `--settings`. Set `CLAUDE_CONFIG_DIR` in the config file to keep the old isolation.
+- Run card: what the agent writes after a round of tool calls starts a new paragraph instead of running on from the previous sentence.
 - Fix: a `WB_CLAUDE_COMMAND` with a subcommand, such as `llm-relay run <preset>`, failed because the approval `--settings` flag was put in front of the subcommand. It now goes after the words from `WB_CLAUDE_COMMAND`.
 
 ## 0.2.0 (2026-12-03)

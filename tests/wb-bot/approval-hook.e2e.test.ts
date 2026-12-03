@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { APPROVAL_REQUEST_STATUS } from '../../packages/core/src/approval-gate/contracts.js';
 import { commandExists } from '../../apps/wb-bot/src/agent-registry.js';
@@ -54,7 +54,6 @@ describe.skipIf(!hasClaude)('approval hook with the real Claude CLI', () => {
     const model = extractModelFromArgs(claudePrepend);
     const env = buildApprovalHookEnv({
       ...baseEnv,
-      CLAUDE_CONFIG_DIR: dirname(files.claudeSettingsPath),
       ...(model && !baseEnv['ANTHROPIC_MODEL'] ? { ANTHROPIC_MODEL: model } : {}),
     } as typeof baseEnv, {
       dataDir,
