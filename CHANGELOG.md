@@ -1,3 +1,7 @@
+## 0.2.1 (2026-12-03)
+- Fix: `wb-bot --bot default` crashed on a fresh install with `captain-store config is missing`. The default bot now turns Captain on only when a captain-store config exists, and otherwise runs without it.
+- Fix: a `WB_CLAUDE_COMMAND` with a subcommand, such as `llm-relay run <preset>`, failed because the approval `--settings` flag was put in front of the subcommand. It now goes after the words from `WB_CLAUDE_COMMAND`.
+
 ## 0.2.0 (2026-12-03)
 - `/cron add <expr> <prompt>`: scheduled prompts registered in chat. 5-field cron or `@hourly` / `@daily` / `@weekly` / `@monthly`, local time zone. Each task posts a 「⏰ 定时任务」 message in the conversation it was added in, with the run card under it, and keeps its own session (`cron:<id>`) seeded from that conversation's agent, directory and `/mode`; replying under the message continues it. `/cron list` / `run` / `pause` / `resume` / `rm`. At most 20 per person; missed times are not made up; a run is skipped while the previous one is still going.
 - ACP agents: `WB_ACP_AGENTS="id=command args; ..."` adds any agent that speaks the Agent Client Protocol (tested with `claude-agent-acp`). Runs go through an ACP bridge: sessions are resumed with the session id, `/mode plan` switches the agent to its plan mode and shows its plan as the answer, and approval cards gate its permission requests (the agent is switched to its ask mode). The agent env is an allowlist plus `WB_ACP_ENV`. `doctor` checks the commands; unknown agents get a built-in avatar picked by id.
