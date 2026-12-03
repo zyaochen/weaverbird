@@ -99,7 +99,7 @@ wb-bot service status --bot default
 
 ## 能做什么
 
-**跑一轮任务。** 私聊直接发，群里 @ 机器人。运行卡会显示最近的思考、最近 3 个工具调用、阶段和耗时；结束后显示 tokens 和费用（agent 上报了才有）。群里的回复默认挂在以这条消息为根的话题里，在话题里接着 @ 机器人就是同一个会话。
+**跑一轮任务。** 私聊直接发，群里 @ 机器人。运行卡会显示最近的思考、最近 3 个工具调用、阶段和耗时；结束后显示 tokens 和费用（agent 上报了才有）。群里的回复默认挂在以这条消息为根的话题里，在话题里接着 @ 机器人就是同一个会话。5 分钟没有新输出时，卡片上会写出已经多久没动静；到 15 分钟，话题里再提醒一次。bot 只提醒，不重试也不停止，等审批或等你回答时不算。
 
 ![群里同事 @ 机器人，回复出现在这条消息的话题里；同事在话题里再 @ 一次，接着同一个会话](docs/images/group-thread.svg)
 
@@ -114,6 +114,8 @@ wb-bot service status --bot default
 /sessions
 /switch 1
 ```
+
+**接上电脑上的会话。** 在电脑上用 Claude Code 聊到一半，出门后发 `/adopt`：bot 列出当前工作目录下最近 8 个 Claude Code 会话，点「接上」，下一条消息就接着那个会话聊，原来的会话像 `/new` 一样存档。卡片上也给出这个对话当前会话的 `claude --resume <id>`，回到电脑后在那个目录里运行，就能接着在终端里用。知道会话 id 时，`/adopt <id 的前几位>` 一步接上。
 
 **先出方案再动手。** 在对话里发 `/mode plan`，之后这个对话里 agent 只读代码、出方案，不改文件；`/mode default` 恢复。`/mode` 只能比配置里的 `WB_CLAUDE_CONSENT_LEVEL` 更谨慎，不能放宽；对 `claude` 和 ACP agent 生效，`codex` 不受影响。
 
@@ -152,7 +154,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 
 **发图片、文件和聊天记录。** 图片、文件、音视频、富文本和合并转发都会解析，附件下载到本机后交给 agent。引用一条消息再提问，被引用的内容会放在问题前面。消息里 @ 了别人时，agent 会拿到这个人的名字和 open_id。
 
-**停下来。** 卡片上点「停止」，或发 `/stop`。运行中再发的消息会排队，本轮结束后合并成下一轮。
+**停下来，或打断。** 卡片上点「停止」，或发 `/stop`。运行中再发的消息会排队，本轮结束后合并成下一轮。想让它别做完当前这轮、先处理新消息，在排队提示卡上点「停下当前, 先处理这条」；点「全部停止」则连排队的消息一起丢掉。
 
 **拿回产物。** 本轮在工作目录里新建或改过的文件（单个不超过 20MB，最多 3 个）会列在结束卡上，一行一个。点文件右边的「发送」才上传，不会自动外发。
 
@@ -161,6 +163,8 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 ![审批卡：标题是准备往 main 提交代码，显示触发的 run、目录、命令、剩余时间和批准、拒绝、转派三个按钮](docs/images/approval.svg)
 
 *审批卡只拦这四类操作，其余命令不会停下来问，见[限制](#限制)。*
+
+**回答 agent 的提问。** `claude` 想先问清楚再做时（它的 AskUserQuestion 工具），运行卡下面会弹出提问卡：只有一个单选题时每个选项是一个按钮，否则是下拉框加一个「其他」输入框。点选项、提交表单，或者直接在话题里回复一句话都算回答，答完 `claude` 接着这一轮做。30 分钟没人回答，它会把问题写进回复然后结束这一轮。
 
 **在云文档评论里提问。** 在 doc / docx / sheet 的评论里 @ 机器人，答案回在同一个评论线程。
 
@@ -179,6 +183,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `/new [名字]` | 存档当前会话，开一个新的 |
 | `/sessions` | 列出存档的会话，`/sessions rm <名字>` 删除 |
 | `/switch <名字或序号>` | 切回存档的会话 |
+| `/adopt [会话 id]` | 接上电脑上的 Claude Code 会话，也给出回电脑接着用的命令 |
 | `/cron add <时间> <内容>` | 登记定时任务；`/cron list`、`run`、`pause`、`resume`、`rm <编号>` 管理 |
 | `/status` | 正在跑的任务 |
 | `/tasks [N]` | 最近的任务记录 |
@@ -215,6 +220,8 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 - **agent 默认不逐步确认。** `WB_CLAUDE_CONSENT_LEVEL` 默认是 `auto`，`claude` 以 `bypassPermissions` 运行，读写文件、执行命令都不会停下来问。只有上面说的四类操作会弹审批卡，而且是按命令文本判断的：删除只认直接写出来的 `rm`，`find -delete` 或脚本里的删除拦不住。想让它只出方案不动手，设为 `plan-only`，或者只在某个对话里发 `/mode plan`。`codex` 通过 `codex exec` 调用，沙箱和审批按 `codex` 自己的配置。
 - **bot 里的 `claude` 用你自己的配置。** 它读你的 `~/.claude`：CLAUDE.md、rules、skills、hooks 和 `permissions` 里的规则都生效，审批卡用的 hook 通过 `--settings` 叠加在上面。不想让 bot 读这些，在配置文件里设 `CLAUDE_CONFIG_DIR` 指向另一个目录。
 - **ACP agent 的审批靠它自己来问。** bot 只有在 agent 发来权限请求时才能拦，所以每一轮开始时会把 agent 切到它的「先问再做」模式（模式 id 是 `default`、`ask` 或 `manual` 的那个），请求再交给审批卡同一套规则判断。没有这种模式、或者自己不发权限请求的 agent，审批卡拦不住它。bot 不向 ACP agent 提供文件读写、终端和 MCP 服务，agent 用自己的工具；图片附件只把本地路径写进消息。实测过 `claude-agent-acp`（续接、`/mode plan`、审批拒绝和放行）；Gemini CLI、OpenCode 只按协议对接，没有实机跑过。`codex-acp` 0.16 在我的电脑上读不了 `~/.codex` 的配置，没跑起来。卡片页脚的费用是 agent 自己报的（只显示美元），通过网关换了模型时可能不准。
+- **提问卡只对 `claude` 有效。** `codex` 没有这类提问工具；ACP agent 的提问不会弹卡。只有发起这一轮的人能回答；直接回复文字时，同一句话会作为每个问题的答案。
+- **`/adopt` 只看当前工作目录。** Claude Code 按目录存会话，电脑上在别的目录聊的会话，先 `/cwd` 切到那个目录再 `/adopt`。接上之后两边是同一个会话，不要同时在电脑和飞书里用；会话刚写过（2 分钟内）时卡片上会提醒它可能还开着。
 - **定时任务只在 bot 运行时触发。** 电脑休眠或 bot 停着时错过的时间点不补跑；上一次还没跑完时，这一次跳过，`/cron list` 里记为「上一轮没跑完, 跳过」。每人最多 20 个任务，内容不超过 2000 字，不能以 `/` 开头。设了 `WB_ALLOWED_OPEN_IDS` 后，登记人不在名单里的任务会被停用。
 - **bot 在哪台电脑上跑，agent 就在哪台电脑上干活。** 电脑休眠或断网时机器人不响应；网络恢复后会自动重连。
 - **后台服务只支持 macOS 和 Linux。** `wb-bot service install` 生成 launchd 或 systemd 用户服务，登录后启动；Linux 上想在没登录时也运行，要执行 `loginctl enable-linger $USER`。在 Windows 上要自己用别的工具守护。

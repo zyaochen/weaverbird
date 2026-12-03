@@ -1,3 +1,9 @@
+## 0.3.0 (unreleased)
+- Question cards: when `claude` calls its AskUserQuestion tool, the question is posted under the run card (option buttons, or a form with dropdowns and an "other" box) and the answer goes back to `claude` in the same run. Before, the tool failed in print mode and the run ended without the answer. A plain reply in the thread also answers; only the person who started the run can answer; unanswered questions expire after 30 minutes and are voided when the run ends.
+- `/adopt`: lists the recent Claude Code sessions of the conversation's working directory and continues one in the conversation; `/adopt <id prefix>` does it in one step. The card shows `claude --resume <id>` to go back to the conversation's session on the computer.
+- The queued-message notice has a 「停下当前, 先处理这条」 button: it stops the current run and keeps the queue, so the queued message runs next. 「全部停止」 keeps the old behaviour of dropping the queue too.
+- Quiet runs: after 5 minutes without output the run card says how long the run has been quiet, and at 15 minutes the thread gets one reminder. Nothing is retried or stopped. `WB_QUIET_NOTICE_MS` sets the threshold.
+
 ## 0.2.1 (2026-12-03)
 - Fix: `wb-bot --bot default` crashed on a fresh install with `captain-store config is missing`. The default bot now turns Captain on only when a captain-store config exists, and otherwise runs without it.
 - `claude` in the bot now runs with your own `~/.claude` (CLAUDE.md, rules, skills, hooks, permission rules); before, it ran with an empty config dir of its own and none of them applied. The approval hook still comes in through `--settings`. Set `CLAUDE_CONFIG_DIR` in the config file to keep the old isolation.
