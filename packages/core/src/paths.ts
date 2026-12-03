@@ -197,6 +197,18 @@ export function approvalResolutionPath(dataDir: string, requestId: string): stri
   return join(approvalGateDir(dataDir), 'resolutions', `${requestId}.json`);
 }
 
+export function agentAskDir(dataDir: string): string {
+  return join(dataDir, 'agent-ask');
+}
+
+export function agentAskRequestPath(dataDir: string, requestId: string): string {
+  return join(agentAskDir(dataDir), 'requests', `${requestId}.json`);
+}
+
+export function agentAskResolutionPath(dataDir: string, requestId: string): string {
+  return join(agentAskDir(dataDir), 'resolutions', `${requestId}.json`);
+}
+
 export function auditWalDir(dataDir: string): string {
   return join(dataDir, 'wal', 'audit');
 }

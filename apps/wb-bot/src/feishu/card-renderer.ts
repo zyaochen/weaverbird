@@ -139,6 +139,7 @@ function liveProcessText(state: StreamState): string {
 
 function livePhase(state: StreamState): string {
   const lastTool = state.tools.at(-1);
+  if (state.tools.some((tool) => tool.name === 'AskUserQuestion' && tool.output === undefined && !tool.isError)) return '❓ 等你回答问题';
   if (lastTool && lastTool.output === undefined && !lastTool.isError) return '🧰 调用工具中';
   if (state.text.trim()) return '✍️ 输出中';
   return '🧠 思考中';

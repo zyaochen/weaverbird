@@ -59,6 +59,8 @@ import { approverNotifyChatId, createCardApprovalNotifier, type ApprovalNotifier
 import { writeApprovalAudit } from '../approval-gate/audit.js';
 import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
+import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
+import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
 import type { ApiMessageItem } from '@larksuiteoapi/node-sdk';
 import type { InboundResource } from './message-parser.js';
@@ -338,8 +340,10 @@ export type CardActionEvent = {
   shortId?: string;
   requestId?: string;
   chatId?: string;
-  /** send_artifact 按钮的产物序号. */
+  /** send_artifact 按钮的产物序号; 提问卡选项按钮的选项序号. */
   artifactIndex?: number;
+  /** 表单提交 (提问卡) 时各输入组件的值, 键是组件 name. */
+  formValue?: Record<string, unknown>;
 };
 
 export type FeishuClient = {
@@ -541,6 +545,7 @@ export class EventHandler {
   /** How long after a deny the run is stopped; the approval hook polls its answer every second. */
   private denyStopDelayMs = 1_500;
   private readonly approvalRequests: ApprovalRequestStore;
+  private readonly askRequests: AskRequestStore;
   private readonly approvalNotifier: ApprovalNotifier;
   private readonly approvalHookFiles?: ApprovalHookFiles;
   private readonly calendarHookConfig?: CalendarHookConfig;
@@ -579,6 +584,7 @@ export class EventHandler {
     this.pushThresholdMs = parsePushThresholdMs(process.env['WB_PUSH_THRESHOLD_MS']);
     this.staleRunSweepMs = 5_000;
     this.approvalRequests = new ApprovalRequestStore(this.alertDataDir);
+    this.askRequests = new AskRequestStore(this.alertDataDir);
     this.muteRegistry = new MuteRegistry(defaultMuteRegistryPath(this.alertDataDir));
     this.calendarHookConfig = calendarHook?.config;
     this.calendarTransport = calendarHook?.transport;
@@ -1076,6 +1082,13 @@ export class EventHandler {
 
     // Now that agent is resolved, compute scopeKey (C1: contains agentId)
     const scopeKey = this.scopeKey(event.userOpenId, event.threadId, agent.id);
+
+    // The run is waiting on a question it asked: a plain reply answers it instead of queueing.
+    const asking = agentOverride ? undefined : this.questionWaitingOn(scopeKey);
+    if (asking) {
+      await this.answerQuestion(asking, answersFromText(asking, promptText), event.userOpenId);
+      return;
+    }
 
     // Resolve cwd
     const binding = this.store.getThreadBinding(this.botId, event.userOpenId, event.threadId);
@@ -2114,7 +2127,10 @@ export class EventHandler {
     for (const id of session.extraMessageIds) {
       this.activeSessionsByMessageId.delete(id);
     }
-    if (session.runId) void this.voidRunApprovals(session.runId);
+    if (session.runId) {
+      void this.voidRunApprovals(session.runId);
+      void this.voidRunQuestions(session.runId);
+    }
     // 续卡发完再接排队消息, 保证话题里先看到完整答案再看到下一轮.
     void this.finishRunCard(session).finally(() => {
       if (!this.followUps.has(session.scopeKey)) return;
@@ -2381,6 +2397,81 @@ export class EventHandler {
     }
   }
 
+  /** A question the scope's run asked and that is posted, waiting for an answer. */
+  private questionWaitingOn(scopeKey: string): AskRequestRecord | undefined {
+    const runId = this.activeSessions.get(scopeKey)?.runId;
+    if (!runId) return undefined;
+    const request = this.askRequests.pendingForRun(runId);
+    return request?.status === 'pending_answer' ? request : undefined;
+  }
+
+  /** Hands the answers to the waiting hook and turns the question card into a record of them. */
+  private async answerQuestion(request: AskRequestRecord, answers: Record<string, string>, userOpenId: string, clickedMessageId?: string): Promise<Record<string, unknown> | null> {
+    const resolved = this.askRequests.resolve(request.requestId, 'answered', { answers, answeredBy: userOpenId });
+    if (!resolved) return null;
+    const card = renderAskResolvedCard(resolved);
+    // Feishu locks the clicked card until the callback returns: that one is replaced by the response.
+    if (resolved.carrierMessageId && resolved.carrierMessageId === clickedMessageId) return card;
+    if (resolved.carrierMessageId) {
+      await this.feishu.updateCard(resolved.carrierMessageId, card).catch((error: unknown) => {
+        logger.warn({ requestId: resolved.requestId, error }, 'answered question card refresh failed');
+      });
+    }
+    return null;
+  }
+
+  private async handleAskAnswer(event: CardActionEvent): Promise<Record<string, unknown>> {
+    const request = event.requestId ? this.askRequests.get(event.requestId) : undefined;
+    if (!request || (request.status !== 'pending_answer' && request.status !== 'pending_dispatch')) {
+      return { toast: { type: 'info', content: '这个问题已经结束了' } };
+    }
+    if (event.userOpenId !== request.userOpenId) return { toast: { type: 'error', content: '只有发起这次任务的人能回答' } };
+    let answers: Record<string, string> | null = null;
+    if (event.formValue) {
+      const parsed = answersFromForm(request, event.formValue);
+      if ('missing' in parsed) return { toast: { type: 'info', content: `第 ${parsed.missing} 题还没选` } };
+      answers = parsed.answers;
+    } else if (event.artifactIndex !== undefined) {
+      answers = answersFromOption(request, event.artifactIndex);
+    }
+    if (!answers) return { toast: { type: 'error', content: '没读到你的选择, 可以直接回复文字作答' } };
+    const card = await this.answerQuestion(request, answers, event.userOpenId, event.messageId);
+    const toast = { type: 'success', content: '已回答, 它接着做' };
+    return card ? { toast, card: { type: 'raw', data: card } } : { toast };
+  }
+
+  /** A run that ended while asking leaves nothing to answer: the hook, if still waiting, gives up. */
+  private async voidRunQuestions(runId: string): Promise<void> {
+    for (const pending of this.askRequests.listPending()) {
+      if (pending.runId !== runId) continue;
+      const request = this.askRequests.resolve(pending.requestId, 'cancelled');
+      if (!request?.carrierMessageId) continue;
+      await this.feishu.updateCard(request.carrierMessageId, renderAskResolvedCard(request)).catch((error: unknown) => {
+        logger.warn({ requestId: request.requestId, error }, 'voided question card refresh failed');
+      });
+    }
+  }
+
+  private async sweepAskRequests(): Promise<void> {
+    for (const request of this.askRequests.listPending()) {
+      if (request.status !== 'pending_dispatch') continue;
+      try {
+        const carrierMessageId = await this.feishu.replyCard(request.replyMessageId, renderAskCard(request));
+        this.askRequests.markDispatched(request.requestId, carrierMessageId);
+      } catch (error) {
+        // Nobody can answer a question that was not posted: let the agent ask in its reply instead.
+        this.askRequests.resolve(request.requestId, 'expired');
+        logger.error({ requestId: request.requestId, error }, 'question card dispatch failed');
+      }
+    }
+    for (const request of this.askRequests.expireOverdue()) {
+      if (!request.carrierMessageId) continue;
+      await this.feishu.updateCard(request.carrierMessageId, renderAskResolvedCard(request)).catch((error: unknown) => {
+        logger.warn({ requestId: request.requestId, error }, 'expired question card refresh failed');
+      });
+    }
+  }
+
   private async sweepApprovalRequests(): Promise<void> {
     for (const request of this.approvalRequests.listPending()) {
       if (request.status !== APPROVAL_REQUEST_STATUS.PENDING_DISPATCH) continue;
@@ -2450,6 +2541,7 @@ export class EventHandler {
   private async sweepStaleRuns(): Promise<void> {
     if (!this.runnerConfig || this.draining || this.staleRunSweepInFlight) return;
     await this.sweepApprovalRequests();
+    await this.sweepAskRequests();
     this.staleRunSweepInFlight = true;
     try {
       const botId = this.botId;
@@ -2667,13 +2759,15 @@ export class EventHandler {
     // Use messageId+action as dedup key when eventId is empty (Feishu omits it for card callbacks).
     // 同一张卡上的多个「发送」按钮 action 相同, 要带上序号, 否则第二个文件会被当成重复点击.
     const artifactSuffix = event.artifactIndex === undefined ? '' : `:${event.artifactIndex}`;
-    const dedupKey = event.eventId || `card-action:${event.messageId}:${event.action}${artifactSuffix}`;
+    // 提问卡表单可以改了再提交 (上次漏选), 内容不同不算重复.
+    const formSuffix = event.formValue ? `:${JSON.stringify(event.formValue)}` : '';
+    const dedupKey = event.eventId || `card-action:${event.messageId}:${event.action}${artifactSuffix}${formSuffix}`;
     if (this.isDuplicate(dedupKey)) {
       logger.info({ dedupKey, action: event.action }, 'duplicate card action ignored');
       return { toast: { type: 'info', content: 'duplicate' } };
     }
     // M13-H: 未知 action 提前动手, 给用户真话不是 "duplicate".
-    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
+    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
     if (!KNOWN_ACTIONS.has(event.action)) {
       logger.warn({ action: event.action, messageId: event.messageId }, 'unknown card action');
       return { toast: { type: 'error', content: `未知操作: ${event.action}, 请联系 owner` } };
@@ -2682,6 +2776,7 @@ export class EventHandler {
       return this.handleRunFollowUpAction(event);
     }
     if (event.action === SEND_ARTIFACT_ACTION) return this.handleSendArtifact(event);
+    if (event.action === AGENT_ASK_ANSWER_ACTION) return this.handleAskAnswer(event);
     const reverseAtThreadId = this.reverseAtThreadIdFor(event);
     const clickedSession = this.activeSessionsByMessageId.get(event.messageId);
     logger.info({
