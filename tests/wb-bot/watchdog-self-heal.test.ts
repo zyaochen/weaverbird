@@ -246,6 +246,68 @@ describe('watchdog self-heal', () => {
     store.close();
   });
 
+  it('waits for a live session to drain a runner that just finished, and recovers it once the grace is over', async () => {
+    const dir = makeDir();
+    const dataDir = join(dir, 'data');
+    const store = new BindingStore(join(dir, 'wb-bot.db'));
+    process.env['WB_HEARTBEAT_STALE_MS'] = '5000';
+
+    // The runner exited and wrote `done`; the session has not read the done event yet.
+    const runId = 'run-draining-1';
+    writeStaleRun(dataDir, runId);
+    const statusPath = join(dataDir, 'runs', 'default', runId, 'status');
+    writeFileSync(statusPath, 'done');
+    writeDeadPidFile(dataDir, runId);
+    store.upsertInflightCard('default', {
+      userOpenId: 'u1',
+      threadId: 't1',
+      sourceMessageId: 'm1',
+      replyMessageId: 'reply-1',
+      runId,
+      agentId: 'claude-code',
+    });
+
+    const updates: Array<{ messageId: string; card: Record<string, unknown> }> = [];
+    const handler = new EventHandler(registry, store, {
+      async replyCard() { return 'reply-1'; },
+      async updateCard(messageId, card) { updates.push({ messageId, card }); },
+      async replyText() { return 'msg-1'; },
+    }, '/tmp', undefined, { dataDir, wbRunnerMainPath: '/dev/null', botId: 'default' });
+
+    const activeSession = {
+      scopeKey: 'u1:t1:claude-code',
+      sourceMessageId: 'm1',
+      replyMessageId: 'reply-1',
+      run: null,
+      runId,
+      pipeline: {},
+      state: createInitialState('claude-code', 'Claude Code', 'Claude Code'),
+      extraMessageIds: [],
+      eventsReader: { stop() {} },
+      startedAt: Date.now() - 60_000,
+      agentId: 'claude-code',
+      sessionId: 'default:u1:t1',
+    };
+    (handler as any).activeSessions.set(activeSession.scopeKey, activeSession);
+
+    await (handler as any).sweepStaleRuns();
+
+    expect(existsSync(join(dataDir, 'runs', 'default', runId, 'stop.signal'))).toBe(false);
+    expect(updates).toHaveLength(0);
+    expect(existsSync(join(dataDir, 'admin-alerts.ndjson'))).toBe(false);
+
+    // A session still stuck a while after the runner finished is treated as lost, as before.
+    const longAgo = new Date(Date.now() - 120_000);
+    utimesSync(statusPath, longAgo, longAgo);
+    await (handler as any).sweepStaleRuns();
+
+    expect(updates).toHaveLength(1);
+    expect(readFileSync(join(dataDir, 'admin-alerts.ndjson'), 'utf8')).toContain(`watchdog auto-recovered stale run: ${runId}`);
+
+    handler.dispose();
+    store.close();
+  });
+
   it('auto-recovers a stale inflight run and marks it ended(cancelled)', async () => {
     const dir = makeDir();
     const dataDir = join(dir, 'data');

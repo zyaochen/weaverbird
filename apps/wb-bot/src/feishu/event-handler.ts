@@ -10,6 +10,7 @@ import {
   runDir as resolveRunDir,
   runEventsPath,
   runSpecPath,
+  runStatusPath,
   runStopSignalPath,
 } from '../../../../packages/core/src/paths.js';
 import type { CaptainService, CaptainConcurrencyContainer } from '../../../../packages/core/src/captain/index.js';
@@ -78,6 +79,8 @@ import { writeStopSignal, type StopReason } from '../../../../packages/core/src/
 const PREFERRED_AGENT_ORDER = ['claude-code', 'codex'] as const;
 const STALE_SELF_HEAL_MAX_ATTEMPTS = 1;
 const RUNNER_STARTUP_GRACE_MS = 5_000;
+/** How long a finished runner's events may take to reach the card before the run counts as lost. */
+const RUNNER_DRAIN_GRACE_MS = 60_000;
 
 /**
  * 飞书 mention 占位符正则: `@_user_<n>` 单个用户 mention, `@_all` 全员 mention.
@@ -2255,6 +2258,20 @@ export class EventHandler {
     }
   }
 
+  /**
+   * The runner wrote its final status a moment ago, but the live session is still working through
+   * the last events (card patches can lag the file). The run ended normally; it is not lost.
+   */
+  private isRunnerJustFinished(runId: string, botId: string, now = Date.now()): boolean {
+    try {
+      const statusPath = runStatusPath(this.alertDataDir, runId, botId);
+      if (readFileSync(statusPath, 'utf8').trim() === 'running') return false;
+      return (now - statSync(statusPath).mtimeMs) < RUNNER_DRAIN_GRACE_MS;
+    } catch {
+      return false;
+    }
+  }
+
   private staleSelfHealStore(card: InflightCard): ProgressStore | null {
     if (!card.runId) return null;
     return new ProgressStore({
@@ -2444,6 +2461,7 @@ export class EventHandler {
         const activeSession = this.findActiveSessionByRunId(card.runId);
         if (activeSession && activeSession.state.terminalState !== 'running') continue;
         if ((activeSession && this.isFreshRunnerStartupSession(activeSession, now)) || this.isFreshRunnerStartupRun(card.runId, botId, now)) continue;
+        if (activeSession && this.isRunnerJustFinished(card.runId, botId, now)) continue;
         if (this.judgeRunState(card.runId, botId) !== 'lost') continue;
         activeSession?.eventsReader?.stop();
 
