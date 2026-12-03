@@ -61,8 +61,10 @@ export function nodeEntryCommand(entryPath: string): { command: string; args: st
  * clean allow counts as a rejection.
  */
 export function approvalHookCheck(hookPath: string, env: NodeJS.ProcessEnv = process.env): ApprovalCheck {
-  return ({ toolName, toolInput, cwd }) => new Promise<boolean>((resolveCheck) => {
+  return ({ toolName, toolInput, cwd, signal }) => new Promise<boolean>((resolveCheck) => {
     const hook = spawn(hookPath, [], { cwd, env, stdio: ['pipe', 'pipe', 'inherit'] });
+    // A cancelled turn no longer waits for the answer; don't leave the hook waiting either.
+    signal?.addEventListener('abort', () => hook.kill('SIGTERM'), { once: true });
     let stdout = '';
     hook.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
     hook.once('error', () => resolveCheck(false));

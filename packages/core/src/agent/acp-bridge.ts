@@ -18,7 +18,8 @@ function asRecord(value: unknown): JSONRecord | null {
 
 export const ACP_PROTOCOL_VERSION = 1;
 
-export type ApprovalCheck = (request: { toolName: string; toolInput: JSONRecord; cwd: string }) => Promise<boolean>;
+/** `signal` aborts when the turn is cancelled; the check should stop waiting and clean up. */
+export type ApprovalCheck = (request: { toolName: string; toolInput: JSONRecord; cwd: string; signal?: AbortSignal }) => Promise<boolean>;
 
 export type AcpBridgeOptions = {
   command: string;
@@ -125,11 +126,12 @@ export function startAcpBridge(options: AcpBridgeOptions): AcpBridgeRun {
     } else if (options.approve) {
       const tool = acpToolForApproval(toolCall);
       if (tool) {
+        const controller = new AbortController();
         let abort = () => {};
-        const aborted = new Promise<boolean>((resolve) => { abort = () => resolve(false); });
+        const aborted = new Promise<boolean>((resolve) => { abort = () => { controller.abort(); resolve(false); }; });
         pendingPermissions.add(abort);
         try {
-          allow = await Promise.race([options.approve({ ...tool, cwd }), aborted]);
+          allow = await Promise.race([options.approve({ ...tool, cwd, signal: controller.signal }), aborted]);
         } finally {
           pendingPermissions.delete(abort);
         }

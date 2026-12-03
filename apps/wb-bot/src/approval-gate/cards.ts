@@ -64,6 +64,11 @@ export function renderApprovalRequestCard(request: ApprovalRequestRecord): Recor
   };
 }
 
+/** resolutionReason of a request voided because its run ended (stopped, failed or done) first. */
+export const RUN_ENDED_REASON = 'run ended before approval';
+
+const RUN_ENDED_STATUS = { label: '⏹ 已作废', template: 'grey' };
+
 const RESOLVED_STATUS: Record<string, { label: string; template: string }> = {
   approved: { label: '✅ 已批准', template: 'green' },
   denied: { label: '❌ 已拒绝', template: 'red' },
@@ -73,6 +78,7 @@ const RESOLVED_STATUS: Record<string, { label: string; template: string }> = {
 
 /** Who resolved it, in words; the English resolutionReason goes back to the agent, not to people. */
 function resolutionText(request: ApprovalRequestRecord): string | null {
+  if (request.resolutionReason === RUN_ENDED_REASON) return '任务已经结束, 这次审批不用再处理';
   if (request.status === 'expired') return '没人在时限内处理, 已按拒绝处理';
   if (request.status === 'failed_closed') return '审批卡没发出去, 已按拒绝处理';
   if (!request.resolvedBy) return null;
@@ -80,7 +86,9 @@ function resolutionText(request: ApprovalRequestRecord): string | null {
 }
 
 export function renderApprovalResolvedCard(request: ApprovalRequestRecord): Record<string, unknown> {
-  const status = RESOLVED_STATUS[request.status] ?? { label: request.status, template: 'grey' };
+  const status = request.resolutionReason === RUN_ENDED_REASON
+    ? RUN_ENDED_STATUS
+    : RESOLVED_STATUS[request.status] ?? { label: request.status, template: 'grey' };
   const resolution = resolutionText(request);
   return {
     schema: '2.0',

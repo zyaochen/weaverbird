@@ -53,7 +53,7 @@ import { wireRunObservability } from '../run-observability/orchestrator.js';
 import { closeCalendarBlock, openCalendarBlock } from '../../../../packages/core/src/calendar-hook/service.js';
 import type { CalendarHookConfig, CalendarTransport } from '../../../../packages/core/src/calendar-hook/contracts.js';
 import { ApprovalRequestStore } from '../approval-gate/store.js';
-import { renderApprovalRequestCard, renderApprovalResolvedCard, renderApprovalCountdownText } from '../approval-gate/cards.js';
+import { RUN_ENDED_REASON, renderApprovalRequestCard, renderApprovalResolvedCard, renderApprovalCountdownText } from '../approval-gate/cards.js';
 import { approverNotifyChatId, createCardApprovalNotifier, type ApprovalNotifier } from '../approval-gate/notifier.js';
 import { writeApprovalAudit } from '../approval-gate/audit.js';
 import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
@@ -2107,6 +2107,7 @@ export class EventHandler {
     for (const id of session.extraMessageIds) {
       this.activeSessionsByMessageId.delete(id);
     }
+    if (session.runId) void this.voidRunApprovals(session.runId);
     // 续卡发完再接排队消息, 保证话题里先看到完整答案再看到下一轮.
     void this.finishRunCard(session).finally(() => {
       if (!this.followUps.has(session.scopeKey)) return;
@@ -2335,6 +2336,28 @@ export class EventHandler {
     }
 
     return { pid, stopSignalWritten, signalSent };
+  }
+
+  /**
+   * A run that ended while an approval was pending leaves nothing to approve: resolve the request
+   * as a deny (the hook, if still waiting, exits) and turn its card into a voided one.
+   */
+  private async voidRunApprovals(runId: string): Promise<void> {
+    for (const pending of this.approvalRequests.listPending()) {
+      if (pending.runId !== runId) continue;
+      const request = this.approvalRequests.resolve(pending.requestId, {
+        status: APPROVAL_REQUEST_STATUS.EXPIRED,
+        reason: RUN_ENDED_REASON,
+        resolvedAt: new Date().toISOString(),
+      });
+      writeApprovalAudit({ dataDir: this.alertDataDir, request, phase: 'resolved', nowIso: request.resolvedAt });
+      if (!request.carrierMessageId) continue;
+      try {
+        await this.feishu.updateCard(request.carrierMessageId, renderApprovalResolvedCard(request));
+      } catch (patchError) {
+        logger.warn({ requestId: request.requestId, patchError }, 'voided approval card refresh failed');
+      }
+    }
   }
 
   private async sweepApprovalRequests(): Promise<void> {

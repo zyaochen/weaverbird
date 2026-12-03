@@ -121,7 +121,7 @@ describe('ACP bridge against an SDK agent', () => {
     const asked: unknown[] = [];
     const deny = await runBridge(
       { permission: { kind: 'execute', title: '`git push origin main`', rawInput: { command: 'git push origin main' } } },
-      { consentLevel: 'auto', approve: async (request) => { asked.push(request); return false; } },
+      { consentLevel: 'auto', approve: async ({ signal, ...request }) => { expect(signal).toBeInstanceOf(AbortSignal); asked.push(request); return false; } },
     );
     expect(asked).toEqual([{ toolName: 'Bash', toolInput: { command: 'git push origin main' }, cwd: dir }]);
     expect(deny.events).toContainEqual({ type: 'text', delta: 'permission: no\n' });
@@ -129,7 +129,7 @@ describe('ACP bridge against an SDK agent', () => {
     asked.length = 0;
     const allow = await runBridge(
       { permission: { kind: 'edit', title: 'Write .env', locations: [{ path: `${dir}/.env` }] } },
-      { consentLevel: 'auto', approve: async (request) => { asked.push(request); return true; } },
+      { consentLevel: 'auto', approve: async ({ signal: _signal, ...request }) => { asked.push(request); return true; } },
     );
     expect(asked).toEqual([{ toolName: 'Write', toolInput: { file_path: `${dir}/.env` }, cwd: dir }]);
     expect(allow.events).toContainEqual({ type: 'text', delta: 'permission: yes\n' });
@@ -219,6 +219,18 @@ describe('acp-bridge-main', () => {
     expect(JSON.parse(readFileSync(join(dir, 'payload.json'), 'utf8'))).toEqual({ hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'git push origin main' } });
     await expect(check({ toolName: 'Bash', toolInput: { command: 'ls' }, cwd: dir })).resolves.toBe(true);
     await expect(approvalHookCheck(join(dir, 'missing.sh'))({ toolName: 'Bash', toolInput: {}, cwd: dir })).resolves.toBe(false);
+  });
+
+  it('kills a hook still waiting when the turn is cancelled', async () => {
+    const hook = join(dir, 'slow-hook.sh');
+    writeFileSync(hook, '#!/bin/sh\nexec sleep 30\n');
+    chmodSync(hook, 0o755);
+    const controller = new AbortController();
+    const started = Date.now();
+    const answer = approvalHookCheck(hook)({ toolName: 'Bash', toolInput: { command: 'ls' }, cwd: dir, signal: controller.signal });
+    setTimeout(() => controller.abort(), 200);
+    await expect(answer).resolves.toBe(false);
+    expect(Date.now() - started).toBeLessThan(5000);
   });
 });
 
