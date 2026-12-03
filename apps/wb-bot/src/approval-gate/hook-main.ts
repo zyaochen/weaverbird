@@ -6,6 +6,7 @@ import { ApprovalRequestStore, readApprovalResolution } from './store.js';
 import { writeApprovalAudit } from './audit.js';
 import { loadApprovalCodeOwnerConfig, resolveConfiguredCodeOwners } from '../config/approval-code-owners.js';
 import { isEntryModule } from '../../../../packages/core/src/util/entry-module.js';
+import { ASK_TOOL_NAME, answerAskUserQuestion } from '../agent-ask/hook.js';
 
 type HookPayload = {
   cwd?: string;
@@ -105,6 +106,11 @@ export function runApprovalHook(
 
   const toolName = payload.tool_name ?? '';
   const toolInput = payload.tool_input;
+  if (toolName === ASK_TOOL_NAME) {
+    const output = answerAskUserQuestion(dataDir, { runId, botId, userOpenId, threadId, replyMessageId, agentId }, toolInput, { skipWait: options.skipWait });
+    if (output) process.stdout.write(JSON.stringify(output));
+    process.exit(0);
+  }
   const match = matchApprovalGate(toolName, toolInput, { cwd: payload.cwd ?? process.cwd() });
   if (!match) {
     process.exit(0);

@@ -105,7 +105,7 @@ const ActionValueSchema = z.object({
   requestId: z.string().optional(),
   index: z.number().optional(),
 }).passthrough();
-const ActionSchema = z.object({ value: ActionValueSchema.optional() }).optional();
+const ActionSchema = z.object({ value: ActionValueSchema.optional(), form_value: z.record(z.string(), z.unknown()).optional() }).optional();
 
 const MessageEventSchema = z.object({
   header: z.object({ event_id: z.string().optional() }).optional(),
@@ -237,7 +237,7 @@ export async function readSender(
   };
 }
 
-function readCardAction(data: LarkCardActionPayload): { openId: string; messageId: string; threadId: string; chatId: string; action: string; shortId: string; requestId: string; index?: number } {
+function readCardAction(data: LarkCardActionPayload): { openId: string; messageId: string; threadId: string; chatId: string; action: string; shortId: string; requestId: string; index?: number; formValue?: Record<string, unknown> } {
   const operator = data.operator ?? data.event?.operator;
   const context = data.context ?? data.event?.context;
   const action = data.action ?? data.event?.action;
@@ -251,6 +251,7 @@ function readCardAction(data: LarkCardActionPayload): { openId: string; messageI
     shortId: asString(action?.value?.shortId),
     requestId: asString(action?.value?.requestId),
     ...(typeof action?.value?.index === 'number' ? { index: action.value.index } : {}),
+    ...(action?.form_value ? { formValue: action.form_value } : {}),
   };
 }
 
@@ -812,6 +813,7 @@ export async function startTransport(
         requestId: parsed.requestId || undefined,
         chatId: parsed.chatId || undefined,
         ...(parsed.index !== undefined ? { artifactIndex: parsed.index } : {}),
+        ...(parsed.formValue ? { formValue: parsed.formValue } : {}),
       });
     },
   });
