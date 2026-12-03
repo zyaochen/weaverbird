@@ -6,7 +6,7 @@ import { createQueueMetricsEventStore } from './queue-metrics/event-store.js';
 
 export * from './contracts.js';
 export { CaptainService } from './captain-service.js';
-export { createCaptainSessionStore, type CaptainSessionStore, type CaptainStoreClientLike } from './session-store.js';
+export { captainStoreConfigured, createCaptainSessionStore, type CaptainSessionStore, type CaptainStoreClientLike } from './session-store.js';
 export { validateCatalog, COMMAND_CATALOG } from './command-catalog.js';
 export { inferCaptain } from './cwd-inference.js';
 export { loadCaptainConfig } from './toml-loader.js';

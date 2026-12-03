@@ -81,7 +81,7 @@ multi-bot 模式下 (WB_MODE=multi-bot):
     → 满足 SRE 凌晨 "/stop-all" 等真实需求
 ```
 
-→ **default bot 升 Captain** 是 W2.5 默认行为, 用户可通过 `WB_DISABLE_CAPTAIN=true` 关掉 (但通常不需要)
+→ **default bot 升 Captain**: 数据目录里有 captain-store 配置 (`config/captain-store.json`, 或旧 `config.json` 的 `captain` 段) 时才升; 没有配置就不开 Captain, 只记一行日志 (0.2.1 起). 有配置也可以用 `WB_DISABLE_CAPTAIN=true` 关掉
 
 ---
 

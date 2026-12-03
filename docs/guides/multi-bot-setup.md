@@ -19,7 +19,7 @@
 | bot 数量 | 推荐 2-4 bot · `default` (Captain, 必有) + `claude` / `codex` (按需) | 2 bot |
 | 飞书 app 数量 | 与 bot 数量 1:1 · 每 bot 1 个独立飞书 app | 2 app |
 | 启动方式 | launchctl (生产, 本文档默认) 或 foreground `node` (smoke / dev) | launchctl |
-| Captain enable | `default` bot 自动升 Captain · `WB_DISABLE_CAPTAIN=true` 可关 | enable |
+| Captain enable | `default` bot 在有 captain-store 配置时升 Captain · `WB_DISABLE_CAPTAIN=true` 可关 | enable (有配置时) |
 
 不满足以上任一条件 (e.g. 只想跑 1 bot, 或 Linux/Windows) → **本文档不适用**, 走 `README.md` §2 W1 单 bot 路径.
 

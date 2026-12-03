@@ -111,6 +111,23 @@ function createClient(config: CaptainConfig): CaptainStoreClientLike {
   }) as unknown as CaptainStoreClientLike;
 }
 
+/**
+ * Whether a captain-store config exists (config/captain-store.json, or a `captain` block in the
+ * legacy config.json). Captain needs it; without one the default bot runs without Captain. A
+ * legacy file that cannot be read counts as present, so loading it reports the problem.
+ */
+export function captainStoreConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (existsSync(resolveConfigPath(env))) return true;
+  const legacyPath = legacyConfigJsonPath(resolveDataDir({ dataDir: env['WB_DATA_DIR'] }));
+  if (!existsSync(legacyPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(legacyPath, 'utf8')) as { captain?: unknown } | null;
+    return typeof parsed?.captain === 'object' && parsed.captain !== null;
+  } catch {
+    return true;
+  }
+}
+
 function loadCaptainStoreConfig(options: { configPath?: string; env?: NodeJS.ProcessEnv } = {}): CaptainConfig {
   const env = options.env ?? process.env;
   const dataDir = resolveDataDir({ dataDir: env['WB_DATA_DIR'] });

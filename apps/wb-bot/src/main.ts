@@ -20,7 +20,7 @@ import { resolveConfigDir, botEnvPath } from './config/config-paths.js';
 import { loadBotEnvFromFile } from './config/bot-env.js';
 import { loadApprovalCodeOwnerConfig } from './config/approval-code-owners.js';
 import { startBotHeartbeat } from './heartbeat/bot-heartbeat.js';
-import { COMMAND_CATALOG, validateCatalog } from '../../../packages/core/src/captain/index.js';
+import { COMMAND_CATALOG, captainStoreConfigured, validateCatalog } from '../../../packages/core/src/captain/index.js';
 
 const TASK_INDEX_SCAN_INTERVAL_MS = 5 * 60 * 1000;
 const SHUTDOWN_GRACE_MS = 15_000;
@@ -94,6 +94,13 @@ async function main(): Promise<void> {
     level: env.LOG_LEVEL,
   });
   logger.info({ logFilePath, botId: env.botId, mode: env.mode }, '📝 logger multi-stream ready (stdout + pino-pretty file, daily rotation, retain 7)');
+
+  // The default bot becomes Captain only when a captain-store config exists; a fresh install has none.
+  if (env.mode === 'multi-bot' && env.botId === 'default' && !process.env['WB_DISABLE_CAPTAIN']
+    && !captainStoreConfigured({ ...process.env, WB_DATA_DIR: env.dataDir })) {
+    process.env['WB_DISABLE_CAPTAIN'] = '1';
+    logger.info('captain off: no captain-store config in the data dir');
+  }
 
   const store = new BindingStore(botDbPath(env.dataDir));
 
