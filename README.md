@@ -75,7 +75,7 @@ wb-bot service install --bot default    # macOS 用 launchd，Linux 用 systemd 
 wb-bot service status --bot default
 ```
 
-重新 `install`、重启或卸载服务时，bot 会先停掉正在跑的任务，最好挑没有任务在跑的时候做。
+改了配置文件之后用 `wb-bot service restart --bot default` 重启。它会等正在跑的任务都结束再重启，最多等 30 分钟（`--timeout <分钟>` 可改）；这期间新发的消息先排队，重启后接着处理。加 `--now` 立即重启，正在跑的任务会被停掉。重新 `install` 和卸载也会停掉正在跑的任务，挑没有任务在跑的时候做。
 
 ## 创建飞书应用
 
@@ -154,7 +154,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 
 **发图片、文件和聊天记录。** 图片、文件、音视频、富文本和合并转发都会解析，附件下载到本机后交给 agent。引用一条消息再提问，被引用的内容会放在问题前面。消息里 @ 了别人时，agent 会拿到这个人的名字和 open_id。
 
-**停下来，或打断。** 卡片上点「停止」，或发 `/stop`。运行中再发的消息会排队，本轮结束后合并成下一轮。想让它别做完当前这轮、先处理新消息，在排队提示卡上点「停下当前, 先处理这条」；点「全部停止」则连排队的消息一起丢掉。
+**停下来，或打断。** 卡片上点「停止」，或发 `/stop`。运行中再发的消息会排队，本轮结束后合并成下一轮；排队的消息存在本地数据库里，bot 中途重启也不会丢，重启后接着处理（排了超过一天的不再处理）。想让它别做完当前这轮、先处理新消息，在排队提示卡上点「停下当前, 先处理这条」；点「全部停止」则连排队的消息一起丢掉。
 
 **拿回产物。** 本轮在工作目录里新建或改过的文件（单个不超过 20MB，最多 3 个）会列在结束卡上，一行一个。点文件右边的「发送」才上传，不会自动外发。
 
@@ -238,7 +238,7 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 | 卡片显示「agent 进程异常退出 (退出码 1)」，「详细输出」里写着打不开 TTY 之类 | `WB_CLAUDE_COMMAND` 是个要交互的包装脚本（比如启动时让你选模型），bot 在后台没有终端 | 在命令里把参数写全，比如 `WB_CLAUDE_COMMAND="my-claude --model <模型>"` |
 | ACP agent 的卡片报「agent 要求先登录」 | agent 还没登录，或者需要的凭证变量没传过去 | 在终端里登录一次这个 agent；用 API key 的话，把变量名写进 `WB_ACP_ENV`；凭证要靠包装脚本拿（像 `WB_CLAUDE_COMMAND` 里的那种）的话，写一个设好凭证再 `exec` agent 的脚本，把它填进 `WB_ACP_AGENTS` |
 | ACP agent 的卡片报「agent closed its output」，后面跟着一行报错 | agent 进程启动后就退出了，后面那行是它 stderr 的最后一行 | 按那行报错处理；在终端里直接运行 `WB_ACP_AGENTS` 里的命令也能看到 |
-| 机器人回「你不在这个机器人的使用名单里」 | 设了 `WB_ALLOWED_OPEN_IDS`，发消息的人不在里面 | 把回复里的 open_id 加进配置文件，重启 bot；装成服务的话重新 `wb-bot service install` |
+| 机器人回「你不在这个机器人的使用名单里」 | 设了 `WB_ALLOWED_OPEN_IDS`，发消息的人不在里面 | 把回复里的 open_id 加进配置文件，然后重启 bot；装成服务的话用 `wb-bot service restart` |
 | 装成服务后机器人没反应 | 服务启动失败 | 看 `wb-bot service status` 和 `~/.weaverbird/logs/<bot id>/service.err.log` |
 
 `wb-bot doctor --bot <id>` 能查出大部分配置问题；运行中的状态用飞书里的 `/health` 看。
