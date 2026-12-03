@@ -1899,9 +1899,12 @@ export class EventHandler {
     const codexApprovalArgs = agent.id === 'codex' && this.approvalHookFiles
       ? this.approvalHookFiles.codexRuntimeArgs
       : [];
+    // The approval settings go after the words that came with the command, so a launcher such as
+    // `llm-relay run <preset>` hands them to claude instead of parsing them itself.
+    const claudeSettingsArgs = agent.id === 'claude-code' && this.approvalHookFiles ? claudeApprovalArgs(this.approvalHookFiles) : [];
     const agentArgs = agent.id === 'codex'
       ? [...effectivePrepend, ...injectCodexExecArgs(builtArgs, codexApprovalArgs)]
-      : [...effectivePrepend, ...builtArgs];
+      : [...effectivePrepend, ...claudeSettingsArgs, ...builtArgs];
 
     // D1: codex 走 stdin (codex `exec --json ... -` 约定从 stdin 读 prompt).
     // claude-code 维持原 argv 末尾 prompt + stdio[0]='ignore' 不变.
@@ -1909,7 +1912,6 @@ export class EventHandler {
 
     if (agent.id === 'claude-code' && this.approvalHookFiles) {
       agentEnv['CLAUDE_CONFIG_DIR'] = dirname(this.approvalHookFiles.claudeSettingsPath);
-      agentArgs.unshift(...claudeApprovalArgs(this.approvalHookFiles));
     }
     if (agent.id === 'codex' && this.approvalHookFiles) {
       agentEnv['CODEX_HOME'] = this.approvalHookFiles.codexHome;
