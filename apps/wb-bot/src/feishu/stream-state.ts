@@ -17,6 +17,8 @@ export type StreamState = {
   agentDisplayName: string;
   agentPersona: string;
   text: string;
+  /** How many tool calls there were when text was last added; text after newer calls starts a new paragraph. */
+  textToolCount?: number;
   thinking: string;
   tools: ToolEntry[];
   cwd?: string;
@@ -72,7 +74,11 @@ export function allocateSessionShortId(
 }
 
 export function reduceStreamState(state: StreamState, event: AgentEvent): StreamState {
-  if (event.type === 'text') return { ...state, text: `${state.text}${event.delta}` };
+  if (event.type === 'text') {
+    const resumes = state.text !== '' && state.tools.length > (state.textToolCount ?? 0) && !state.text.endsWith('\n\n');
+    const separator = resumes ? (state.text.endsWith('\n') ? '\n' : '\n\n') : '';
+    return { ...state, text: `${state.text}${separator}${event.delta}`, textToolCount: state.tools.length };
+  }
   if (event.type === 'thinking') return { ...state, thinking: `${state.thinking}${event.delta}` };
   if (event.type === 'system') {
     return {
