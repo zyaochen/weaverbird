@@ -75,7 +75,7 @@ function askModeOf(modes: unknown): SessionMode | undefined {
 
 function describeFailure(error: unknown): string {
   if (error instanceof AcpRpcError) {
-    if (error.code === -32000) return `agent 要求先登录 (${error.message}); 在终端里用同一个账号运行一次这个 agent 完成登录`;
+    if (error.code === -32000) return `agent 要求先登录 (${error.message}): 在终端里登录一次这个 agent; 用 API key 或网关的话, 把凭证变量名写进 WB_ACP_ENV, 或在 WB_ACP_AGENTS 里换成设好凭证的包装脚本`;
     return `agent 返回错误: ${error.message}`;
   }
   return error instanceof Error ? error.message : String(error);
@@ -219,9 +219,12 @@ export function startAcpBridge(options: AcpBridgeOptions): AcpBridgeRun {
       return 1;
     } catch (error) {
       if (cancelled) return 130;
-      // Let the rest of a dying agent's stderr arrive.
-      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 500).unref())]);
-      const lastLine = stderrTail.trim().split('\n').at(-1)?.trim();
+      // An agent that died says why on stderr; an error response from a live agent already says it.
+      let lastLine: string | undefined;
+      if (!(error instanceof AcpRpcError)) {
+        await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 500).unref())]);
+        lastLine = stderrTail.trim().split('\n').at(-1)?.trim();
+      }
       emit({ type: 'error', message: lastLine ? `${describeFailure(error)}: ${lastLine}` : describeFailure(error), code: 'crashed', recoverable: false });
       return 1;
     }

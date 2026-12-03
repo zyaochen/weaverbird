@@ -50,7 +50,10 @@ acp.agent({ name: 'fake-acp-agent' })
   })
   .onRequest(acp.methods.agent.session.new, ({ params }) => {
     record('session/new', params);
-    if (scenario.authRequired) throw acp.RequestError.authRequired();
+    if (scenario.authRequired) {
+      process.stderr.write('[idle-compaction] skip: no request recorded in this process\n');
+      throw acp.RequestError.authRequired();
+    }
     return { sessionId: `sess-${nextSession++}`, ...(scenario.modes ? { modes: MODES } : {}) };
   })
   .onRequest(acp.methods.agent.session.load, async ({ params, client }) => {

@@ -23,7 +23,9 @@ export type AcpAgentConfig = { id: string; command: string; args: string[] };
  */
 export const ACP_PASSTHROUGH_KEYS: readonly string[] = [
   'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_CUSTOM_HEADERS',
   'ANTHROPIC_MODEL',
   'OPENAI_API_KEY',
   'OPENAI_BASE_URL',

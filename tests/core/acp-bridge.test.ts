@@ -143,10 +143,11 @@ describe('ACP bridge against an SDK agent', () => {
     expect(events.at(-1)).toEqual({ type: 'error', message: 'agent 的回答超出了 token 上限, 这一轮停了', recoverable: true });
   });
 
-  it('says when the agent needs a login', async () => {
+  it('says when the agent needs a login, without its unrelated stderr', async () => {
     const { code, events } = await runBridge({ authRequired: true });
     expect(code).toBe(1);
     expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('agent 要求先登录') });
+    expect(JSON.stringify(events.at(-1))).not.toContain('idle-compaction');
   });
 
   it('reports an agent command that does not exist', async () => {
