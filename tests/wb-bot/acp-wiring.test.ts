@@ -117,12 +117,15 @@ describe('an ACP agent run through wb-runner', () => {
       await handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: 'hello' });
       await waitFor(() => store.getContinuation('default', 'u1', 't1', 'fake') === 'sess-1' && cards.some((card) => card.includes('echo: hello')));
       expect(requests().map((r) => r.method)).toEqual(['initialize', 'session/new', 'session/prompt']);
+      // The footer says whether this turn continued a session: the first did not, even though it ended with one.
+      expect(cards.filter((card) => card.includes('echo: hello')).at(-1)).toContain('新对话');
 
       store.setConsentLevel('default', 'u1', 't1', 'plan-only');
       await waitFor(() => !(handler as unknown as { activeSessions: Map<string, unknown> }).activeSessions.size);
       await handler.handleMessage({ eventId: 'e2', userOpenId: 'u1', threadId: 't1', messageId: 'm2', text: 'again' });
       await waitFor(() => cards.some((card) => card.includes('echo: again')));
       expect(requests().slice(3).map((r) => r.method)).toEqual(['initialize', 'session/resume', 'session/set_mode', 'session/prompt']);
+      expect(cards.filter((card) => card.includes('echo: again')).at(-1)).toContain('接着上次的对话');
       expect(requests()[4]!.params).toMatchObject({ sessionId: 'sess-1', cwd: realpathSync(dataDir) });
       expect(requests()[5]!.params).toMatchObject({ sessionId: 'sess-1', modeId: 'plan' });
 

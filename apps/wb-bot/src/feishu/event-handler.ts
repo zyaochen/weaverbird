@@ -1542,6 +1542,7 @@ export class EventHandler {
       ...createInitialState(agent.id, agent.displayName, agent.displayName),
       sessionShortId: shortId,
       adminCancelEnabled: captainEnabled,
+      hasContext: continuationToken !== undefined,
       ...this.runNotices(event, agent.id),
     };
     const eventsReader = new EventsFileReader(join(runDir, 'events.ndjson'), 0, runnerEventMapper(agent.id, { cwd, model: codexModel }));
@@ -1690,12 +1691,13 @@ export class EventHandler {
     const runId = forcedRunId ?? generateRunId();
     const sessionId = this.sessionIdFor(event.userOpenId, event.threadId);
     const homeGroupId = this.homeGroupIdFor(event);
+    const continuationToken = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id) ?? undefined;
     const run = agent.run({
       prompt: event.text,
       cwd,
       ...(event.images && event.images.length > 0 ? { images: event.images } : {}),
       ...(event.attachments && event.attachments.length > 0 ? { attachments: event.attachments } : {}),
-      continuationToken: this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id) ?? undefined,
+      continuationToken,
       ...this.consentLevelOption(event.userOpenId, event.threadId, agent.id),
     });
     const pipeline = new CardPipeline((card) => this.feishu.updateCard(replyMessageId, card), {
@@ -1708,6 +1710,7 @@ export class EventHandler {
       ...createInitialState(agent.id, agent.displayName, agent.displayName),
       sessionShortId: shortId,
       adminCancelEnabled: captainEnabled,
+      hasContext: continuationToken !== undefined,
       ...this.runNotices(event, agent.id),
     };
     const activeSession: ActiveSession = {
@@ -2886,12 +2889,14 @@ export class EventHandler {
           let agentId: string | undefined = card.agentId;
           let displayName: string | undefined;
           let runStartedAt: number | undefined;
+          let continuedSession = false;
           try {
             const specRaw = readFileSync(runSpecPath(dataDir, card.runId, botId), 'utf8');
             const spec = JSON.parse(specRaw) as Record<string, unknown>;
             agentId = (spec['agentId'] as string) ?? agentId;
             const specStartedAt = typeof spec['startedAt'] === 'string' ? Date.parse(spec['startedAt']) : Number.NaN;
             if (Number.isFinite(specStartedAt)) runStartedAt = specStartedAt;
+            continuedSession = typeof spec['continuationToken'] === 'string';
             const agent = agentId ? this.registry.lookup(agentId) : null;
             displayName = agent?.displayName;
           } catch { /* spec.json may not exist */ }
@@ -2918,7 +2923,7 @@ export class EventHandler {
                   }, 'F6 backfill: updated store with latest continuationToken from events.ndjson');
                 }
               }
-              this.reattachEventsStream(card, runDir, agentId, runStartedAt);
+              this.reattachEventsStream(card, runDir, agentId, runStartedAt, continuedSession);
             }
           } else {
             const gate = this.reserveStaleSelfHeal(card);
@@ -2967,6 +2972,7 @@ export class EventHandler {
     runDir: string,
     agentId?: string,
     runStartedAt?: number,
+    continuedSession = false,
   ): void {
     const ndjsonPath = join(runDir, 'events.ndjson');
     const eventsReader = new EventsFileReader(ndjsonPath, 0, runnerEventMapper(agentId, { cwd: runDir }));
@@ -2982,6 +2988,7 @@ export class EventHandler {
     const state = {
       ...createInitialState(agentId ?? 'system', agent?.displayName ?? 'Weaverbird', agent?.displayName ?? 'Weaverbird'),
       startedAt,
+      hasContext: continuedSession,
     };
     const activeSession: ActiveSession = {
       scopeKey,

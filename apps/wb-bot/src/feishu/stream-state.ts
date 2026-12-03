@@ -25,6 +25,7 @@ export type StreamState = {
   continuationToken?: string;
   sessionShortId?: string;
   adminCancelEnabled?: boolean;
+  /** The run continued an earlier session (a continuation token was passed in), set when it starts. */
   hasContext: boolean;
   includeMeta: boolean;
   stopState: StopState;
@@ -79,7 +80,6 @@ export function reduceStreamState(state: StreamState, event: AgentEvent): Stream
       cwd: event.cwd ?? state.cwd,
       model: event.model ?? state.model,
       continuationToken: event.continuationToken ?? state.continuationToken,
-      hasContext: Boolean(event.continuationToken ?? state.continuationToken),
     };
   }
   if (event.type === 'tool_use') {
@@ -100,7 +100,6 @@ export function reduceStreamState(state: StreamState, event: AgentEvent): Stream
       terminalState: 'done',
       stopState: state.stopState === 'stopping' ? 'stopped' : state.stopState,
       continuationToken: event.continuationToken ?? state.continuationToken,
-      hasContext: Boolean(event.continuationToken ?? state.continuationToken),
     };
   }
   if (event.type === 'error') {
