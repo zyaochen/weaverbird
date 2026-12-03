@@ -399,7 +399,17 @@ type ActiveSession = {
   startedAt: number;
   agentId: string;
   sessionId?: string;
+  /** The thread already got the one reminder that this run has gone quiet. */
+  quietReminded?: boolean;
 };
+
+const DEFAULT_QUIET_NOTICE_MS = 5 * 60 * 1000;
+
+/** WB_QUIET_NOTICE_MS: how long without progress before the run card says so. Lowered only to try it out. */
+export function parseQuietNoticeMs(raw: string | undefined): number {
+  const value = Number(raw);
+  return Number.isInteger(value) && value > 0 ? value : DEFAULT_QUIET_NOTICE_MS;
+}
 
 type FollowUp = {
   event: MessageEvent;
@@ -544,6 +554,8 @@ export class EventHandler {
   private readonly staleRunSweepMs: number;
   /** How long after a deny the run is stopped; the approval hook polls its answer every second. */
   private denyStopDelayMs = 1_500;
+  /** The run card notes a run gone quiet after this long; the thread gets one reminder at three times it. */
+  private readonly quietNoticeMs = parseQuietNoticeMs(process.env['WB_QUIET_NOTICE_MS']);
   private readonly approvalRequests: ApprovalRequestStore;
   private readonly askRequests: AskRequestStore;
   private readonly approvalNotifier: ApprovalNotifier;
@@ -2473,6 +2485,35 @@ export class EventHandler {
     }
   }
 
+  /**
+   * A run that shows no progress for a while gets a line on its card, and once a reminder in the
+   * thread, so a long command is told apart from a stuck run. Runs waiting on an approval or on an
+   * answer are not quiet, they are waiting for the user. Nothing is retried or stopped.
+   */
+  private async sweepQuietRuns(now = Date.now()): Promise<void> {
+    const waiting = new Set([...this.approvalRequests.listPending(), ...this.askRequests.listPending()].map((request) => request.runId));
+    for (const session of new Set(this.activeSessions.values())) {
+      const { state } = session;
+      if (state.agentId === 'system' || state.terminalState !== 'running' || state.stopState !== 'running') continue;
+      const quietMs = now - (state.lastProgressAt ?? session.startedAt);
+      const isQuiet = quietMs >= this.quietNoticeMs && !(session.runId && waiting.has(session.runId));
+      const minutes = isQuiet ? Math.max(1, Math.floor(quietMs / 60_000)) : undefined;
+      if (minutes !== state.quietMinutes) {
+        const { quietMinutes: _previous, ...rest } = state;
+        session.state = minutes ? { ...rest, quietMinutes: minutes } : rest;
+        void session.pipeline.flush(renderCard(session.state)).catch((error: unknown) => {
+          logger.warn({ scopeKey: session.scopeKey, error }, 'quiet run card refresh failed');
+        });
+      }
+      if (!minutes || session.quietReminded || quietMs < this.quietNoticeMs * 3) continue;
+      session.quietReminded = true;
+      await this.feishu.replyText(
+        session.replyMessageId,
+        `⏳ ${session.agentId} 已经 ${minutes} 分钟没有新输出了。可能在跑耗时的命令, 也可能卡住了; 不想等就点运行卡上的停止。`,
+      ).catch((error: unknown) => logger.warn({ scopeKey: session.scopeKey, error }, 'quiet run reminder failed'));
+    }
+  }
+
   private async sweepAskRequests(): Promise<void> {
     for (const request of this.askRequests.listPending()) {
       if (request.status !== 'pending_dispatch') continue;
@@ -2563,6 +2604,7 @@ export class EventHandler {
     if (!this.runnerConfig || this.draining || this.staleRunSweepInFlight) return;
     await this.sweepApprovalRequests();
     await this.sweepAskRequests();
+    await this.sweepQuietRuns();
     this.staleRunSweepInFlight = true;
     try {
       const botId = this.botId;

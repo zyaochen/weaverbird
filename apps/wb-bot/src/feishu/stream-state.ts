@@ -37,6 +37,10 @@ export type StreamState = {
   notices?: string[];
   /** 本轮进行中排队等待的消息数. */
   queuedCount?: number;
+  /** When the agent last showed progress (text, thinking, a tool call or result); unset until it does. */
+  lastProgressAt?: number;
+  /** Minutes without progress, set by the bot's sweep once a run has gone quiet; cleared by the next progress. */
+  quietMinutes?: number;
   /** 排队提示卡: 带「停下当前, 先处理这条」按钮. */
   followUpNotice?: boolean;
   /** 结束后在 cwd 里找到的产物 (artifacts.ts), 结束卡上给发送按钮. */
@@ -75,7 +79,16 @@ export function allocateSessionShortId(
   return runId;
 }
 
+const PROGRESS_EVENTS = new Set<AgentEvent['type']>(['text', 'thinking', 'tool_use', 'tool_progress', 'tool_result']);
+
 export function reduceStreamState(state: StreamState, event: AgentEvent): StreamState {
+  const next = reduceEvent(state, event);
+  if (!PROGRESS_EVENTS.has(event.type)) return next;
+  const { quietMinutes: _quiet, ...rest } = next;
+  return { ...rest, lastProgressAt: Date.now() };
+}
+
+function reduceEvent(state: StreamState, event: AgentEvent): StreamState {
   if (event.type === 'text') {
     const resumes = state.text !== '' && state.tools.length > (state.textToolCount ?? 0) && !state.text.endsWith('\n\n');
     const separator = resumes ? (state.text.endsWith('\n') ? '\n' : '\n\n') : '';

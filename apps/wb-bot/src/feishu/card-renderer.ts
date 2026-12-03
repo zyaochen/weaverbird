@@ -147,6 +147,9 @@ function livePhase(state: StreamState): string {
 
 function noticeLines(state: StreamState): string[] {
   const lines = (state.notices ?? []).map((notice) => `⚠️ ${notice}`);
+  if (state.quietMinutes && state.terminalState === 'running' && state.stopState === 'running') {
+    lines.push(`⏳ 已 ${state.quietMinutes} 分钟没有新输出, 可能在跑耗时的命令; 不想等可以点停止`);
+  }
   if (state.queuedCount && state.terminalState === 'running') {
     lines.push(`📥 已排队 ${state.queuedCount} 条, 本轮结束后自动接着处理`);
   }
