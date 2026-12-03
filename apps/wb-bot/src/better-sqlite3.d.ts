@@ -1,5 +1,5 @@
 declare module 'better-sqlite3' {
-  type RunResult = { changes: number };
+  type RunResult = { changes: number; lastInsertRowid: number | bigint };
 
   interface Statement {
     run(...params: unknown[]): RunResult;

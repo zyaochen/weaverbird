@@ -421,7 +421,46 @@ type FollowUp = {
   cwd: string;
   isAgentOverride: boolean;
   noticeMessageId?: string;
+  /** Row in the follow_up table that keeps it across restarts. */
+  rowId?: number;
+  /** Its notice already says it waits for the restart. */
+  heldNotice?: boolean;
 };
+
+const RESTART_HOLD_NOTICE = '⏳ bot 马上要重启, 这条已排队, 重启后自动处理';
+
+/** A queued message older than this when the bot comes back is dropped instead of run. */
+const FOLLOW_UP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+type SavedFollowUp = { event: MessageEvent; agentId: string; cwd: string; isAgentOverride: boolean; noticeMessageId?: string };
+
+function followUpPayload(item: FollowUp): string {
+  const saved: SavedFollowUp = { event: item.event, agentId: item.agent.id, cwd: item.cwd, isAgentOverride: item.isAgentOverride };
+  if (item.noticeMessageId) saved.noticeMessageId = item.noticeMessageId;
+  return JSON.stringify(saved);
+}
+
+function parseFollowUpPayload(payload: string): SavedFollowUp | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== 'object') return null;
+  const saved = value as Partial<SavedFollowUp>;
+  const event = saved.event as Partial<MessageEvent> | undefined;
+  if (!event || typeof event.messageId !== 'string' || typeof event.userOpenId !== 'string'
+    || typeof event.threadId !== 'string' || typeof event.text !== 'string' || typeof event.eventId !== 'string') return null;
+  if (typeof saved.agentId !== 'string' || typeof saved.cwd !== 'string') return null;
+  return {
+    event: event as MessageEvent,
+    agentId: saved.agentId,
+    cwd: saved.cwd,
+    isAgentOverride: saved.isAgentOverride === true,
+    ...(typeof saved.noticeMessageId === 'string' ? { noticeMessageId: saved.noticeMessageId } : {}),
+  };
+}
 
 type PendingCaptainRun = {
   event: MessageEvent;
@@ -585,6 +624,8 @@ export class EventHandler {
   /** Posting a card can take longer than the sweep interval; without this the next sweep posts it again. */
   private requestSweepInFlight = false;
   private draining = false;
+  /** `wb-bot service restart` is waiting for the runs to end: new messages queue until the restart. */
+  private heldForRestart = false;
 
   constructor(
     private readonly registry: AgentRegistry,
@@ -1156,6 +1197,16 @@ export class EventHandler {
       if (input.notices.length > 0) logger.warn({ messageId: event.messageId, notices: input.notices }, 'agent input assembled with notices');
     }
 
+    if (this.heldForRestart) {
+      await this.enqueueFollowUp(scopeKey, {
+        event: { ...event, ...inputExtras, text: promptText },
+        agent,
+        cwd,
+        isAgentOverride: agentOverride !== null,
+      });
+      return;
+    }
+
     if (captainEnabled && this.captainService) {
       const sessionId = this.sessionIdFor(event.userOpenId, event.threadId);
       const homeGroupId = this.homeGroupIdFor(event);
@@ -1325,7 +1376,12 @@ export class EventHandler {
   /** 注册运行中的 session, 并接上起跑窗口里已经排进来的消息 (排队数 + 排队提示卡). */
   private registerSession(scopeKey: string, session: ActiveSession): void {
     this.activeSessions.set(scopeKey, session);
-    const queue = this.followUps.get(scopeKey);
+    this.attachQueue(session);
+  }
+
+  /** Shows the scope's queued messages on its running session: count on the card, notices routed to it. */
+  private attachQueue(session: ActiveSession): void {
+    const queue = this.followUps.get(session.scopeKey);
     if (!queue || queue.length === 0) return;
     session.state = { ...session.state, queuedCount: queue.length };
     for (const item of queue) {
@@ -1339,6 +1395,7 @@ export class EventHandler {
     const queue = this.followUps.get(scopeKey) ?? [];
     queue.push(item);
     this.followUps.set(scopeKey, queue);
+    this.saveFollowUp(scopeKey, item);
     this.ackReactions.add(item.event.messageId);
     // 起跑中还没有 session: 运行卡上的排队数在 session 注册时补上.
     const activeSession = this.activeSessions.get(scopeKey);
@@ -1346,15 +1403,18 @@ export class EventHandler {
       activeSession.state = { ...activeSession.state, queuedCount: queue.length };
       void activeSession.pipeline.flush(renderCard(activeSession.state));
     }
+    item.heldNotice = this.heldForRestart;
     const noticeId = await this.feishu.replyCard(item.event.messageId, renderCard({
       ...createInitialState('system', 'Weaverbird', 'bot'),
-      text: `⏳ ${item.agent.id} 正在处理上一条, 这条已排队 (第 ${queue.length} 条), 结束后自动接着处理`,
+      text: this.heldForRestart ? RESTART_HOLD_NOTICE : `⏳ ${item.agent.id} 正在处理上一条, 这条已排队 (第 ${queue.length} 条), 结束后自动接着处理`,
       includeMeta: false,
-      followUpNotice: true,
+      // Interrupting the run in front would not start this one before the restart.
+      followUpNotice: !this.heldForRestart,
       stopState: 'running',
       terminalState: 'running',
     }));
     item.noticeMessageId = noticeId;
+    this.saveFollowUp(scopeKey, item);
     const current = this.activeSessions.get(scopeKey);
     if (current) {
       current.extraMessageIds.push(noticeId);
@@ -1372,6 +1432,7 @@ export class EventHandler {
       if (index === -1) continue;
       const [item] = queue.splice(index, 1);
       if (queue.length === 0) this.followUps.delete(scopeKey);
+      if (item) this.forgetFollowUps([item]);
       void this.ackReactions.clear(messageId);
       const active = this.activeSessions.get(scopeKey);
       if (active) {
@@ -1401,6 +1462,7 @@ export class EventHandler {
     const queued = session ? this.followUps.get(session.scopeKey)?.find((item) => item.noticeMessageId === event.messageId) : undefined;
     if (!session || !queued) return { toast: { type: 'info', content: '上一条已经结束, 这条会接着处理' } };
     if (queued.event.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发这条消息的人能打断' } };
+    if (this.heldForRestart) return { toast: { type: 'info', content: 'bot 马上要重启, 这条重启后处理' } };
     if (session.state.stopState !== 'running' || session.state.terminalState !== 'running') {
       return { toast: { type: 'info', content: '上一条正在收尾, 这条会接着处理' } };
     }
@@ -1417,6 +1479,7 @@ export class EventHandler {
     const queue = this.followUps.get(scopeKey);
     if (!queue) return;
     this.followUps.delete(scopeKey);
+    this.forgetFollowUps(queue);
     for (const item of queue) {
       void this.ackReactions.clear(item.event.messageId);
       if (!item.noticeMessageId) continue;
@@ -1429,17 +1492,91 @@ export class EventHandler {
     }
   }
 
-  /** 本轮结束后把排队的消息合并成下一轮. 关停 drain 中则丢弃并撤回执. */
+  /** Writes a queued message to the store (again, once its notice card is known). */
+  private saveFollowUp(scopeKey: string, item: FollowUp): void {
+    try {
+      if (item.rowId === undefined) {
+        const rowId = this.store.addFollowUp(this.botId, scopeKey, item.event.messageId, followUpPayload(item));
+        if (rowId !== null) item.rowId = rowId;
+      } else {
+        this.store.updateFollowUp(item.rowId, followUpPayload(item));
+      }
+    } catch (error) {
+      // The queue still works in memory; only a restart before its turn would lose the message.
+      logger.error({ scopeKey, messageId: item.event.messageId, error }, 'saving queued message failed');
+    }
+  }
+
+  private forgetFollowUps(items: FollowUp[]): void {
+    try {
+      this.store.deleteFollowUps(items.flatMap((item) => (item.rowId === undefined ? [] : [item.rowId])));
+    } catch (error) {
+      logger.error({ error }, 'removing queued messages from the store failed');
+    }
+  }
+
+  /**
+   * After a restart: puts the messages queued before it back in their queues. A scope whose run
+   * came back keeps waiting for it; the others start now. Messages older than a day, or for an
+   * agent that is no longer there, are dropped and their queue notice says so.
+   */
+  async restoreFollowUps(now = Date.now()): Promise<void> {
+    const dropped: Array<{ rowId: number; noticeMessageId?: string; messageId?: string }> = [];
+    for (const row of this.store.listFollowUps(this.botId)) {
+      const saved = parseFollowUpPayload(row.payload);
+      const agent = saved ? this.registry.lookup(saved.agentId) : null;
+      if (!saved || !agent || now - row.createdAt > FOLLOW_UP_MAX_AGE_MS) {
+        dropped.push({ rowId: row.id, noticeMessageId: saved?.noticeMessageId, messageId: saved?.event.messageId });
+        continue;
+      }
+      const queue = this.followUps.get(row.scopeKey) ?? [];
+      queue.push({ event: saved.event, agent, cwd: saved.cwd, isAgentOverride: saved.isAgentOverride, noticeMessageId: saved.noticeMessageId, rowId: row.id });
+      this.followUps.set(row.scopeKey, queue);
+      // A redelivered event of this message must not queue it twice.
+      this.isDuplicate(this.messageDedupKey(saved.event));
+      this.ackReactions.add(saved.event.messageId);
+    }
+    this.store.deleteFollowUps(dropped.map((item) => item.rowId));
+    for (const item of dropped) {
+      logger.info({ messageId: item.messageId }, 'dropped a queued message on restart: too old or its agent is gone');
+      if (!item.noticeMessageId) continue;
+      await this.feishu.updateCard(item.noticeMessageId, renderCard({
+        ...createInitialState('system', 'Weaverbird', 'bot'),
+        text: '⌛ bot 重启前排队的这条没处理到, 已超过一天或 agent 不在了, 需要的话重新发送',
+        includeMeta: false,
+        terminalState: 'done',
+      })).catch((error: unknown) => logger.warn({ noticeId: item.noticeMessageId, error }, 'follow-up notice update failed'));
+    }
+    const restored = [...this.followUps.keys()];
+    if (restored.length > 0) logger.info({ scopes: restored.length }, 'restored queued messages after restart');
+    for (const scopeKey of restored) {
+      const active = this.activeSessions.get(scopeKey);
+      if (active) {
+        this.attachQueue(active);
+        void active.pipeline.flush(renderCard(active.state));
+        continue;
+      }
+      // Not awaited: a run may take as long as it takes, and the scopes are independent.
+      void this.drainFollowUps(scopeKey).catch((error: unknown) => logger.error({ scopeKey, error }, 'follow-up drain failed'));
+    }
+  }
+
+  /** 本轮结束后把排队的消息合并成下一轮. 关停 drain 中则留着 (库里有), 重启后再跑. */
   private async drainFollowUps(scopeKey: string): Promise<void> {
     const queue = this.followUps.get(scopeKey);
     if (!queue || queue.length === 0) return;
     if (this.activeSessions.has(scopeKey)) return;
-    this.followUps.delete(scopeKey);
-    const notices = queue.map((item) => item.noticeMessageId).filter((id): id is string => Boolean(id));
     if (this.draining) {
       for (const item of queue) void this.ackReactions.clear(item.event.messageId);
       return;
     }
+    if (this.heldForRestart) {
+      this.noteHeldForRestart(queue);
+      return;
+    }
+    this.followUps.delete(scopeKey);
+    this.forgetFollowUps(queue);
+    const notices = queue.map((item) => item.noticeMessageId).filter((id): id is string => Boolean(id));
     for (const noticeId of notices) {
       void this.feishu.updateCard(noticeId, renderCard({
         ...createInitialState('system', 'Weaverbird', 'bot'),
@@ -2688,7 +2825,8 @@ export class EventHandler {
   }
 
   private async stopSession(session: ActiveSession, reason: StopReason = 'user', options: { keepFollowUps?: boolean } = {}): Promise<void> {
-    if (!options.keepFollowUps) this.dropFollowUps(session.scopeKey);
+    // A shutdown is not the user calling the scope off: what is queued runs after the restart.
+    if (!options.keepFollowUps && reason !== 'shutdown') this.dropFollowUps(session.scopeKey);
     if (session.run) {
       await session.run.stop();
     } else if (session.runId && this.runnerConfig) {
@@ -2739,7 +2877,7 @@ export class EventHandler {
    * 同一 scope 同时只跑一个; 没有停止按钮, 超时自动停.
    */
   async runHeadless(input: { userOpenId: string; threadId: string; prompt: string }): Promise<{ text: string; error?: string }> {
-    if (this.draining) return { text: '', error: 'bot 正在重启, 请稍后再试' };
+    if (this.draining || this.heldForRestart) return { text: '', error: 'bot 正在重启, 请稍后再试' };
     const binding = this.store.getThreadBinding(this.botId, input.userOpenId, input.threadId);
     const agent = (binding?.agentId ? this.registry.lookup(binding.agentId) : null) ?? await resolveDefaultAgent(this.registry);
     if (!agent) return { text: '', error: '没有可用的 agent' };
@@ -3117,6 +3255,37 @@ export class EventHandler {
 
   beginDraining(): void {
     this.draining = true;
+  }
+
+  /** See IdleRestartWatcher. Turning it off starts what queued meanwhile. */
+  holdForRestart(on: boolean): void {
+    if (this.heldForRestart === on) return;
+    this.heldForRestart = on;
+    logger.info({ on }, on ? 'holding new messages until the restart' : 'restart called off, running held messages');
+    if (on) return;
+    for (const scopeKey of [...this.followUps.keys()]) {
+      if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey)) continue;
+      void this.drainFollowUps(scopeKey).catch((error: unknown) => logger.error({ scopeKey, error }, 'follow-up drain failed'));
+    }
+  }
+
+  /** Runs going or starting, cards or not. A scope is in startingScopes for as long as a piped run lasts. */
+  activeRunCount(): number {
+    return new Set([...this.activeSessions.keys(), ...this.startingScopes.keys(), ...this.headlessScopes]).size;
+  }
+
+  private noteHeldForRestart(queue: FollowUp[]): void {
+    for (const item of queue) {
+      if (item.heldNotice || !item.noticeMessageId) continue;
+      item.heldNotice = true;
+      void this.feishu.updateCard(item.noticeMessageId, renderCard({
+        ...createInitialState('system', 'Weaverbird', 'bot'),
+        text: RESTART_HOLD_NOTICE,
+        includeMeta: false,
+        stopState: 'running',
+        terminalState: 'running',
+      })).catch((error: unknown) => logger.warn({ noticeId: item.noticeMessageId, error }, 'follow-up notice update failed'));
+    }
   }
 
   async stopAllSessions(deadlineMs?: number, reason: StopReason = 'user'): Promise<void> {

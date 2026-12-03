@@ -1,10 +1,21 @@
 export type CliCommand = 'init' | 'doctor' | 'service';
-export type ServiceAction = 'install' | 'uninstall' | 'status';
+export type ServiceAction = 'install' | 'uninstall' | 'status' | 'restart';
 
-export type CliArgs = { command?: CliCommand; serviceAction?: ServiceAction; botId?: string; help?: boolean; force?: boolean; dryRun?: boolean };
+export type CliArgs = {
+  command?: CliCommand;
+  serviceAction?: ServiceAction;
+  botId?: string;
+  help?: boolean;
+  force?: boolean;
+  dryRun?: boolean;
+  /** service restart: right away, stopping the runs, instead of waiting for them. */
+  now?: boolean;
+  /** service restart: how long to wait for the runs, in minutes. */
+  timeoutMinutes?: number;
+};
 
 const COMMANDS: readonly string[] = ['init', 'doctor', 'service'];
-const SERVICE_ACTIONS: readonly string[] = ['install', 'uninstall', 'status'];
+const SERVICE_ACTIONS: readonly string[] = ['install', 'uninstall', 'status', 'restart'];
 
 export const USAGE = [
   'Usage:',
@@ -13,6 +24,8 @@ export const USAGE = [
   '  wb-bot doctor [--bot <botId>]           检查配置、飞书凭证、agent 命令和数据目录',
   '  wb-bot service install|uninstall|status [--bot <botId>] [--dry-run]',
   '                                          装成开机自启的后台服务 (macOS launchd / Linux systemd --user)',
+  '  wb-bot service restart [--bot <botId>] [--timeout <分钟>] [--now]',
+  '                                          等在跑的任务都结束再重启 (默认最多等 30 分钟); --now 立即重启, 会停掉在跑的任务',
 ].join('\n');
 
 export function parseArgs(argv: string[]): CliArgs {
@@ -21,7 +34,7 @@ export function parseArgs(argv: string[]): CliArgs {
   let start = out.command ? 1 : 0;
   if (out.command === 'service') {
     const action = argv[1];
-    if (!action || !SERVICE_ACTIONS.includes(action)) throw new Error('wb-bot service needs one of: install, uninstall, status');
+    if (!action || !SERVICE_ACTIONS.includes(action)) throw new Error('wb-bot service needs one of: install, uninstall, status, restart');
     out.serviceAction = action as ServiceAction;
     start = 2;
   }
@@ -30,6 +43,13 @@ export function parseArgs(argv: string[]): CliArgs {
     if (a === '--help' || a === '-h') { out.help = true; continue; }
     if (a === '--force') { out.force = true; continue; }
     if (a === '--dry-run') { out.dryRun = true; continue; }
+    if (a === '--now') { out.now = true; continue; }
+    if (a === '--timeout') {
+      const v = Number(argv[++i]);
+      if (!Number.isFinite(v) || v <= 0) throw new Error('--timeout requires a number of minutes');
+      out.timeoutMinutes = v;
+      continue;
+    }
     if (a === '--bot') {
       const v = argv[++i];
       if (!v || v.startsWith('-')) throw new Error('--bot requires a value');

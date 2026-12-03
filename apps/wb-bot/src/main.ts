@@ -20,6 +20,7 @@ import { resolveConfigDir, botEnvPath } from './config/config-paths.js';
 import { loadBotEnvFromFile } from './config/bot-env.js';
 import { loadApprovalCodeOwnerConfig } from './config/approval-code-owners.js';
 import { startBotHeartbeat } from './heartbeat/bot-heartbeat.js';
+import { IdleRestartWatcher } from './service-restart.js';
 import { COMMAND_CATALOG, captainStoreConfigured, validateCatalog } from '../../../packages/core/src/captain/index.js';
 
 const TASK_INDEX_SCAN_INTERVAL_MS = 5 * 60 * 1000;
@@ -40,7 +41,11 @@ async function main(): Promise<void> {
   }
   if (cliArgs.command === 'service' && cliArgs.serviceAction) {
     const botId = assertValidBotId(cliArgs.botId ?? 'default', 'CLI --bot');
-    process.exit(await runServiceCommand(cliArgs.serviceAction, botId, resolveConfigDir(), { dryRun: cliArgs.dryRun === true }));
+    process.exit(await runServiceCommand(cliArgs.serviceAction, botId, resolveConfigDir(), {
+      dryRun: cliArgs.dryRun === true,
+      now: cliArgs.now === true,
+      ...(cliArgs.timeoutMinutes ? { timeoutMs: cliArgs.timeoutMinutes * 60_000 } : {}),
+    }));
   }
 
   const isMultiBot = cliArgs.botId !== undefined || process.env['WB_MODE'] === 'multi-bot';
@@ -144,10 +149,20 @@ async function main(): Promise<void> {
   logger.info('✅ wb-bot transport started');
 
   let shuttingDown = false;
-  async function shutdown(signal: 'SIGINT' | 'SIGTERM'): Promise<void> {
+  // `wb-bot service restart`: exit once idle, launchd / systemd starts the bot again.
+  const restartWatcher = new IdleRestartWatcher({
+    dataDir: env.dataDir,
+    botId: env.botId,
+    bot: handler,
+    onRestart: () => { void shutdown('idle restart'); },
+  });
+  restartWatcher.start();
+
+  async function shutdown(signal: 'SIGINT' | 'SIGTERM' | 'idle restart'): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, '🛑 shutting down');
+    restartWatcher.stop();
     clearInterval(taskIndexInterval);
     botHeartbeat.stop();
     handler.beginDraining();
