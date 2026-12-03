@@ -630,6 +630,7 @@ export async function startTransport(
     transport: calendarTransport,
   });
   await handler.recoverInflightCards();
+  await handler.restoreFollowUps().catch((error: unknown) => logger.error({ error }, 'restoring queued messages failed'));
   const calendarScheduler = startCalendarScheduler({
     dataDir: dataDir ?? '',
     config: calendarHookConfig,

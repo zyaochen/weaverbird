@@ -209,6 +209,15 @@ export function agentAskResolutionPath(dataDir: string, requestId: string): stri
   return join(agentAskDir(dataDir), 'resolutions', `${requestId}.json`);
 }
 
+/** Where `wb-bot service restart` asks the running bot to restart once idle, and the bot answers. */
+export function restartRequestPath(dataDir: string, botId: string): string {
+  return join(dataDir, 'service', botId, 'restart-request.json');
+}
+
+export function restartStatusPath(dataDir: string, botId: string): string {
+  return join(dataDir, 'service', botId, 'restart-status.json');
+}
+
 export function auditWalDir(dataDir: string): string {
   return join(dataDir, 'wal', 'audit');
 }

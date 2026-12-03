@@ -564,6 +564,35 @@ export class BindingStore {
     this.db.prepare('UPDATE scheduled_task SET last_status = ? WHERE bot_id = ? AND id = ?').run(status, botId, id);
   }
 
+  /** Keeps a queued message across restarts. Returns the row id, or null when the store is read-only. */
+  addFollowUp(botId: string, scopeKey: string, messageId: string, payload: string): number | null {
+    if (this.readOnly) return null;
+    return Number(this.db.prepare(
+      'INSERT INTO follow_up (bot_id, scope_key, message_id, payload, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(botId, scopeKey, messageId, payload, Date.now()).lastInsertRowid);
+  }
+
+  updateFollowUp(id: number, payload: string): void {
+    if (this.readOnly) return;
+    this.db.prepare('UPDATE follow_up SET payload = ? WHERE id = ?').run(payload, id);
+  }
+
+  deleteFollowUps(ids: number[]): void {
+    if (this.readOnly || ids.length === 0) return;
+    const remove = this.db.prepare('DELETE FROM follow_up WHERE id = ?');
+    this.db.transaction(() => { for (const id of ids) remove.run(id); })();
+  }
+
+  /** The bot's queued messages, oldest first. */
+  listFollowUps(botId: string): Array<{ id: number; scopeKey: string; payload: string; createdAt: number }> {
+    // Read-only means a migration failed, so the table may not be there.
+    if (this.readOnly) return [];
+    const rows = this.db.prepare(
+      'SELECT id, scope_key, payload, created_at FROM follow_up WHERE bot_id = ? ORDER BY id',
+    ).all(botId) as Array<{ id: number; scope_key: string; payload: string; created_at: number }>;
+    return rows.map((row) => ({ id: row.id, scopeKey: row.scope_key, payload: row.payload, createdAt: row.created_at }));
+  }
+
   /** 群里是否必须 @bot 才响应; 没设置过默认 true. */
   getRequireMention(botId: string, chatId: string): boolean {
     const row = this.db.prepare(
