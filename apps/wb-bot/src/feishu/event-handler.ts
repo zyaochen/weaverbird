@@ -60,7 +60,7 @@ import { writeApprovalAudit } from '../approval-gate/audit.js';
 import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
-import { ADOPT_SESSION_ACTION, adoptLocalSession, listLocalSessions, renderAdoptCard } from '../commands/adopt.js';
+import { ADOPT_SESSION_ACTION, adoptListing, adoptLocalSession, renderAdoptCard } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
 import type { ApiMessageItem } from '@larksuiteoapi/node-sdk';
@@ -2783,13 +2783,15 @@ export class EventHandler {
       return;
     }
     const cwd = this.threadCwd(event.userOpenId, event.threadId);
-    if (key) {
+    const subcommand = key?.toLowerCase();
+    if (key && subcommand !== 'list' && subcommand !== 'ls' && subcommand !== 'all') {
       const busy = this.activeSessionsForThread(event.userOpenId, event.threadId).length > 0;
       await this.replySystemCard(event.messageId, busy ? ADOPT_BUSY : adoptLocalSession(this.adoptScope(event.userOpenId, event.threadId), cwd, key));
       return;
     }
     const currentId = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, 'claude-code');
-    const cardId = await this.feishu.replyCard(event.messageId, renderAdoptCard(listLocalSessions(cwd), cwd, currentId));
+    const wantAll = subcommand === 'all';
+    const cardId = await this.feishu.replyCard(event.messageId, renderAdoptCard(adoptListing(cwd, currentId, wantAll), Date.now(), wantAll));
     rememberBounded(this.adoptCards, cardId, { userOpenId: event.userOpenId, threadId: event.threadId, cwd });
   }
 
