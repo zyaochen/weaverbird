@@ -222,6 +222,8 @@ export function callbackButton(
 /** 结束卡的后续操作; 回调里校验发起人, 见 EventHandler.handleRunFollowUpAction. */
 export const RUN_FOLLOW_UP_ACTIONS = { retry: 'run_retry', continue: 'run_continue', reset: 'run_reset' } as const;
 export const SEND_ARTIFACT_ACTION = 'send_artifact';
+/** 排队提示卡上的按钮: 停掉正在跑的这轮, 排队的消息随即开始处理. */
+export const FOLLOW_UP_INTERRUPT_ACTION = 'follow_up_interrupt';
 
 function artifactElements(state: StreamState): Array<Record<string, unknown>> {
   const artifacts = state.artifacts ?? [];
@@ -266,6 +268,12 @@ function buildActionElements(state: StreamState): Array<Record<string, unknown>>
     }];
   }
 
+  if (state.followUpNotice) {
+    return [buttonRow([
+      callbackButton('停下当前, 先处理这条', FOLLOW_UP_INTERRUPT_ACTION, 'primary_filled'),
+      callbackButton('全部停止', 'stop'),
+    ])];
+  }
   const buttons = [callbackButton(stopButtonText(state), 'stop', 'primary_filled')];
   if (state.adminCancelEnabled && state.sessionShortId) {
     buttons.push(callbackButton('叫停', { action: 'admin_cancel', shortId: state.sessionShortId }));

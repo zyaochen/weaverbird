@@ -8,6 +8,7 @@ import type { AgentAdapter, AgentRegistry, AgentRun, RunRequest } from '../../pa
 import { BindingStore } from '../../apps/wb-bot/src/binding/store.js';
 import { runStopSignalPath } from '../../packages/core/src/paths.js';
 import { EventHandler } from '../../apps/wb-bot/src/feishu/event-handler.js';
+import { FOLLOW_UP_INTERRUPT_ACTION } from '../../apps/wb-bot/src/feishu/card-renderer.js';
 import { allocateSessionShortId, createInitialState } from '../../apps/wb-bot/src/feishu/stream-state.js';
 import { CaptainService } from '../../packages/core/src/captain/index.js';
 import { createConcurrencyQueueIndex } from '../../packages/core/src/captain/concurrency-queue-index.js';
@@ -1111,6 +1112,66 @@ describe('event handler', () => {
 
     expect(runCount).toBe(1);
     expect(JSON.stringify(updatedCards)).toContain('已随上一条一起停止');
+    rmSync(testCwd, { recursive: true, force: true });
+  });
+
+  it('the queue notice button stops the current run and runs the queued message next', async () => {
+    const testCwd = mkTmpDir();
+    store.setCurrentCwd('default', 'u1', 't1', testCwd);
+    const resolvers: Array<() => void> = [];
+    const prompts: string[] = [];
+    const replies: Array<{ messageId: string; card: string }> = [];
+    const updatedCards: string[] = [];
+    let replySeq = 0;
+    const registry: AgentRegistry = {
+      register() {},
+      lookup() {
+        return {
+          id: 'claude-code',
+          displayName: 'Claude Code',
+          async isAvailable() { return true; },
+          async getCapabilities() { return new ClaudeCodeAgent().getCapabilities(); },
+          run(req: RunRequest): AgentRun {
+            prompts.push(req.prompt);
+            let resolveRun!: () => void;
+            const done = new Promise<void>((resolve) => { resolveRun = resolve; });
+            resolvers.push(resolveRun);
+            return {
+              events: { async *[Symbol.asyncIterator]() { await done; yield { type: 'done' } as const; } },
+              async stop() { resolveRun(); },
+              async waitForExit() { return true; },
+            };
+          },
+        };
+      },
+      list() { return []; },
+      async isAvailable() { return true; },
+    };
+    const handler = new EventHandler(registry, store, {
+      async replyCard(messageId, card) { replies.push({ messageId, card: JSON.stringify(card) }); return `reply-${++replySeq}`; },
+      async updateCard(_messageId, card) { updatedCards.push(JSON.stringify(card)); },
+      async replyText() { return 'msg-1'; },
+    });
+
+    const first = handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: 'first task' });
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+    await handler.handleMessage({ eventId: 'e2', userOpenId: 'u1', threadId: 't1', messageId: 'm2', text: 'do this instead' });
+    const notice = replies.at(-1)!;
+    expect(notice.messageId).toBe('m2');
+    expect(notice.card).toContain(FOLLOW_UP_INTERRUPT_ACTION);
+    const noticeId = `reply-${replySeq}`;
+
+    const someoneElse = await handler.handleCardAction({ eventId: 'c0', userOpenId: 'u2', threadId: 'chat', messageId: noticeId, action: FOLLOW_UP_INTERRUPT_ACTION });
+    expect(someoneElse).toMatchObject({ toast: { type: 'error' } });
+    const response = await handler.handleCardAction({ eventId: 'c1', userOpenId: 'u1', threadId: 'chat', messageId: noticeId, action: FOLLOW_UP_INTERRUPT_ACTION });
+    expect(response).toMatchObject({ toast: { type: 'success' } });
+    await first;
+    await vi.waitFor(() => expect(prompts).toEqual(['first task', 'do this instead']));
+    expect(updatedCards.join()).toContain('已停下, 先处理后面排队的消息');
+    expect(updatedCards.join()).not.toContain('已随上一条一起停止');
+
+    resolvers[1]!();
+    await handler.stopAllSessions(500);
     rmSync(testCwd, { recursive: true, force: true });
   });
 

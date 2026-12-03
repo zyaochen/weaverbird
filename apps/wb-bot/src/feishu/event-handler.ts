@@ -24,7 +24,7 @@ import { runCommand } from '../commands/router.js';
 import { resolveConsentLevel } from '../commands/mode.js';
 import { archiveCurrentSession } from '../commands/sessions.js';
 import { allocateSessionShortId, createInitialState, reduceStreamState, type StreamState } from './stream-state.js';
-import { RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, buttonRow, callbackButton, renderCard, renderContinuationCard } from './card-renderer.js';
+import { FOLLOW_UP_INTERRUPT_ACTION, RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, buttonRow, callbackButton, renderCard, renderContinuationCard } from './card-renderer.js';
 import { ARTIFACT_MAX_BYTES, artifactLabel, findArtifacts } from './artifacts.js';
 import { CardPipeline } from './card-pipeline.js';
 import { validateCwd } from '../security/cwd-guard.js';
@@ -1324,6 +1324,7 @@ export class EventHandler {
       ...createInitialState('system', 'Weaverbird', 'bot'),
       text: `⏳ ${item.agent.id} 正在处理上一条, 这条已排队 (第 ${queue.length} 条), 结束后自动接着处理`,
       includeMeta: false,
+      followUpNotice: true,
       stopState: 'running',
       terminalState: 'running',
     }));
@@ -1363,6 +1364,26 @@ export class EventHandler {
       return true;
     }
     return false;
+  }
+
+  /**
+   * 排队提示卡上的「停下当前, 先处理这条」: 停掉正在跑的这轮但保留队列, 这轮收尾时
+   * (cleanupSession) 排队的消息照常合并成下一轮.
+   */
+  private async handleFollowUpInterrupt(event: CardActionEvent): Promise<Record<string, unknown>> {
+    const session = this.activeSessionsByMessageId.get(event.messageId);
+    const queued = session ? this.followUps.get(session.scopeKey)?.find((item) => item.noticeMessageId === event.messageId) : undefined;
+    if (!session || !queued) return { toast: { type: 'info', content: '上一条已经结束, 这条会接着处理' } };
+    if (queued.event.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发这条消息的人能打断' } };
+    if (session.state.stopState !== 'running' || session.state.terminalState !== 'running') {
+      return { toast: { type: 'info', content: '上一条正在收尾, 这条会接着处理' } };
+    }
+    session.state = { ...session.state, stopState: 'stopping', notices: [...(session.state.notices ?? []), '已停下, 先处理后面排队的消息'] };
+    await session.pipeline.force(renderCard(session.state));
+    void this.stopSession(session, 'user', { keepFollowUps: true }).catch((error: unknown) => {
+      logger.error({ scopeKey: session.scopeKey, error }, 'interrupt for a queued message failed');
+    });
+    return { toast: { type: 'success', content: '已停下当前, 马上处理排队的消息' } };
   }
 
   /** 停止 = 这个 scope 不再处理: 排队消息一起丢弃, 不在停止后自动起新 run. */
@@ -2593,8 +2614,8 @@ export class EventHandler {
     }
   }
 
-  private async stopSession(session: ActiveSession, reason: StopReason = 'user'): Promise<void> {
-    this.dropFollowUps(session.scopeKey);
+  private async stopSession(session: ActiveSession, reason: StopReason = 'user', options: { keepFollowUps?: boolean } = {}): Promise<void> {
+    if (!options.keepFollowUps) this.dropFollowUps(session.scopeKey);
     if (session.run) {
       await session.run.stop();
     } else if (session.runId && this.runnerConfig) {
@@ -2767,7 +2788,7 @@ export class EventHandler {
       return { toast: { type: 'info', content: 'duplicate' } };
     }
     // M13-H: 未知 action 提前动手, 给用户真话不是 "duplicate".
-    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
+    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
     if (!KNOWN_ACTIONS.has(event.action)) {
       logger.warn({ action: event.action, messageId: event.messageId }, 'unknown card action');
       return { toast: { type: 'error', content: `未知操作: ${event.action}, 请联系 owner` } };
@@ -2777,6 +2798,7 @@ export class EventHandler {
     }
     if (event.action === SEND_ARTIFACT_ACTION) return this.handleSendArtifact(event);
     if (event.action === AGENT_ASK_ANSWER_ACTION) return this.handleAskAnswer(event);
+    if (event.action === FOLLOW_UP_INTERRUPT_ACTION) return this.handleFollowUpInterrupt(event);
     const reverseAtThreadId = this.reverseAtThreadIdFor(event);
     const clickedSession = this.activeSessionsByMessageId.get(event.messageId);
     logger.info({
