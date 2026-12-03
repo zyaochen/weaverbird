@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -8,8 +8,11 @@ import { APPROVAL_REQUEST_STATUS } from '../../packages/core/src/approval-gate/c
 import { ApprovalRequestStore } from '../../apps/wb-bot/src/approval-gate/store.js';
 import { RUN_ENDED_REASON, renderApprovalResolvedCard } from '../../apps/wb-bot/src/approval-gate/cards.js';
 import { BindingStore } from '../../apps/wb-bot/src/binding/store.js';
-import { EventHandler } from '../../apps/wb-bot/src/feishu/event-handler.js';
-import { createInitialState } from '../../apps/wb-bot/src/feishu/stream-state.js';
+import { EventHandler, runEndReason } from '../../apps/wb-bot/src/feishu/event-handler.js';
+import { renderCard } from '../../apps/wb-bot/src/feishu/card-renderer.js';
+import { createInitialState, reduceStreamState } from '../../apps/wb-bot/src/feishu/stream-state.js';
+import { runStopSignalPath } from '../../packages/core/src/paths.js';
+import { readStopReason, stopMessage } from '../../packages/core/src/runner/stop-signal.js';
 
 const roots: string[] = [];
 
@@ -69,5 +72,47 @@ describe('approvals of a run that ended', () => {
     const card = JSON.stringify(renderApprovalResolvedCard(expired!));
     expect(card).toContain('⌛ 已超时');
     expect(card).not.toContain('已作废');
+  });
+});
+
+describe('denying an approval', () => {
+  it('ends the run, as the approval card says', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'wb-approval-deny-'));
+    roots.push(dataDir);
+    const requestId = pendingRequest(dataDir, 'run-denied');
+    mkdirSync(join(dataDir, 'runs', 'default', 'run-denied'), { recursive: true });
+    const store = new BindingStore(join(dataDir, 'wb-bot.db'));
+    const handler = new EventHandler(new DefaultAgentRegistry([{ agent: new ClaudeCodeAgent(), command: 'claude' }]), store, {
+      async replyCard() { return 'reply-1'; },
+      async updateCard() {},
+      async replyText() { return 'msg-1'; },
+    }, '/tmp', undefined, { dataDir, wbRunnerMainPath: '/dev/null', botId: 'default' });
+    (handler as any).denyStopDelayMs = 0;
+    const forced: string[] = [];
+    const session = {
+      scopeKey: 'u1:t1:claude-code', sourceMessageId: 'm1', replyMessageId: 'reply-1', run: null, runId: 'run-denied',
+      pipeline: { force: async (card: unknown) => { forced.push(JSON.stringify(card)); } },
+      state: createInitialState('claude-code', 'Claude Code', 'Claude Code'), extraMessageIds: [], eventsReader: { stop() {} }, startedAt: Date.now(), agentId: 'claude-code', sessionId: 'sid',
+    };
+    (handler as any).activeSessions.set(session.scopeKey, session);
+    try {
+      await handler.handleCardAction({ eventId: 'e-deny', userOpenId: 'u1', threadId: 't1', messageId: 'card-of-run-denied', action: 'approval_gate_deny', requestId });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(session.state).toMatchObject({ terminalState: 'error', errorMessage: 'denied by configured approver' });
+      expect(forced.at(-1)).toContain('审批被拒绝, 任务已停止');
+      expect(existsSync(runStopSignalPath(dataDir, 'run-denied', 'default'))).toBe(true);
+      expect(readStopReason(runStopSignalPath(dataDir, 'run-denied', 'default'))).toBe('user');
+      // The runner then reports the stop; the card keeps saying why.
+      const ended = reduceStreamState(session.state, { type: 'error', message: stopMessage('user') });
+      expect(ended).toMatchObject({ terminalState: 'error', stopState: 'stopped', errorMessage: 'denied by configured approver' });
+      // Counted as a stop: no "任务异常结束" alert.
+      expect(runEndReason(ended)).toBe('cancelled');
+      const finalCard = JSON.stringify(renderCard(ended));
+      expect(finalCard).toContain('审批被拒绝, 任务已停止');
+      expect(finalCard).not.toContain('任务已被停止');
+    } finally {
+      handler.dispose();
+      store.close();
+    }
   });
 });

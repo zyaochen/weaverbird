@@ -1,4 +1,5 @@
 import type { AgentEvent } from '../../../../packages/core/src/index.js';
+import { stopMessage } from '../../../../packages/core/src/runner/stop-signal.js';
 
 export type StopState = 'running' | 'stopping' | 'stopped';
 export type TerminalState = 'running' | 'done' | 'error';
@@ -103,6 +104,11 @@ export function reduceStreamState(state: StreamState, event: AgentEvent): Stream
     };
   }
   if (event.type === 'error') {
+    // A run the bot ended for a reason (approval denied or timed out) keeps that reason when the
+    // runner then reports the stop.
+    if (state.terminalState === 'error' && state.errorMessage && (event.message === stopMessage('user') || event.message === stopMessage('shutdown'))) {
+      return { ...state, stopState: state.stopState === 'stopping' ? 'stopped' : state.stopState };
+    }
     if (state.stopState === 'stopping') {
       return {
         ...state,

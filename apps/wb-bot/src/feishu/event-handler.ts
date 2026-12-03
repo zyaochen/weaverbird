@@ -535,6 +535,8 @@ export class EventHandler {
   private readonly pushThresholdMs: number;
   private readonly followFlags = new Set<string>();
   private readonly staleRunSweepMs: number;
+  /** How long after a deny the run is stopped; the approval hook polls its answer every second. */
+  private denyStopDelayMs = 1_500;
   private readonly approvalRequests: ApprovalRequestStore;
   private readonly approvalNotifier: ApprovalNotifier;
   private readonly approvalHookFiles?: ApprovalHookFiles;
@@ -2408,17 +2410,22 @@ export class EventHandler {
         }
       }
       if (!session) continue;
-      session.state = {
-        ...session.state,
-        terminalState: 'error',
-        errorMessage: request.resolutionReason ?? 'approval timeout',
-      };
-      await session.pipeline.force(renderCard(session.state));
-      // Expire = fail-closed deny: the run must not linger as a zombie holding the scopeKey
-      // busy check. Signal the runner to stop; the events-stream finally cleans the session up
-      // once the runner drains its terminal event.
-      await this.stopSession(session);
+      // Expire = fail-closed deny: the run must not linger as a zombie holding the scopeKey busy check.
+      await this.endRunOnDeny(session, request.resolutionReason ?? 'approval timeout');
     }
+  }
+
+  /**
+   * A denied (or expired) approval ends the run, as the approval card says. The card shows the
+   * reason; the runner is signalled to stop and the events-stream finally cleans the session up
+   * once it drains the terminal event. A deny someone clicked counts as a stop, not a failure, so
+   * it sends no "任务异常结束" alert; an expiry still does, since nobody may be watching.
+   */
+  private async endRunOnDeny(session: ActiveSession, reason: string, clicked = false): Promise<void> {
+    if (session.state.terminalState !== 'running' || session.state.stopState !== 'running') return;
+    session.state = { ...session.state, terminalState: 'error', errorMessage: reason, ...(clicked ? { stopState: 'stopping' as const } : {}) };
+    await session.pipeline.force(renderCard(session.state));
+    await this.stopSession(session);
   }
 
   private async sweepStaleRuns(): Promise<void> {
@@ -2687,6 +2694,17 @@ export class EventHandler {
         resolvedBy: event.userOpenId,
       });
       writeApprovalAudit({ dataDir: this.alertDataDir, request: resolved, phase: 'resolved', nowIso: resolved.resolvedAt });
+      if (resolved.status === APPROVAL_REQUEST_STATUS.DENIED) {
+        // Let the waiting hook hand the deny to the agent first (it polls every second), so the
+        // refused tool shows as failed on the run card, then end the run.
+        setTimeout(() => {
+          const session = this.findActiveSessionByRunId(resolved.runId);
+          if (!session) return;
+          this.endRunOnDeny(session, resolved.resolutionReason ?? 'denied by configured approver', true).catch((error: unknown) => {
+            logger.warn({ requestId: resolved.requestId, error }, 'ending the run after an approval deny failed');
+          });
+        }, this.denyStopDelayMs).unref?.();
+      }
       const toast = { type: 'success', content: event.action === 'approval_gate_approve' ? '已批准' : '已拒绝' };
       const resolvedCard = renderApprovalResolvedCard(resolved);
       // Feishu locks the clicked card until the callback returns, so a patch to it fails;
