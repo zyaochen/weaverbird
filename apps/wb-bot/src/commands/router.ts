@@ -98,7 +98,7 @@ function renderHelp(ctx: CommandContext): string {
     '/new [名字] — 存档当前会话, 开一个新的',
     '/sessions — 列出存档的会话 (/sessions rm <名字> 删除)',
     '/switch <名字或序号> — 切回存档的会话',
-    '/adopt [会话 id] — 接上电脑上的 Claude Code 会话, 也给出回电脑接着用的命令',
+    '/adopt [all|会话 id] — 接上电脑上的 Claude Code 会话 (all: 所有目录), 也给出回电脑接着用的命令',
     '/cron add <时间> <内容> — 定时让 agent 做事 (/cron list · run · pause · resume · rm)',
     '/stop',
     '/follow — 标记当前 thread, 完成时通过新消息额外通知',

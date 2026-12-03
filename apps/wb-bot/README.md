@@ -121,7 +121,7 @@ WB_CLAUDE_COMMAND=claude-w WB_CODEX_COMMAND=codex-w npm run wb-bot:dev
 - `/new [名字]` — 把当前会话存档（有名字用名字，没有就用时间），开一个新会话；结束卡上的「新会话」按钮也是存档而不是丢弃
 - `/sessions` — 列出当前对话存档的会话（每个对话最多留 20 个，超出删最早的）；`/sessions rm <名字>` 删除
 - `/switch <名字或序号>` — 切回存档的会话，连同它的 agent 和工作目录；当前会话先存档。对话里有任务在跑时不能切。和 `/reset-context` 的区别：后者直接丢弃上下文
-- `/adopt [会话 id 前缀]` — 接续电脑上的 Claude Code 会话。不带参数时列出当前工作目录下最近 8 个在终端里开的会话（会话文件里 `entrypoint` 为 `sdk-cli` 的是 `claude -p` 跑的，不列；用 id 前缀仍可以接；从 `$CLAUDE_CONFIG_DIR` 或 `~/.claude` 的 `projects/<目录>/<会话 id>.jsonl` 读标题或第一句话），点「接上」后这个对话的 claude-code 续接 token 换成那个会话 id，当前会话按 `/new` 的方式存档，对话的工作目录切到会话所在目录；卡片上给出当前会话的 `claude --resume <id>`。2 分钟内写过的会话标出「电脑上可能还开着」。对话里有任务在跑时不能接
+- `/adopt [list|all|会话 id 前缀]` — 接续电脑上的 Claude Code 会话。不带参数（或 `list`）时列出当前工作目录下最近 8 个在终端里开的会话，当前目录没有时改列所有目录的；`/adopt all` 直接列所有目录的，每条标出所在目录。接上时对话的工作目录切到会话所在目录（受保护目录除外）。（会话文件里 `entrypoint` 以 `sdk-` 开头的是 `claude -p` 或 Agent SDK 跑的，比如 bot 自己和 ACP agent，不列；用 id 前缀仍可以接；从 `$CLAUDE_CONFIG_DIR` 或 `~/.claude` 的 `projects/<目录>/<会话 id>.jsonl` 读标题或第一句话），点「接上」后这个对话的 claude-code 续接 token 换成那个会话 id，当前会话按 `/new` 的方式存档，对话的工作目录切到会话所在目录；卡片上给出当前会话的 `claude --resume <id>`。2 分钟内写过的会话标出「电脑上可能还开着」。对话里有任务在跑时不能接
 - `/cron add <时间> <内容>` — 定时任务。时间是 5 段 cron（分 时 日 月 星期，支持列表、区间、步长、英文月份和星期名）或 `@hourly` / `@daily` / `@weekly` / `@monthly`，按本机时区。每个任务一条独立会话（作用域 `cron:<编号>`），登记时继承当前对话的 agent、工作目录和 `/mode`；到点先在原对话发「⏰ 定时任务」消息，运行卡挂在它下面，回复这条消息就是接着任务的会话。`/cron list`、`/cron run <编号>`（立刻跑一次）、`/cron pause|resume <编号>`、`/cron rm <编号>`（连同会话一起删）。调度器每 20 秒检查一次，同一分钟至多触发一次；上一轮没跑完就跳过；bot 停着时错过的不补
 - `/stop`
 - `/follow` — 当前 thread 有 active run 时，完成后额外推一条通知
