@@ -1,7 +1,7 @@
 import pino from 'pino';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import type { AgentAdapter, AgentRegistry, AgentRun, ConsentLevel } from '../../../../packages/core/src/index.js';
+import type { AgentAdapter, AgentEvent, AgentRegistry, AgentRun, ConsentLevel } from '../../../../packages/core/src/index.js';
 import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS } from '../../../../packages/core/src/index.js';
 import { nodeEntryCommand } from '../../../../packages/core/src/agent/acp-bridge-main.js';
 import { CLAUDE_PARTIAL_MESSAGES_FLAG } from '../../../../packages/core/src/agent/claude-code.js';
@@ -60,6 +60,7 @@ import { writeApprovalAudit } from '../approval-gate/audit.js';
 import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
+import { isMissingClaudeSession, restoreLegacyClaudeSession } from './claude-session-files.js';
 import { ADOPT_SESSION_ACTION, adoptListing, adoptLocalSession, renderAdoptCard } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
@@ -1492,6 +1493,9 @@ export class EventHandler {
     const homeGroupId = this.homeGroupIdFor(event);
     const botId = config.botId ?? 'default';
     const continuationToken = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id) ?? undefined;
+    if (continuationToken && agent.id === 'claude-code' && restoreLegacyClaudeSession(config.dataDir, cwd, continuationToken)) {
+      logger.info({ continuationToken, cwd }, 'copied a session from the old bot-only claude config dir');
+    }
     const consentLevel = this.consentLevelFor(event.userOpenId, event.threadId, agent.id);
 
     const invocation = this.agentInvocation(agent, event, cwd, continuationToken, consentLevel);
@@ -1665,6 +1669,7 @@ export class EventHandler {
         }
         state = reduceStreamState(activeSession.state, output);
         activeSession.state = state;
+        this.forgetMissingSession(output, event.userOpenId, event.threadId, agent.id);
         if ((output.type === 'done' || output.type === 'system') && (output as any).continuationToken) {
           this.store.upsertContinuation(this.botId, event.userOpenId, event.threadId, agent.id, (output as any).continuationToken);
         }
@@ -1827,6 +1832,7 @@ export class EventHandler {
       for await (const output of run.events) {
         state = reduceStreamState(activeSession.state, output);
         activeSession.state = state;
+        this.forgetMissingSession(output, event.userOpenId, event.threadId, agent.id);
         logger.info({
           scopeKey,
           outputType: output.type,
@@ -2772,6 +2778,16 @@ export class EventHandler {
     return state.terminalState === 'error' ? { text: state.text, error: state.errorMessage ?? 'agent 出错' } : { text: state.text };
   }
 
+  /**
+   * claude could not resume the thread's session (its file is gone): drop the continuation so that
+   * Retry starts a new session instead of failing the same way again.
+   */
+  private forgetMissingSession(output: AgentEvent, userOpenId: string, threadId: string, agentId: string): void {
+    if (output.type !== 'error' || agentId !== 'claude-code' || !isMissingClaudeSession(output.message)) return;
+    this.store.clearContinuation(this.botId, userOpenId, threadId, agentId);
+    logger.warn({ userOpenId, threadId }, 'claude could not find the session to resume; continuation cleared');
+  }
+
   /** The cwd the next run of the thread would use. */
   private threadCwd(userOpenId: string, threadId: string): string {
     return this.store.getThreadBinding(this.botId, userOpenId, threadId)?.cwd ?? this.defaultCwd ?? process.cwd();
@@ -3257,6 +3273,7 @@ export class EventHandler {
         for await (const output of eventsReader.events()) {
           const newState = reduceStreamState(activeSession.state, output);
           activeSession.state = newState;
+          if (agentId) this.forgetMissingSession(output, card.userOpenId, card.threadId, agentId);
           if ((output.type === 'done' || output.type === 'system') && (output as any).continuationToken && agentId) {
             this.store.upsertContinuation(this.botId, card.userOpenId, card.threadId, agentId, (output as any).continuationToken);
           }

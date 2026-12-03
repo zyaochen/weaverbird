@@ -27,6 +27,14 @@ function describeMessage(message: string): RunErrorView {
   }
   const approval = APPROVAL_MESSAGES[message];
   if (approval) return { headline: `🛑 ${approval}` };
+  if (/No conversation found with session ID/.test(message)) {
+    return {
+      headline: '❌ 接不上之前的会话: claude 找不到它的记录',
+      detail: message,
+      collapsed: true,
+      hint: '已经清掉这个会话, 点「重试」会开一个新会话重跑这条消息 (之前的上下文带不过来)',
+    };
+  }
   const exited = /^child exited with code (-?\d+)(?:\n([\s\S]*))?$/.exec(message);
   if (exited) {
     const output = exited[2]?.trim();
