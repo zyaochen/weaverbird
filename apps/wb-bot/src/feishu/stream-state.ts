@@ -37,6 +37,8 @@ export type StreamState = {
   notices?: string[];
   /** 本轮进行中排队等待的消息数. */
   queuedCount?: number;
+  /** 排队提示卡: 带「停下当前, 先处理这条」按钮. */
+  followUpNotice?: boolean;
   /** 结束后在 cwd 里找到的产物 (artifacts.ts), 结束卡上给发送按钮. */
   artifacts?: Array<{ path: string; label: string }>;
   startedAt: number;
