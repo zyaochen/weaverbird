@@ -581,6 +581,8 @@ export class EventHandler {
   private readonly headlessScopes = new Set<string>();
   private staleRunSweepTimer: ReturnType<typeof setInterval> | null = null;
   private staleRunSweepInFlight = false;
+  /** Posting a card can take longer than the sweep interval; without this the next sweep posts it again. */
+  private requestSweepInFlight = false;
   private draining = false;
 
   constructor(
@@ -2496,6 +2498,18 @@ export class EventHandler {
     }
   }
 
+  private async sweepRequestsOnce(): Promise<void> {
+    if (this.requestSweepInFlight) return;
+    this.requestSweepInFlight = true;
+    try {
+      await this.sweepApprovalRequests();
+      await this.sweepAskRequests();
+      await this.sweepQuietRuns();
+    } finally {
+      this.requestSweepInFlight = false;
+    }
+  }
+
   /**
    * A run that shows no progress for a while gets a line on its card, and once a reminder in the
    * thread, so a long command is told apart from a stuck run. Runs waiting on an approval or on an
@@ -2518,9 +2532,10 @@ export class EventHandler {
       }
       if (!minutes || session.quietReminded || quietMs < this.quietNoticeMs * 3) continue;
       session.quietReminded = true;
+      const userOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
       await this.feishu.replyText(
         session.replyMessageId,
-        `⏳ ${session.agentId} 已经 ${minutes} 分钟没有新输出了。可能在跑耗时的命令, 也可能卡住了; 不想等就点运行卡上的停止。`,
+        `<at user_id="${userOpenId}"></at> ⏳ ${session.agentId} 已经 ${minutes} 分钟没有新输出了。可能在跑耗时的命令, 也可能卡住了; 不想等就点运行卡上的停止。`,
       ).catch((error: unknown) => logger.warn({ scopeKey: session.scopeKey, error }, 'quiet run reminder failed'));
     }
   }
@@ -2612,10 +2627,9 @@ export class EventHandler {
   }
 
   private async sweepStaleRuns(): Promise<void> {
-    if (!this.runnerConfig || this.draining || this.staleRunSweepInFlight) return;
-    await this.sweepApprovalRequests();
-    await this.sweepAskRequests();
-    await this.sweepQuietRuns();
+    if (!this.runnerConfig || this.draining) return;
+    await this.sweepRequestsOnce();
+    if (this.staleRunSweepInFlight) return;
     this.staleRunSweepInFlight = true;
     try {
       const botId = this.botId;
@@ -3213,6 +3227,8 @@ export class EventHandler {
       ...createInitialState(agentId ?? 'system', agent?.displayName ?? 'Weaverbird', agent?.displayName ?? 'Weaverbird'),
       startedAt,
       hasContext: continuedSession,
+      // What the run did before the restart is unknown: count quiet time from the restart, not from its start.
+      lastProgressAt: Date.now(),
     };
     const activeSession: ActiveSession = {
       scopeKey,

@@ -20,6 +20,7 @@ afterEach(() => {
 const OLD = '11111111-1111-4111-8111-111111111111';
 const TITLED = '22222222-2222-4222-8222-222222222222';
 const FRESH = '33333333-3333-4333-8333-333333333333';
+const BOT_RUN = '44444444-4444-4444-8444-444444444444';
 const CWD = '/work/my_repo.v2';
 
 function line(record: Record<string, unknown>): string {
@@ -49,7 +50,8 @@ function setup(): { root: string; env: NodeJS.ProcessEnv; now: number } {
     line({ type: 'custom-title', customTitle: 'Release checklist' }),
     'truncated {"type":\n',
   ].join(''), 60 * 60 * 1000);
-  write(FRESH, line({ type: 'user', message: { content: 'still typing here' } }), 10_000);
+  write(FRESH, line({ type: 'user', entrypoint: 'cli', message: { content: 'still typing here' } }), 10_000);
+  write(BOT_RUN, line({ type: 'user', entrypoint: 'sdk-cli', message: { content: 'a run from the bot' } }), 5_000);
   writeFileSync(join(dir, 'notes.jsonl'), line({ type: 'user', message: { content: 'not a session' } }));
   return { root, env, now };
 }
@@ -59,7 +61,7 @@ describe('local Claude Code sessions', () => {
     expect(claudeProjectDir('/Users/me/a_b.c', { CLAUDE_CONFIG_DIR: '/cfg' })).toBe('/cfg/projects/-Users-me-a-b-c');
   });
 
-  it('lists sessions newest first with their title or first prompt', () => {
+  it('lists terminal sessions newest first with their title or first prompt, leaving out claude -p runs', () => {
     const { env } = setup();
     expect(listLocalSessions(CWD, { env }).map(({ id, title }) => ({ id, title }))).toEqual([
       { id: FRESH, title: 'still typing here' },
@@ -67,6 +69,7 @@ describe('local Claude Code sessions', () => {
       { id: OLD, title: 'Fix the flaky login test' },
     ]);
     expect(listLocalSessions('/no/such/dir', { env })).toEqual([]);
+    expect(listLocalSessions(CWD, { env, includeHeadless: true })[0]).toMatchObject({ id: BOT_RUN, fromTerminal: false });
   });
 
   it('shows the resume command and warns about a session that may still be open', () => {
@@ -93,7 +96,11 @@ describe('local Claude Code sessions', () => {
 
       expect(adoptLocalSession(scope, CWD, FRESH, { env, nowMs: now })).toContain('电脑上可能还开着');
       expect(adoptLocalSession(scope, CWD, 'ffff', { env, nowMs: now })).toContain('没有以 ffff 开头');
-      expect(adoptLocalSession(scope, CWD, '', { env, nowMs: now })).toContain('有 3 个会话');
+      expect(adoptLocalSession(scope, CWD, '', { env, nowMs: now })).toContain('有 4 个会话');
+      expect(store.getThreadBinding('default', 'u1', 't1')?.cwd).toBe(CWD);
+      const botRun = adoptLocalSession(scope, CWD, BOT_RUN.slice(0, 8), { env, nowMs: now });
+      expect(botRun).toContain('已接上「a run from the bot」');
+      expect(botRun).not.toContain('电脑上可能还开着');
     } finally {
       store.close();
     }
@@ -115,12 +122,16 @@ describe('/adopt in a thread', () => {
     try {
       await handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: '/adopt' });
       expect(replies[0]!.card).toContain('Release checklist');
+      expect(replies[0]!.card).not.toContain(BOT_RUN);
+      // A /cwd between listing and pressing the button must not strand the session in another directory.
+      store.setCurrentCwd('default', 'u1', 't1', '/tmp');
 
       const refused = await handler.handleCardAction({ eventId: 'c1', userOpenId: 'u2', threadId: 'chat', messageId: 'card-1', action: ADOPT_SESSION_ACTION, requestId: TITLED });
       expect(refused).toMatchObject({ toast: { type: 'error' } });
       const response = await handler.handleCardAction({ eventId: 'c2', userOpenId: 'u1', threadId: 'chat', messageId: 'card-1', action: ADOPT_SESSION_ACTION, requestId: TITLED });
       expect(response).toMatchObject({ toast: { type: 'success' }, card: { type: 'raw' } });
       expect(store.getContinuation('default', 'u1', 't1', 'claude-code')).toBe(TITLED);
+      expect(store.getThreadBinding('default', 'u1', 't1')?.cwd).toBe(CWD);
 
       await handler.handleMessage({ eventId: 'e2', userOpenId: 'u1', threadId: 't1', messageId: 'm2', text: `/adopt ${OLD.slice(0, 6)}` });
       expect(replies.at(-1)!.card).toContain('已接上「Fix the flaky login test」');

@@ -97,7 +97,7 @@ The following are optional; without them only the listed feature is affected:
 
 ## What it does
 
-**Run a task.** Message the bot directly, or @ it in a group. The run card shows the latest reasoning, the last 3 tool calls, the phase and elapsed time; when the run ends it shows tokens and cost (if the agent reports them). In groups the reply goes into a thread rooted at your message; @ the bot again inside that thread to continue the same session. After 5 minutes without new output the card says how long the run has been quiet, and at 15 minutes the thread gets one reminder. The bot only tells you; it does not retry or stop the run, and time spent waiting for an approval or for your answer does not count.
+**Run a task.** Message the bot directly, or @ it in a group. The run card shows the latest reasoning, the last 3 tool calls, the phase and elapsed time; when the run ends it shows tokens and cost (if the agent reports them). In groups the reply goes into a thread rooted at your message; @ the bot again inside that thread to continue the same session. After 5 minutes without new output the card says how long the run has been quiet, and at 15 minutes the thread gets one reminder that @s you. The bot only tells you; it does not retry or stop the run, and time spent waiting for an approval or for your answer does not count.
 
 ![A teammate @s the bot in a group; the reply appears in that message's thread, and a second @ in the thread continues the same session](docs/images/group-thread.en.svg)
 
@@ -113,7 +113,7 @@ The following are optional; without them only the listed feature is affected:
 /switch 1
 ```
 
-**Pick up a session from your computer.** Halfway through a Claude Code session on your computer and heading out? Send `/adopt`: the bot lists the 8 most recent Claude Code sessions of the current working directory; press 接上 (continue) and your next message continues that session, while the current one is archived as `/new` does. The card also shows `claude --resume <id>` for this conversation's current session; run it in that directory when you are back at the computer to continue in the terminal. `/adopt <first characters of the session id>` does it in one step.
+**Pick up a session from your computer.** Halfway through a Claude Code session on your computer and heading out? Send `/adopt`: the bot lists the 8 most recent Claude Code sessions you started in a terminal in the current working directory (runs of the bot and of scripts using `claude -p` are left out); press 接上 (continue) and your next message continues that session, while the current one is archived as `/new` does. The card also shows `claude --resume <id>` for this conversation's current session; run it in that directory when you are back at the computer to continue in the terminal. `/adopt <first characters of the session id>` does it in one step.
 
 **Plan first, change later.** Send `/mode plan` in a conversation and the agent only reads code and proposes a plan there, without changing files; `/mode default` goes back. `/mode` can only be more careful than `WB_CLAUDE_CONSENT_LEVEL` in the config, never looser. It applies to `claude` and ACP agents, not to `codex`.
 
