@@ -1,6 +1,6 @@
 {
   "name": "@zyaochen/weaverbird",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Feishu (Lark) bot that runs Claude Code / Codex CLI on your own machine",
   "license": "MIT",
   "author": "Ziyao Chen",
