@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 const CACHE_MS = 10_000;
 const cache = new Map<string, { key: string; at: number }>();
@@ -19,13 +19,17 @@ export function cwdLockKey(cwd: string, now = Date.now()): string {
 }
 
 function resolveLockKey(cwd: string): string {
-  const result = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', timeout: 5_000 });
-  const top = result.status === 0 ? result.stdout.trim() : '';
-  const path = top || cwd;
+  let dir: string;
   try {
-    return realpathSync(path);
+    dir = realpathSync(cwd);
   } catch {
-    return path;
+    return cwd;
+  }
+  // Walk up to the nearest `.git` (a directory, or a file in worktrees and submodules) without
+  // spawning git: this runs before every run starts and must not block the event loop.
+  for (let at = dir; ; at = dirname(at)) {
+    if (existsSync(join(at, '.git'))) return at;
+    if (dirname(at) === at) return dir;
   }
 }
 

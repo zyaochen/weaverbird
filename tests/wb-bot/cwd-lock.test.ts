@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -81,6 +81,11 @@ describe('cwdLockKey', () => {
     const plain = join(root, 'plain');
     mkdirSync(plain);
     expect(cwdLockKey(plain)).toBe(plain);
+    // A worktree or submodule has a `.git` file, not a directory.
+    const worktree = join(root, 'worktree');
+    mkdirSync(join(worktree, 'src'), { recursive: true });
+    writeFileSync(join(worktree, '.git'), `gitdir: ${join(repo, '.git')}\n`);
+    expect(cwdLockKey(join(worktree, 'src'))).toBe(worktree);
   });
 
   it('is on unless WB_CWD_LOCK=off', () => {
