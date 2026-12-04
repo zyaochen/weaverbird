@@ -20,6 +20,7 @@ import { handleResume } from './resume.js';
 import { handleNewSession, handleSessions, handleSwitchSession } from './sessions.js';
 import { handleCron } from './cron.js';
 import { handleWorktree } from './worktree.js';
+import { handleFork, handleIdleCompact, handleRewind } from './branch.js';
 import { handleWbSync } from './wb-sync.js';
 import { handleWbAudit } from './wb-audit.js';
 import { handleWbApproval } from './wb-approval.js';
@@ -64,6 +65,7 @@ export type CommandContext = {
 const OWNER_ONLY_COMMANDS = new Set([
   '/status', '/stop-all', '/logs', '/health', '/tasks', '/queue-metrics', '/wb', '/list-bots',
   '/cwd', '/cwd-add', '/cwd-list', '/cwd-rm', '/worktree', '/mode', '/cron', '/model', '/effort',
+  '/idlecompact',
 ]);
 
 function summarizeCapabilities(caps: AgentCapabilities): string {
@@ -120,6 +122,10 @@ function renderHelp(ctx: CommandContext): string {
     '/new --carry [名字] — 同上, 新会话带着旧会话的交接摘要',
     '/sessions — 列出存档的会话 (/sessions rm <名字> 删除)',
     '/switch <名字或序号> — 切回存档的会话',
+    '/fork [名字] — 从这里分叉: 接下来在副本上聊, 原会话存档 (claude-code)',
+    '/rewind [N] — 去掉最近 N 条消息, 回到那之前接着聊; 不带 N 列出最近的消息 (claude-code)',
+    '/btw <问题> — 顺便问一句: 带着当前上下文只读回答, 不打断正在跑的任务, 也不记进会话 (claude-code)',
+    '/idlecompact [分钟|off] — 空闲这么久后自动压缩上下文 (claude-code)',
     '/adopt [all|会话 id] — 接上电脑上的 Claude Code 会话 (all: 所有目录), 也给出回电脑接着用的命令',
     '/cron add <时间> <内容> — 定时让 agent 做事 (/cron list · run · pause · resume · rm)',
     '/quote [N] [要求] — 把这个话题最近 N 条消息 (默认 20, 最多 50) 交给 agent, 按要求回答',
@@ -325,7 +331,9 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     const mode = binding?.consentLevel ? `\n模式: ${binding.consentLevel} (/mode)` : '';
     const model = binding?.model ? `\n模型: ${binding.model} (/model)` : '';
     const effort = binding?.effort ? `\neffort: ${binding.effort} (/effort)` : '';
-    return `agent: ${binding?.agentId ?? 'claude-code'}\ncwd: ${binding?.cwd ?? '-'}\n上下文: ${binding && ctx.store.getContinuation(ctx.botId, ctx.userOpenId, ctx.threadId, binding.agentId) ? '有' : '无'}${mode}${model}${effort}`;
+    const fork = binding?.forkAt ? `\n下一条消息: ${binding.forkAt === 'tip' ? '在分叉上继续 (/fork)' : '从回退点继续 (/rewind)'}` : '';
+    const idle = binding?.idleCompactMinutes ? `\n空闲压缩: ${binding.idleCompactMinutes} 分钟 (/idlecompact)` : '';
+    return `agent: ${binding?.agentId ?? 'claude-code'}\ncwd: ${binding?.cwd ?? '-'}\n上下文: ${binding && ctx.store.getContinuation(ctx.botId, ctx.userOpenId, ctx.threadId, binding.agentId) ? '有' : '无'}${mode}${model}${effort}${fork}${idle}`;
   }
   if (command === '/reset-context') {
     const binding = ctx.store.getThreadBinding(ctx.botId, ctx.userOpenId, ctx.threadId);
@@ -366,6 +374,9 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     return `已设置 cwd: ${result.path}`;
   }
   if (command === '/worktree') return handleWorktree(args, ctx);
+  if (command === '/fork') return handleFork(args, ctx);
+  if (command === '/rewind') return handleRewind(args, ctx);
+  if (command === '/idlecompact') return handleIdleCompact(args, ctx);
   if (command === '/stop') return '当前没有可停止的运行';
   if (command === '/follow') {
     if (!ctx.activeSessionsForThread || !ctx.setFollowFlag) {
@@ -380,5 +391,5 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   }
   // claude runs its own slash commands (/compact, /context, skills, .claude/commands) in print mode.
   if (isClaudeConversation(ctx)) return null;
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /adopt /cron /quote /summary /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /help`;
+  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /fork /rewind /btw /idlecompact /adopt /cron /quote /summary /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /help`;
 }
