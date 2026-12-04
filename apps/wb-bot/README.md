@@ -131,6 +131,7 @@ WB_CLAUDE_COMMAND=claude-w WB_CODEX_COMMAND=codex-w npm run wb-bot:dev
 - `/reset-context`
 - `/mode [plan|auto|default]` — 对 claude-code 和 ACP agent 生效（codex 不受影响）：`plan` 只出方案不动手，`auto` 直接读写文件和执行命令，`default` 回到 `WB_CLAUDE_CONSENT_LEVEL`。只影响当前对话，从下一条消息开始；只能比配置更严，不能放宽（配置是 `plan-only` 时 `/mode auto` 会被拒绝）。plan 模式下运行卡顶部会提示
 - `/new [名字]` — 把当前会话存档（有名字用名字，没有就用时间），开一个新会话；结束卡上的「新会话」按钮也是存档而不是丢弃
+- `/new --carry [名字]` — 带摘要换会话：先在当前会话里多跑一轮，让 agent 写交接摘要（需求和约定、做过的改动、没做完的事，限 1500 字），这一轮的运行卡就是摘要；这一轮正常结束后当前会话按 `/new` 存档，再以摘要（截到 8000 字）开一个新会话，第一轮只让 agent 回「已记住」，卡片上写明旧会话的存档名。摘要那一轮失败、被停止或 bot 要重启时不开新会话。对话里有任务在跑或在排队、当前会话还没有上下文时直接回绝
 - `/sessions` — 列出当前对话存档的会话（每个对话最多留 20 个，超出删最早的）；`/sessions rm <名字>` 删除
 - `/switch <名字或序号>` — 切回存档的会话，连同它的 agent 和工作目录；当前会话先存档。对话里有任务在跑时不能切。和 `/reset-context` 的区别：后者直接丢弃上下文
 - `/adopt [list|all|会话 id 前缀]` — 接续电脑上的 Claude Code 会话。不带参数（或 `list`）时列出当前工作目录下最近 8 个在终端里开的会话，当前目录没有时改列所有目录的；`/adopt all` 直接列所有目录的，每条标出所在目录。接上时对话的工作目录切到会话所在目录（受保护目录除外）。（会话文件里 `entrypoint` 以 `sdk-` 开头的是 `claude -p` 或 Agent SDK 跑的，比如 bot 自己和 ACP agent，不列；用 id 前缀仍可以接；从 `$CLAUDE_CONFIG_DIR` 或 `~/.claude` 的 `projects/<目录>/<会话 id>.jsonl` 读标题或第一句话），点「接上」后这个对话的 claude-code 续接 token 换成那个会话 id，当前会话按 `/new` 的方式存档，对话的工作目录切到会话所在目录；卡片上给出当前会话的 `claude --resume <id>`。2 分钟内写过的会话标出「电脑上可能还开着」。对话里有任务在跑时不能接

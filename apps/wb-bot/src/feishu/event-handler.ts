@@ -23,7 +23,7 @@ import { BindingStore, scheduledTaskThreadId, type InflightCard, type ScheduledT
 import type { TaskIndex } from '../binding/task-index.js';
 import { runCommand } from '../commands/router.js';
 import { resolveConsentLevel } from '../commands/mode.js';
-import { archiveCurrentSession } from '../commands/sessions.js';
+import { archiveCurrentSession, validateName } from '../commands/sessions.js';
 import { allocateSessionShortId, createInitialState, reduceStreamState, type StreamState } from './stream-state.js';
 import { CWD_WAIT_SKIP_ACTION, FOLLOW_UP_INTERRUPT_ACTION, RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, buttonRow, callbackButton, renderCard, renderContinuationCard } from './card-renderer.js';
 import { ARTIFACT_MAX_BYTES, artifactLabel, findArtifacts } from './artifacts.js';
@@ -471,6 +471,23 @@ function cwdWaitNotice(lockKey: string): string {
 
 const RESTART_HOLD_NOTICE = '⏳ bot 马上要重启, 这条已排队, 重启后自动处理';
 
+/** The turn /new --carry runs in the old session; its answer seeds the new one. */
+export const CARRY_SUMMARY_PROMPT = [
+  '我们要换一个新会话接着做, 新会话只能看到你现在写的这份交接摘要. 请把这个会话压缩成摘要, 分三部分, 用列表, 总共不超过 1500 字:',
+  '1. 我提过的需求、约定和偏好',
+  '2. 你做过的操作和改动 (文件路径、命令、提交、MR)',
+  '3. 没做完的事和下一步',
+  '只输出摘要本身, 不要再做别的操作.',
+].join('\n');
+
+const CARRY_SUMMARY_MAX_CHARS = 8_000;
+
+/** The first turn of the new session: hands it the summary. */
+export function carrySeedPrompt(summary: string): string {
+  const text = summary.trim().slice(0, CARRY_SUMMARY_MAX_CHARS);
+  return `这是上一个会话结束前写的交接摘要, 作为这个新会话的背景. 后面处理请求时参考它, 不用复述. 这一轮只回复「已记住」.\n\n${text}`;
+}
+
 /** A queued message older than this when the bot comes back is dropped instead of run. */
 const FOLLOW_UP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -672,6 +689,8 @@ export class EventHandler {
   private readonly runLocks = new Map<string, RunLock>();
   private readonly cwdLock = cwdLockEnabled();
   private readonly owners = ownersFromEnv();
+  /** Scopes whose running turn is a /new --carry summary: the message that asked for it, and the name for the new session. */
+  private readonly carryRequests = new Map<string, { messageId: string; name?: string }>();
 
   constructor(
     private readonly registry: AgentRegistry,
@@ -1096,6 +1115,12 @@ export class EventHandler {
         includeMeta: false,
         terminalState: 'done',
       }));
+      return;
+    }
+
+    const carryMatch = trimmedText.match(/^\/new\s+--carry(?:\s+([\s\S]+))?$/);
+    if (carryMatch) {
+      await this.handleCarry(event, carryMatch[1]?.trim());
       return;
     }
 
@@ -2394,6 +2419,8 @@ export class EventHandler {
     // 续卡发完再接排队消息, 保证话题里先看到完整答案再看到下一轮.
     void this.finishRunCard(session).finally(() => {
       setImmediate(() => {
+        // A /new --carry summary just ended: the new session starts before the queued messages.
+        this.continueCarry(session, userOpenId, threadId);
         // Own queue first; then the other conversations' messages that waited for this repo.
         // Each drain takes its lock before the next one checks, so they do not both start.
         const waiting = [session.scopeKey, ...[...this.followUps.keys()].filter((key) => key !== session.scopeKey)];
@@ -3000,6 +3027,84 @@ export class EventHandler {
     if (output.type !== 'error' || agentId !== 'claude-code' || !isMissingClaudeSession(output.message)) return;
     this.store.clearContinuation(this.botId, userOpenId, threadId, agentId);
     logger.warn({ userOpenId, threadId }, 'claude could not find the session to resume; continuation cleared');
+  }
+
+  /**
+   * /new --carry [名字]: like /new, but the new session starts with a summary of the old one. The
+   * old session writes the summary in one more turn (its run card shows it); when that turn ends,
+   * continueCarry archives the old session and hands the summary to a new one.
+   */
+  private async handleCarry(event: MessageEvent, name: string | undefined): Promise<void> {
+    if (name) {
+      const invalid = validateName(name);
+      if (invalid) {
+        await this.replySystemCard(event.messageId, invalid);
+        return;
+      }
+    }
+    if (this.draining || this.heldForRestart) {
+      await this.replySystemCard(event.messageId, 'bot 马上要重启, 重启后再发 /new --carry');
+      return;
+    }
+    const binding = this.store.getThreadBinding(this.botId, event.userOpenId, event.threadId);
+    const agent = (binding?.agentId ? this.registry.lookup(binding.agentId) : null) ?? await resolveDefaultAgent(this.registry);
+    if (!agent) {
+      await this.replySystemCard(event.messageId, '没有可用的 agent');
+      return;
+    }
+    const scopeKey = this.scopeKey(event.userOpenId, event.threadId, agent.id);
+    if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey) || this.followUps.has(scopeKey)) {
+      await this.replySystemCard(event.messageId, '这个对话还有任务在跑或在排队, 等它们结束再用 /new --carry');
+      return;
+    }
+    if (!this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id)) {
+      await this.replySystemCard(event.messageId, '当前会话还没有上下文, 不用带摘要, 直接 /new 就行');
+      return;
+    }
+    if (name && this.store.listSavedSessions(this.botId, event.userOpenId, event.threadId).some((saved) => saved.name === name)) {
+      await this.replySystemCard(event.messageId, `已经有叫「${name}」的会话, 换个名字`);
+      return;
+    }
+    this.carryRequests.set(scopeKey, { messageId: event.messageId, ...(name ? { name } : {}) });
+    try {
+      await this.startAgentRun({ ...event, text: CARRY_SUMMARY_PROMPT }, agent, this.threadCwd(event.userOpenId, event.threadId), scopeKey, false);
+    } catch (error) {
+      this.carryRequests.delete(scopeKey);
+      throw error;
+    }
+  }
+
+  /** After the summary turn of /new --carry: archive the old session and seed a new one with the summary. */
+  private continueCarry(session: ActiveSession, userOpenId: string, threadId: string): void {
+    const carry = this.carryRequests.get(session.scopeKey);
+    // The turn before the summary can end its card after /new --carry came in; only the summary turn counts.
+    if (!carry || carry.messageId !== session.sourceMessageId) return;
+    this.carryRequests.delete(session.scopeKey);
+    const { state } = session;
+    const summary = state.text.trim();
+    const agent = this.registry.lookup(session.agentId);
+    const finished = state.terminalState === 'done' && state.stopState === 'running' && summary.length > 0;
+    if (!finished || !agent || this.draining || this.heldForRestart) {
+      const why = this.draining || this.heldForRestart ? 'bot 要重启' : '摘要没有写完';
+      void this.feishu.replyText(session.replyMessageId, `${why}, 没有开新会话, 还在原来的会话里`)
+        .catch((error: unknown) => logger.warn({ scopeKey: session.scopeKey, error }, 'carry notice failed'));
+      return;
+    }
+    const archived = archiveCurrentSession({ store: this.store, botId: this.botId, userOpenId, threadId }, session.agentId);
+    if (carry.name) this.store.setSessionName(this.botId, userOpenId, threadId, carry.name);
+    const opened = carry.name ? `已开新会话「${carry.name}」` : '已开新会话';
+    const notice = archived ? `${opened}, 带着上面的摘要; 旧会话存为「${archived}」, /switch ${archived} 可以切回去` : `${opened}, 带着上面的摘要`;
+    const seed: MessageEvent = {
+      eventId: `carry:${session.replyMessageId}`,
+      userOpenId,
+      threadId,
+      messageId: session.replyMessageId,
+      text: carrySeedPrompt(summary),
+      notices: [notice],
+    };
+    this.startAgentRun(seed, agent, this.threadCwd(userOpenId, threadId), session.scopeKey, false).catch((error: unknown) => {
+      logger.error({ scopeKey: session.scopeKey, error }, 'starting the carried-over session failed');
+    });
   }
 
   /** The cwd the next run of the thread would use. */

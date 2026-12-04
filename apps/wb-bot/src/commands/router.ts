@@ -108,6 +108,7 @@ function renderHelp(ctx: CommandContext): string {
     '/reset-context',
     '/mode [plan|auto|default] — 这个对话里 agent 只出方案还是直接动手 (claude-code 和 ACP agent)',
     '/new [名字] — 存档当前会话, 开一个新的',
+    '/new --carry [名字] — 同上, 新会话带着旧会话的交接摘要',
     '/sessions — 列出存档的会话 (/sessions rm <名字> 删除)',
     '/switch <名字或序号> — 切回存档的会话',
     '/adopt [all|会话 id] — 接上电脑上的 Claude Code 会话 (all: 所有目录), 也给出回电脑接着用的命令',

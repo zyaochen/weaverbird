@@ -23,7 +23,7 @@ function uniqueName(base: string, taken: ReadonlySet<string>): string {
   }
 }
 
-function validateName(name: string): string | null {
+export function validateName(name: string): string | null {
   if (!name) return '会话名不能为空';
   if ([...name].length > NAME_MAX) return `会话名最长 ${NAME_MAX} 个字`;
   if (/^\d+$/.test(name)) return '会话名不能是纯数字 (数字留给 /switch 的序号)';
