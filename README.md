@@ -117,9 +117,28 @@ wb-bot service status --bot default
 
 **换个会话但不从头讲。** 会话聊得太长，想换个干净的又不想把背景再讲一遍，发 `/new --carry [名字]`：agent 先在旧会话里写一份交接摘要（你提过的需求和约定、它做过的改动、没做完的事），这一轮的卡片就是摘要本身；写完后旧会话存档，新会话拿这份摘要开头。摘要那一轮失败或被停止时，不开新会话，还留在原来的会话里。
 
+**分叉、回退和插一句。** 这三个命令只对 `claude` 有效，都不改动当前会话的记录文件，原来的会话随时能用 `/switch` 回去。
+
+```text
+/fork 换个思路
+/rewind
+/rewind 2
+/btw 刚才那个锁是在哪个文件里加的？
+```
+
+- `/fork [名字]`：下一条消息起在当前会话的一份副本上接着聊（`claude --fork-session`），原会话存档为「<原名或时间> (分叉前)」。
+- `/rewind` 列出最近 10 条你发过的消息，`/rewind 2` 表示从倒数第 2 条起都不要了，下一条消息从它之前接着聊（`--resume-session-at`），回退前的会话同样存档。回退的只是对话，agent 改过的文件不会撤销；压缩（`/compact`）之前的内容回不去。
+- `/btw <问题>`：带着当前上下文问一句，不进会话。它在会话的只读副本上回答，正在跑的任务不用停，也不用排队；答完这一问就丢掉，之后的对话不知道它问过。
+
+**空闲时压缩上下文。** `/idlecompact 30` 之后，这个对话里 `claude` 的任务结束、又空闲 30 分钟，bot 就替你发一次 `/compact`，不出卡片；`/idlecompact off` 关掉。只有主人能设。
+
 **接上电脑上的会话。** 在电脑上用 Claude Code 聊到一半，出门后发 `/adopt`：bot 列出当前工作目录下最近 8 个你在终端里开的 Claude Code 会话（bot 自己、ACP agent 和脚本跑的不列；当前目录没有时改列所有目录的），点「接上」，对话切到那个会话的目录，下一条消息就接着它聊，原来的会话像 `/new` 一样存档。卡片上也给出这个对话当前会话的 `claude --resume <id>`，回到电脑后在那个目录里运行，就能接着在终端里用。`/adopt all` 直接列所有目录的会话；知道会话 id 时，`/adopt <id 的前几位>` 一步接上。
 
 **先出方案再动手。** 在对话里发 `/mode plan`，之后这个对话里 agent 只读代码、出方案，不改文件；`/mode default` 恢复。`/mode` 只能比配置里的 `WB_CLAUDE_CONSENT_LEVEL` 更谨慎，不能放宽；对 `claude` 和 ACP agent 生效，`codex` 不受影响。
+
+**换模型和思考力度。** `/model sonnet` 只改这个对话用的模型，从下一条消息开始，上下文保留；`/model default` 回到配置里的模型。`claude` 认 `opus`、`sonnet`、`haiku` 或完整模型名，`codex` 写它认的模型名。`/effort high` 设置 `claude` 的思考力度（`low`、`medium`、`high`、`xhigh`、`max`）。两者只有主人能改，`/now` 里能看到当前值。
+
+**用 `claude` 自带的命令。** 在 `claude` 的对话里，bot 不认识的 `/` 命令原样交给 `claude`，所以 `/compact`、`/context`、skills 和 `.claude/commands` 里的自定义命令都能直接发。和 bot 的命令重名时写两个斜杠：`//help` 发给 `claude` 的是 `/help`。
 
 **换 agent 和目录。**
 
@@ -129,6 +148,8 @@ wb-bot service status --bot default
 ```
 
 `/cwd` 默认只允许 `~/projects`、`~/code`、`~/work`、`/tmp` 下的目录；别的目录先用 `/cwd-add <名字> <绝对路径>` 加进来。
+
+**一个对话一个 worktree。** 几个对话改同一个仓库时，默认会排队（见下面「两个对话不会同时改一个仓库」）。想让它们并行，在对话里发 `/worktree new`：bot 从当前 HEAD 开一个新分支（默认 `wb/<对话 id 后 8 位>`），在仓库旁边建 `<仓库名>.wb-worktrees/<分支>`，把这个对话的工作目录和 `claude` 会话一起搬过去。`/worktree list` 列出仓库的 worktree 并标出 bot 建的；`/worktree remove` 删掉这个对话的 worktree、搬回原目录，分支保留。有未提交的改动时 `remove` 会拒绝，确定不要了加 `--force`。只有主人能用，任务在跑时不能建或删。
 
 **定时让 agent 做事。** 在对话里登记一个时间和一段话，到点 bot 会在这个对话里发一条「⏰ 定时任务」消息，agent 的运行卡挂在下面。时间用 5 段 cron 表达式（分 时 日 月 星期），也认 `@hourly`、`@daily`、`@weekly`、`@monthly`，按 bot 所在电脑的时区算。
 
@@ -145,6 +166,15 @@ claude-code · /Users/me/code/my-repo · 每次接着这个任务自己的会话
 
 每个定时任务有自己的会话：登记时沿用当前对话的 agent、工作目录和 `/mode`，之后每次触发都接着它自己上一次的上下文，不会混进你在这个对话里聊的内容。在「⏰ 定时任务」那条消息下回复，就是接着这个任务的会话聊。`/cron run 1` 立刻跑一次，`/cron pause 1` / `/cron resume 1` 暂停和恢复，`/cron rm 1` 删除任务和它的会话。
 
+只跑一次的用 `/cron once`，时间写 `10m`、`2h`、`1d`、`HH:MM`（今天，已过就是明天）或 `YYYY-MM-DD HH:MM`。时间前面加 `--if '<命令>'`，每次到点先在任务目录里跑这条命令（最多 60 秒），退出码是 0 才让 agent 做，否则这次跳过，`/cron list` 里会记下来：
+
+```text
+/cron once 2h 看一下发布有没有报错
+/cron add --if 'test -s /tmp/new-alerts' */30 * * * * 看看新告警
+```
+
+agent 也能在任务里自己登记：主人发起的 `claude` 任务会被告知 `wb-bot cron add|once|list|remove` 这个命令，用户说「明早 9 点提醒我看结果」这类话时，它登记的任务挂在这个对话下，bot 在对话里回一条「agent 建了定时任务 #…」。
+
 **接别的 agent。** 支持 [ACP（Agent Client Protocol）](https://agentclientprotocol.com) 的 agent 都能接进来，比如 Claude Code 的 ACP 版 `claude-agent-acp`、Gemini CLI、OpenCode。装好 agent 后在配置文件里登记，格式是 `id=命令 参数`，多个用分号隔开：
 
 ```bash
@@ -156,11 +186,22 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 
 **发图片、文件和聊天记录。** 图片、文件、音视频、富文本和合并转发都会解析，附件下载到本机后交给 agent。引用一条消息再提问，被引用的内容会放在问题前面。消息里 @ 了别人时，agent 会拿到这个人的名字和 open_id。
 
+**语音转成文字。** 配置了 `WB_ASR_BASE_URL`（任何 OpenAI 兼容的 `/audio/transcriptions` 接口）后，语音消息先转写，agent 拿到音频文件路径和一行 `[语音转写] …`。转写失败时任务照常开始，提示里写 `[语音转写失败: …]`，运行卡上也会说明。没配置时语音只作为音频文件交给 agent。
+
+**把话题里的讨论交给 agent。** `/quote [N] [要求]` 把这个话题最近 N 条消息（默认 20，最多 50；不在话题里时取整个会话的）拼在要求前面交给 agent；`/summary [要求]` 取最近 50 条，让 agent 总结结论、分歧和待办。
+
+```text
+/quote 30 按这些讨论改一版方案
+/summary
+```
+
 **停下来，或打断。** 卡片上点「停止」，或发 `/stop`。运行中再发的消息会排队，本轮结束后合并成下一轮；排队的消息存在本地数据库里，bot 中途重启也不会丢，重启后接着处理（排了超过一天的不再处理）。想让它别做完当前这轮、先处理新消息，在排队提示卡上点「停下当前, 先处理这条」；点「全部停止」则连排队的消息一起丢掉。
 
 **两个对话不会同时改一个仓库。** 一个对话的任务正在某个 git 仓库里跑（不在 git 里时按目录算），另一个对话发来的消息也要在这个仓库里跑，就先排队，提示卡写明在等谁，前一个结束后自动开始；不想等就点「不等了, 直接跑」。`/mode plan` 的对话只读不写，不排这个队；同一个对话里同时跑的几个 agent 也不互相等。设 `WB_CWD_LOCK=off` 关掉这条规则。
 
 **拿回产物。** 本轮在工作目录里新建或改过的文件（单个不超过 20MB，最多 3 个）会列在结束卡上，一行一个。点文件右边的「发送」才上传，不会自动外发。
+
+**任务进行中发消息。** 主人发起的 `claude` 任务会被告知 `wb-bot send` 这个命令：任务做到一半，agent 可以运行 `wb-bot send "测试过了，开始改文档"` 或 `wb-bot send --file /abs/path/chart.png`，消息和文件发在启动这一轮的那条消息下面。这个命令只在 bot 启动的任务里能用，只能发到这个任务所在的对话，每轮最多 30 条。
 
 **审批高风险操作。** agent 准备往 main 分支推代码、改或读环境变量、升级外部依赖、删除工作目录外的文件时，飞书里会弹出审批卡，批准才继续，拒绝就终止这一轮。没人处理的话，这四类操作分别在 10、30、60、10 分钟后按拒绝处理。
 
@@ -171,6 +212,8 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 **回答 agent 的提问。** `claude` 想先问清楚再做时（它的 AskUserQuestion 工具），运行卡下面会弹出提问卡：只有一个单选题时每个选项是一个按钮，否则是下拉框加一个「其他」输入框。点选项、提交表单，或者直接在话题里回复一句话都算回答，答完 `claude` 接着这一轮做。30 分钟没人回答，它会把问题写进回复然后结束这一轮。
 
 **在云文档评论里提问。** 在 doc / docx / sheet 的评论里 @ 机器人，答案回在同一个评论线程。
+
+**升级。** 用 `npm i -g` 装的 bot，运行 `wb-bot upgrade` 查 npm 上的最新版本，确认后安装，再等正在跑的任务都结束后重启服务；`--check` 只查不装，`--yes` 不再询问。在飞书里，主人发 `/upgrade` 看当前版本和最新版本，`/upgrade now` 直接装并在空闲时重启。bot 每天查一次新版本，有新版时私聊每位主人一次，`/status` 和 `wb-bot doctor` 里也会写；`WB_UPDATE_CHECK=0` 关掉。
 
 常用命令：
 
@@ -188,8 +231,17 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `/new --carry [名字]` | 同上，新会话带着旧会话的交接摘要 |
 | `/sessions` | 列出存档的会话，`/sessions rm <名字>` 删除 |
 | `/switch <名字或序号>` | 切回存档的会话 |
+| `/fork [名字]` | 在当前会话的副本上接着聊，原会话存档（`claude`） |
+| `/rewind [N]` | 去掉最近 N 条消息，从那之前接着聊；不带 N 列出最近的消息（`claude`） |
+| `/btw <问题>` | 带着上下文只读地问一句，不打断正在跑的任务，也不进会话（`claude`） |
+| `/idlecompact [分钟\|off]` | 空闲这么久后自动 `/compact`（`claude`） |
+| `/model [名字\|default]` | 这个对话用的模型（`claude` 和 `codex`） |
+| `/effort [级别\|default]` | 这个对话 `claude` 的思考力度 |
+| `/worktree [new\|list\|remove]` | 这个对话用自己的 git worktree 和分支 |
+| `/quote [N] [要求]` / `/summary` | 把话题最近的消息交给 agent / 让它总结 |
+| `/upgrade [now]` | 查看或安装新版本 |
 | `/adopt [all\|会话 id]` | 接上电脑上的 Claude Code 会话（`all` 列所有目录的），也给出回电脑接着用的命令 |
-| `/cron add <时间> <内容>` | 登记定时任务；`/cron list`、`run`、`pause`、`resume`、`rm <编号>` 管理 |
+| `/cron add <时间> <内容>` | 登记定时任务；`/cron once` 只跑一次，`--if '<命令>'` 先检查；`/cron list`、`run`、`pause`、`resume`、`rm <编号>` 管理 |
 | `/status` | 正在跑的任务 |
 | `/tasks [N]` | 最近的任务记录 |
 | `/health` | 长连接、数据库等状态 |
@@ -211,6 +263,9 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `WB_CLAUDE_CONSENT_LEVEL` | `auto` | `claude` 的权限模式，见[限制](#限制) |
 | `WB_GROUP_REPLY_IN_THREAD` | 开 | 设为 `0` 时，普通群消息改为引用回复 |
 | `WB_DATA_DIR` | `~/.weaverbird` | 数据库、日志、附件缓存的位置 |
+| `WB_ASR_BASE_URL` | 无（不转写） | 语音转写接口的地址，OpenAI 兼容，比如 `https://api.openai.com/v1` |
+| `WB_ASR_API_KEY` / `WB_ASR_MODEL` / `WB_ASR_LANGUAGE` | 无 / `whisper-1` / 无 | 转写接口的密钥、模型和语言 |
+| `WB_UPDATE_CHECK` | 开 | 设为 `0` 时不查新版本 |
 
 ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础变量，加上 `ANTHROPIC_*`、`OPENAI_*`、`GEMINI_API_KEY`、`GOOGLE_*` 等常见的模型凭证，再加 `WB_ACP_ENV` 里列的名字。`WB_`、`LARK_`、`FEISHU_` 开头的变量写进 `WB_ACP_ENV` 也不会传。
 
@@ -229,7 +284,10 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 - **ACP agent 的审批靠它自己来问。** bot 只有在 agent 发来权限请求时才能拦，所以每一轮开始时会把 agent 切到它的「先问再做」模式（模式 id 是 `default`、`ask` 或 `manual` 的那个），请求再交给审批卡同一套规则判断。没有这种模式、或者自己不发权限请求的 agent，审批卡拦不住它。bot 不向 ACP agent 提供文件读写、终端和 MCP 服务，agent 用自己的工具；图片附件只把本地路径写进消息。实测过 `claude-agent-acp`（续接、`/mode plan`、审批拒绝和放行）；Gemini CLI、OpenCode 只按协议对接，没有实机跑过。`codex-acp` 0.16 在我的电脑上读不了 `~/.codex` 的配置，没跑起来。卡片页脚的费用是 agent 自己报的（只显示美元），通过网关换了模型时可能不准。
 - **提问卡只对 `claude` 有效。** `codex` 没有这类提问工具；ACP agent 的提问不会弹卡。只有发起这一轮的人能回答；直接回复文字时，同一句话会作为每个问题的答案。
 - **`/adopt` 接上后，对话的工作目录跟着换。** Claude Code 按目录找会话，所以接上别的目录的会话时，这个对话的 `/cwd` 会切到那个目录，`/etc`、`~/.ssh` 这类受保护的目录除外。接上之后两边是同一个会话，不要同时在电脑和飞书里用；会话刚写过（2 分钟内）时卡片上会提醒它可能还开着。
-- **定时任务只在 bot 运行时触发。** 电脑休眠或 bot 停着时错过的时间点不补跑；上一次还没跑完时，这一次跳过，`/cron list` 里记为「上一轮没跑完, 跳过」。每人最多 20 个任务，内容不超过 2000 字，不能以 `/` 开头。设了 `WB_ALLOWED_OPEN_IDS` 后，登记人不在名单里的任务会被停用。
+- **定时任务只在 bot 运行时触发。** 电脑休眠或 bot 停着时错过的时间点不补跑；上一次还没跑完时，这一次跳过，`/cron list` 里记为「上一轮没跑完, 跳过」。每人最多 20 个任务，内容不超过 2000 字，不能以 `/` 开头。设了 `WB_ALLOWED_OPEN_IDS` 后，登记人不在名单里的任务会被停用。一次性任务是例外：bot 停着时错过的，启动后补跑一次。`--if` 的命令用 `/bin/sh -c` 跑，超时后整组进程会被杀掉，个别情况下 shell 本身会多跑完几行；超时一律按「不满足」处理。
+- **分叉、回退、`/btw` 和空闲压缩都只对 `claude` 有效。** `/rewind` 读的是本机 `~/.claude/projects` 里的会话文件，找不到就不能回退。`/btw` 的回答和空闲压缩的计时都不跨 bot 重启：重启时还没答完的 `/btw` 卡片不会恢复，还没到点的压缩不再执行。
+- **语音转写和 `/quote` 只用模拟接口测过。** 转写按 OpenAI 的 `/audio/transcriptions` 格式请求，别的服务格式不同就会失败（任务照常跑，只是没有文字）。`/quote` 在群里读消息要给应用开「获取群组中所有消息」权限；机器人自己的运行卡在拼出来的记录里可能只显示成 `[interactive card]`。
+- **`wb-bot upgrade` 只管 npm 全局安装。** 从源码运行时它会拒绝并给出更新方法。真实的 `npm i -g` 加服务重启只在单元测试里用替身跑过。
 - **bot 在哪台电脑上跑，agent 就在哪台电脑上干活。** 电脑休眠或断网时机器人不响应；网络恢复后会自动重连。
 - **后台服务只支持 macOS 和 Linux。** `wb-bot service install` 生成 launchd 或 systemd 用户服务，登录后启动；Linux 上想在没登录时也运行，要执行 `loginctl enable-linger $USER`。在 Windows 上要自己用别的工具守护。
 - **旧卡片上的按钮保留 7 天。** 超过之后点按钮会提示失效，需要重新发消息。
