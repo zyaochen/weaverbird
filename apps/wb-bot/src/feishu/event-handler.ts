@@ -72,6 +72,8 @@ import { MediaCache, type ResourceDownloadType } from './media-cache.js';
 import { cwdLockEnabled, cwdLockKey } from './cwd-lock.js';
 import { GUEST_REFUSAL, guestPrompt, ownersFromEnv } from '../security/sender-allowlist.js';
 import { buildAgentInput } from './inbound-context.js';
+import { asrConfigFromEnv, transcribeAudio } from './asr.js';
+import { parseTopicQuote, renderTopicQuote, type HistoryMessage, type TopicQuoteRequest } from './topic-history.js';
 import { AckReactions } from './reaction.js';
 import { mergeMessageEvents } from './pending-queue.js';
 import {
@@ -366,6 +368,12 @@ async function resolveDefaultAgent(registry: AgentRegistry): Promise<AgentAdapte
   return null;
 }
 
+/** Voice transcription for buildAgentInput, when `WB_ASR_BASE_URL` is set. */
+function transcriber(): { transcribe?: (path: string) => Promise<string> } {
+  const config = asrConfigFromEnv();
+  return config ? { transcribe: (path) => transcribeAudio(path, config) } : {};
+}
+
 export type MessageEvent = {
   eventId: string;
   userOpenId: string;
@@ -374,6 +382,8 @@ export type MessageEvent = {
   text: string;
   chatId?: string;
   rootId?: string;
+  /** 飞书 thread_id (消息在话题里时有), 与 scope 用的 threadId 不同; /quote 据此拉话题消息. */
+  larkThreadId?: string;
   /** 飞书 chat_type (p2p / group / topic); 群级命令据此判断. */
   chatType?: string;
   /** 消息里的图片 / 文件 / 音视频 (message-parser.ts 解析), 进 agent 前下载到本地. */
@@ -425,6 +435,8 @@ export type FeishuClient = {
   sendLocalFile?(replyToMessageId: string, path: string): Promise<void>;
   /** 往会话里发一条文字消息, 返回 message_id; 群里的回复挂进它的话题. 定时任务用. */
   postMessage?(chatId: string, text: string, chatType: string | null): Promise<string>;
+  /** 话题 (给了 threadId) 或会话最近的至多 limit 条消息, 新的在前 (`im.v1.message.list`). /quote 用. */
+  listThreadMessages?(container: { threadId?: string; chatId?: string }, limit: number): Promise<HistoryMessage[]>;
 };
 
 type RunCardOrigin = { sourceMessageId: string; userOpenId: string; threadId: string; agentId: string; cwd: string };
@@ -1173,6 +1185,13 @@ export class EventHandler {
     // `//help`: the agent's own /help, not weaverbird's.
     const slashPassthrough = !agentMatch && trimmedText.startsWith('//');
     if (slashPassthrough) promptText = trimmedText.slice(1);
+    // `/quote` / `/summary`: weaverbird commands that start a run with the topic's recent messages.
+    const topicQuote = agentMatch || slashPassthrough ? null : parseTopicQuote(trimmedText);
+    if (topicQuote) {
+      const quoted = await this.topicQuotePrompt(event, topicQuote);
+      if (quoted === null) return;
+      promptText = quoted;
+    }
     if (agentMatch) {
       const requestedAgentId = agentMatch[1]!;
       const promptBody = agentMatch[2]!;
@@ -1202,7 +1221,7 @@ export class EventHandler {
 
     // Route through command router (Batch-W2-E commands: /status, /stop-all, /logs, etc.)
     // Skip router if /agent was matched (it starts with /, but it's weaverbird syntax, not a router command)
-    if (!agentOverride && !slashPassthrough) {
+    if (!agentOverride && !slashPassthrough && !topicQuote) {
       const commandResult = await runCommand(event.text, {
         userOpenId: event.userOpenId,
         threadId: event.threadId,
@@ -1257,7 +1276,7 @@ export class EventHandler {
     const scopeKey = this.scopeKey(event.userOpenId, event.threadId, agent.id);
 
     // The run is waiting on a question it asked: a plain reply answers it instead of queueing.
-    const asking = agentOverride ? undefined : this.questionWaitingOn(scopeKey);
+    const asking = agentOverride || topicQuote ? undefined : this.questionWaitingOn(scopeKey);
     if (asking) {
       await this.answerQuestion(asking, answersFromText(asking, promptText), event.userOpenId);
       return;
@@ -1297,6 +1316,7 @@ export class EventHandler {
         botOpenId: '',
         fetchMessage: this.feishu.fetchMessage?.bind(this.feishu),
         media: this.resolveMediaCache(),
+        ...transcriber(),
       });
       promptText = input.text;
       inputExtras = { images: input.images, attachments: input.attachments, notices: input.notices };
@@ -1396,6 +1416,37 @@ export class EventHandler {
     // Use promptText (may be overridden by /agent) via modified event
     const effectiveEvent: MessageEvent = { ...event, ...inputExtras, text: promptText };
     await this.startAgentRun(effectiveEvent, agent, cwd, scopeKey, agentOverride !== null, forcedRunId);
+  }
+
+  /**
+   * The prompt for /quote and /summary: the topic's recent messages (this message and the ones
+   * merged into it left out) and the instruction. Replies with the reason and returns null when
+   * the messages cannot be read.
+   */
+  private async topicQuotePrompt(event: MessageEvent, request: TopicQuoteRequest): Promise<string | null> {
+    const container = event.larkThreadId ? { threadId: event.larkThreadId } : event.chatId ? { chatId: event.chatId } : null;
+    if (!this.feishu.listThreadMessages || !container) {
+      await this.replySystemCard(event.messageId, '⚠️ 这里读不到会话里的消息, /quote 和 /summary 用不了');
+      return null;
+    }
+    const own = new Set([event.messageId, ...(event.mergedMessageIds ?? [])]);
+    let messages: HistoryMessage[];
+    try {
+      messages = (await this.feishu.listThreadMessages(container, request.count + own.size))
+        .filter((message) => !own.has(message.messageId))
+        .slice(0, request.count)
+        .reverse();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      logger.warn({ messageId: event.messageId, container, reason }, 'topic history read failed');
+      await this.replySystemCard(event.messageId, `❌ 读取最近的消息失败: ${reason}`);
+      return null;
+    }
+    if (messages.length === 0) {
+      await this.replySystemCard(event.messageId, '这里还没有可以引用的消息');
+      return null;
+    }
+    return renderTopicQuote(messages, request.instruction, Boolean(event.larkThreadId));
   }
 
   /** A run of the task's scope is going, starting, or has queued messages. */
