@@ -1,4 +1,4 @@
-export type CliCommand = 'init' | 'doctor' | 'service';
+export type CliCommand = 'init' | 'doctor' | 'service' | 'send';
 export type ServiceAction = 'install' | 'uninstall' | 'status' | 'restart';
 
 export type CliArgs = {
@@ -12,9 +12,11 @@ export type CliArgs = {
   now?: boolean;
   /** service restart: how long to wait for the runs, in minutes. */
   timeoutMinutes?: number;
+  /** send: everything after `send`, as given. */
+  sendArgs?: string[];
 };
 
-const COMMANDS: readonly string[] = ['init', 'doctor', 'service'];
+const COMMANDS: readonly string[] = ['init', 'doctor', 'service', 'send'];
 const SERVICE_ACTIONS: readonly string[] = ['install', 'uninstall', 'status', 'restart'];
 
 export const USAGE = [
@@ -26,11 +28,14 @@ export const USAGE = [
   '                                          装成开机自启的后台服务 (macOS launchd / Linux systemd --user)',
   '  wb-bot service restart [--bot <botId>] [--timeout <分钟>] [--now]',
   '                                          等在跑的任务都结束再重启 (默认最多等 30 分钟); --now 立即重启, 会停掉在跑的任务',
+  '  wb-bot send [文字] [--file <路径>]...     任务进行中往发起它的飞书对话发一条消息、图片或文件 (agent 在任务里用)',
 ].join('\n');
 
 export function parseArgs(argv: string[]): CliArgs {
   const out: CliArgs = {};
   if (argv[0] && COMMANDS.includes(argv[0])) out.command = argv[0] as CliCommand;
+  // The message may itself contain --help or --bot; it is not ours to parse.
+  if (out.command === 'send') return { command: 'send', sendArgs: argv.slice(1) };
   let start = out.command ? 1 : 0;
   if (out.command === 'service') {
     const action = argv[1];

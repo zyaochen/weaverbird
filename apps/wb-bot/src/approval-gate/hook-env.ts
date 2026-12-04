@@ -21,6 +21,8 @@ export function buildApprovalHookEnv(
     ...baseEnv,
     WB_DATA_DIR: options.dataDir,
     WB_APPROVAL_RUN_ID: options.runId,
+    // `wb-bot send` finds its run by this.
+    WB_RUN_ID: options.runId,
     WB_APPROVAL_BOT_ID: options.botId,
     WB_APPROVAL_SESSION_ID: options.sessionId,
     WB_APPROVAL_USER_OPEN_ID: options.userOpenId,
