@@ -113,6 +113,8 @@ The following are optional; without them only the listed feature is affected:
 /switch 1
 ```
 
+**Start a new session without retelling the story.** When a session has grown long and you want a clean one without explaining the background again, send `/new --carry [name]`: the agent first writes a handover summary in the old session (the requests and conventions you gave, the changes it made, what is left to do), and that turn's card is the summary; then the old session is archived and the new one starts from the summary. If the summary turn fails or is stopped, no new session is opened and you stay in the old one.
+
 **Pick up a session from your computer.** Halfway through a Claude Code session on your computer and heading out? Send `/adopt`: the bot lists the 8 most recent Claude Code sessions you started in a terminal in the current working directory (runs of the bot, ACP agents and scripts are left out; if the directory has none, it lists every directory's); press 接上 (continue) and the conversation moves to that session's directory and your next message continues it, while the current one is archived as `/new` does. The card also shows `claude --resume <id>` for this conversation's current session; run it in that directory when you are back at the computer to continue in the terminal. `/adopt all` lists every directory's sessions, and `/adopt <first characters of the session id>` adopts one in one step.
 
 **Plan first, change later.** Send `/mode plan` in a conversation and the agent only reads code and proposes a plan there, without changing files; `/mode default` goes back. `/mode` can only be more careful than `WB_CLAUDE_CONSENT_LEVEL` in the config, never looser. It applies to `claude` and ACP agents, not to `codex`.
@@ -183,6 +185,7 @@ Common commands:
 | `/reset-context` | clear this session's context (without archiving it) |
 | `/mode [plan\|auto\|default]` | in this conversation, should the agent only plan or also make changes (`claude` and ACP agents) |
 | `/new [name]` | archive the current session and start a new one |
+| `/new --carry [name]` | the same, and the new session starts from a summary of the old one |
 | `/sessions` | list archived sessions; `/sessions rm <name>` deletes one |
 | `/switch <name or number>` | go back to an archived session |
 | `/adopt [all\|session id]` | continue a Claude Code session from your computer (`all`: from any directory), and get the command to go back to it there |

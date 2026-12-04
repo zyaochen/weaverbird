@@ -115,6 +115,8 @@ wb-bot service status --bot default
 /switch 1
 ```
 
+**换个会话但不从头讲。** 会话聊得太长，想换个干净的又不想把背景再讲一遍，发 `/new --carry [名字]`：agent 先在旧会话里写一份交接摘要（你提过的需求和约定、它做过的改动、没做完的事），这一轮的卡片就是摘要本身；写完后旧会话存档，新会话拿这份摘要开头。摘要那一轮失败或被停止时，不开新会话，还留在原来的会话里。
+
 **接上电脑上的会话。** 在电脑上用 Claude Code 聊到一半，出门后发 `/adopt`：bot 列出当前工作目录下最近 8 个你在终端里开的 Claude Code 会话（bot 自己、ACP agent 和脚本跑的不列；当前目录没有时改列所有目录的），点「接上」，对话切到那个会话的目录，下一条消息就接着它聊，原来的会话像 `/new` 一样存档。卡片上也给出这个对话当前会话的 `claude --resume <id>`，回到电脑后在那个目录里运行，就能接着在终端里用。`/adopt all` 直接列所有目录的会话；知道会话 id 时，`/adopt <id 的前几位>` 一步接上。
 
 **先出方案再动手。** 在对话里发 `/mode plan`，之后这个对话里 agent 只读代码、出方案，不改文件；`/mode default` 恢复。`/mode` 只能比配置里的 `WB_CLAUDE_CONSENT_LEVEL` 更谨慎，不能放宽；对 `claude` 和 ACP agent 生效，`codex` 不受影响。
@@ -183,6 +185,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `/reset-context` | 清掉当前会话的上下文（不存档） |
 | `/mode [plan\|auto\|default]` | 这个对话里 agent 只出方案还是直接动手（`claude` 和 ACP agent） |
 | `/new [名字]` | 存档当前会话，开一个新的 |
+| `/new --carry [名字]` | 同上，新会话带着旧会话的交接摘要 |
 | `/sessions` | 列出存档的会话，`/sessions rm <名字>` 删除 |
 | `/switch <名字或序号>` | 切回存档的会话 |
 | `/adopt [all\|会话 id]` | 接上电脑上的 Claude Code 会话（`all` 列所有目录的），也给出回电脑接着用的命令 |
