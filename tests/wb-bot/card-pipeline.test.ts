@@ -118,4 +118,72 @@ describe('card pipeline', () => {
     expect(calls).toEqual([{ v: 1 }, { v: 'done' }]);
     vi.useRealTimers();
   });
+  it('retries a network error so the last patch still lands', async () => {
+    vi.useFakeTimers();
+    const calls: Array<Record<string, unknown>> = [];
+    const pipeline = new CardPipeline(async (card) => {
+      calls.push(card);
+      if (calls.length <= 2) throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    }, 800);
+    await pipeline.force({ v: 'done' });
+    await vi.advanceTimersByTimeAsync(800 + 1600);
+    expect(calls).toEqual([{ v: 'done' }, { v: 'done' }, { v: 'done' }]);
+    vi.useRealTimers();
+  });
+
+  it('retries a Feishu 5xx but not a 4xx', async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const pipeline = new CardPipeline(async () => {
+      attempts += 1;
+      if (attempts === 1) throw Object.assign(new Error('Request failed with status code 502'), { response: { status: 502 } });
+    }, 800);
+    await pipeline.force({ v: 1 });
+    await vi.advanceTimersByTimeAsync(800);
+    expect(attempts).toBe(2);
+    const rejected = new CardPipeline(async () => {
+      throw Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: 230001 } } });
+    }, 800);
+    await expect(rejected.force({ v: 1 })).rejects.toThrow('400');
+    vi.useRealTimers();
+  });
+
+  it('gives up on a network that stays down, without an unhandled rejection', async () => {
+    vi.useFakeTimers();
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    let attempts = 0;
+    const pipeline = new CardPipeline(async () => {
+      attempts += 1;
+      throw Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
+    }, 800);
+    try {
+      await pipeline.force({ v: 1 });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(attempts).toBe(11);
+      vi.useRealTimers();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a newer payload when the in-flight patch fails', async () => {
+    vi.useFakeTimers();
+    const calls: Array<Record<string, unknown>> = [];
+    let failFirst!: (error: Error) => void;
+    const pipeline = new CardPipeline(async (card) => {
+      calls.push(card);
+      if (calls.length === 1) await new Promise<void>((_resolve, reject) => { failFirst = reject; });
+    }, 800);
+    const first = pipeline.force({ v: 'tool' });
+    await pipeline.force({ v: 'done' });
+    failFirst(new Error('230020 rate limited'));
+    await first;
+    await vi.advanceTimersByTimeAsync(800);
+    expect(calls).toEqual([{ v: 'tool' }, { v: 'done' }]);
+    vi.useRealTimers();
+  });
 });

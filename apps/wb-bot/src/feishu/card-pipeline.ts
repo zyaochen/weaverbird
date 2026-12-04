@@ -12,19 +12,25 @@ type CardPipelineOptions = {
 
 const defaultLogger = pino({ level: process.env['LOG_LEVEL'] ?? 'info', serializers: errorSerializers }, logSink);
 
-function extractPatchErrorDetails(error: unknown): { message: string; code?: number; detail: string } {
+type PatchErrorDetails = { message: string; code?: number; detail: string; status?: number; errno?: string };
+
+function extractPatchErrorDetails(error: unknown): PatchErrorDetails {
   const message = error instanceof Error ? error.message : String(error);
-  const response = typeof error === 'object' && error !== null && 'response' in error
-    ? (error as { response?: { data?: { code?: number; msg?: string } } }).response
+  const record = typeof error === 'object' && error !== null
+    ? error as { code?: unknown; response?: { status?: number; data?: { code?: number; msg?: string } } }
     : undefined;
+  const response = record?.response;
   return {
     message,
     code: response?.data?.code,
     detail: response?.data?.msg ?? '',
+    ...(typeof response?.status === 'number' ? { status: response.status } : {}),
+    ...(typeof record?.code === 'string' ? { errno: record.code } : {}),
   };
 }
 
-function isRetryablePatchError(details: { message: string; code?: number; detail: string }): boolean {
+/** Feishu is busy with this card (rate limit, a card action holding the lock): wait it out. */
+function isBusyPatchError(details: PatchErrorDetails): boolean {
   return details.message.includes('230020')
     || details.message.includes('230099')
     || details.message.includes('card action is lock')
@@ -34,6 +40,21 @@ function isRetryablePatchError(details: { message: string; code?: number; detail
     || details.detail.includes('card action is lock');
 }
 
+const NETWORK_ERRNOS = new Set(['ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EPIPE', 'ERR_NETWORK']);
+
+/**
+ * The request did not get through (network blip, Feishu 5xx). Retried for about 30 s only: an
+ * unretried failure on the last patch leaves the card at "running" for good, but while the
+ * network is down for minutes the run should not keep a timer spinning.
+ */
+function isTransientPatchError(details: PatchErrorDetails): boolean {
+  return (details.errno !== undefined && NETWORK_ERRNOS.has(details.errno))
+    || (details.status !== undefined && details.status >= 500)
+    || /socket hang up|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND)\b/i.test(details.message);
+}
+
+const MAX_TRANSIENT_RETRIES = 10;
+
 export class CardPipeline {
   private pending: Record<string, unknown> | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -42,6 +63,7 @@ export class CardPipeline {
   private readonly logger: Logger;
   private readonly label: string;
   private isPatching = false;
+  private transientFailures = 0;
 
   constructor(private readonly patch: PatchHandler, minIntervalOrOptions: number | CardPipelineOptions = 800) {
     const options = typeof minIntervalOrOptions === 'number'
@@ -68,7 +90,7 @@ export class CardPipeline {
     this.logger.debug({ label: this.label, delayMs: this.minIntervalMs }, 'scheduled card patch flush');
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.drain('flush-timer');
+      this.drain('flush-timer').catch(() => undefined);
     }, this.minIntervalMs);
   }
 
@@ -99,21 +121,26 @@ export class CardPipeline {
       this.logger.info({ label: this.label, trigger, payloadSize: JSON.stringify(card).length }, 'patching card');
       await this.patch(card);
       this.backoffMs = this.minIntervalMs;
+      this.transientFailures = 0;
       this.logger.info({ label: this.label, trigger }, 'patched card successfully');
       // Drain any payload that arrived while we were in-flight.
       if (this.pending && !this.timer) {
         this.timer = setTimeout(() => {
           this.timer = null;
-          void this.drain('flush-timer');
+          this.drain('flush-timer').catch(() => undefined);
         }, this.minIntervalMs);
       }
     } catch (error) {
       const details = extractPatchErrorDetails(error);
-      if (!isRetryablePatchError(details)) {
+      const transient = !isBusyPatchError(details) && isTransientPatchError(details);
+      if (transient) this.transientFailures += 1;
+      if (!(isBusyPatchError(details) || (transient && this.transientFailures <= MAX_TRANSIENT_RETRIES))) {
+        this.transientFailures = 0;
         this.logger.error({ label: this.label, trigger, ...details, error }, 'card patch failed without retry');
         throw error;
       }
-      this.pending = card;
+      // A newer payload that arrived meanwhile wins over the one that failed.
+      this.pending ??= card;
       const retryMs = this.backoffMs;
       this.backoffMs = Math.min(this.backoffMs * 2, 3200);
       this.logger.warn({
@@ -125,7 +152,7 @@ export class CardPipeline {
       }, 'card patch failed with retryable error');
       this.timer = setTimeout(() => {
         this.timer = null;
-        void this.drain('retry-timer');
+        this.drain('retry-timer').catch(() => undefined);
       }, retryMs);
     } finally {
       this.isPatching = false;
