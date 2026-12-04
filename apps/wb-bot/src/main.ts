@@ -22,6 +22,10 @@ import { loadBotEnvFromFile } from './config/bot-env.js';
 import { loadApprovalCodeOwnerConfig } from './config/approval-code-owners.js';
 import { startBotHeartbeat } from './heartbeat/bot-heartbeat.js';
 import { IdleRestartWatcher } from './service-restart.js';
+import { runUpgradeCommand } from './cli/upgrade.js';
+import { UpdateNotifier, noticeRecipients } from './upgrade/update-notice.js';
+import { npmResolveVersion } from './upgrade/upgrade.js';
+import { runningVersion } from './upgrade/version.js';
 import { COMMAND_CATALOG, captainStoreConfigured, validateCatalog } from '../../../packages/core/src/captain/index.js';
 
 const TASK_INDEX_SCAN_INTERVAL_MS = 5 * 60 * 1000;
@@ -50,6 +54,15 @@ async function main(): Promise<void> {
       now: cliArgs.now === true,
       ...(cliArgs.timeoutMinutes ? { timeoutMs: cliArgs.timeoutMinutes * 60_000 } : {}),
     }));
+  }
+  if (cliArgs.command === 'upgrade') {
+    process.exit(await runUpgradeCommand({
+      check: cliArgs.check === true,
+      yes: cliArgs.yes === true,
+      ...(cliArgs.version ? { version: cliArgs.version } : {}),
+      ...(cliArgs.botId ? { botId: assertValidBotId(cliArgs.botId, 'CLI --bot') } : {}),
+      ...(cliArgs.timeoutMinutes ? { timeoutMs: cliArgs.timeoutMinutes * 60_000 } : {}),
+    }, resolveConfigDir()));
   }
 
   const isMultiBot = cliArgs.botId !== undefined || process.env['WB_MODE'] === 'multi-bot';
@@ -162,11 +175,26 @@ async function main(): Promise<void> {
   });
   restartWatcher.start();
 
+  const version = runningVersion();
+  logger.info({ version }, 'weaverbird version');
+  const updateNotifier = new UpdateNotifier({
+    dataDir: env.dataDir,
+    botId: env.botId,
+    env: process.env,
+    currentVersion: version,
+    resolveLatest: () => npmResolveVersion('latest'),
+    send: (openId, text) => handler.sendDirectMessage(openId, text),
+    recipients: noticeRecipients(process.env),
+    log: logger,
+  });
+  updateNotifier.start();
+
   async function shutdown(signal: 'SIGINT' | 'SIGTERM' | 'idle restart'): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, '🛑 shutting down');
     restartWatcher.stop();
+    updateNotifier.stop();
     clearInterval(taskIndexInterval);
     botHeartbeat.stop();
     handler.beginDraining();

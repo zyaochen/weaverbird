@@ -129,6 +129,23 @@ WantedBy=default.target
 `;
 }
 
+/** Bots with a service installed by `wb-bot service install`, read from the service file names. */
+export function installedServiceBots(platform: NodeJS.Platform, home: string, listDir: (dir: string) => string[]): string[] {
+  const [dir, pattern] = platform === 'darwin'
+    ? [join(home, 'Library', 'LaunchAgents'), /^com\.weaverbird\.wb-bot\.(.+)\.plist$/]
+    : [join(home, '.config', 'systemd', 'user'), /^wb-bot-(.+)\.service$/];
+  let names: string[];
+  try {
+    names = listDir(dir);
+  } catch {
+    return [];
+  }
+  return names.flatMap((name) => {
+    const botId = pattern.exec(name)?.[1];
+    return botId ? [botId] : [];
+  }).sort();
+}
+
 function servicePath(deps: ServiceDeps, botId: string): string {
   return deps.platform === 'darwin'
     ? join(deps.home, 'Library', 'LaunchAgents', `${launchdLabel(botId)}.plist`)
@@ -349,6 +366,12 @@ export function buildServiceSpec(botId: string, env: NodeJS.ProcessEnv, entryPat
     stdoutPath: '/dev/null',
     stderrPath: join(logDir, 'service.err.log'),
   };
+}
+
+/** The data dir a bot runs with: WB_DATA_DIR from its config file, else the shell's or the default. Throws without a config file. */
+export function botDataDir(botId: string, configDir: string, env: NodeJS.ProcessEnv = process.env): string {
+  const config = loadBotEnvFromFile(botEnvPath(configDir, botId));
+  return resolveDataDir({ dataDir: config.extraEnv['WB_DATA_DIR'] || env['WB_DATA_DIR'] || undefined });
 }
 
 export async function runServiceCommand(action: ServiceAction, botId: string, configDir: string, opts: Omit<ServiceOptions, 'dataDir'>): Promise<number> {

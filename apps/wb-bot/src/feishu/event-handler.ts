@@ -85,6 +85,11 @@ import { siblingEntry } from '../boot/entry-path.js';
 import { feishuErrorCode } from './card-transport.js';
 import { logSink } from '../boot/log-sink.js';
 import { writeStopSignal, type StopReason } from '../../../../packages/core/src/runner/stop-signal.js';
+import { UPGRADE_RESTART_TIMEOUT_MS, type ChatUpgradeDeps } from '../commands/upgrade.js';
+import { defaultUpgradeDeps, runsUnderServiceManager } from '../upgrade/upgrade.js';
+import { pendingUpdateNotice } from '../upgrade/update-notice.js';
+import { runningVersion } from '../upgrade/version.js';
+import { requestIdleRestart } from '../service-restart.js';
 
 const PREFERRED_AGENT_ORDER = ['claude-code', 'codex'] as const;
 const STALE_SELF_HEAL_MAX_ATTEMPTS = 1;
@@ -809,6 +814,21 @@ export class EventHandler {
     logger.warn({ chatId, card }, 'sendHomeGroupCard skipped: feishu.sendCard unavailable on this surface');
   }
 
+  /** A direct message to one person, for bot-level notices such as a new version. */
+  async sendDirectMessage(openId: string, text: string): Promise<void> {
+    if (!this.feishu.sendDm) throw new Error('feishu.sendDm unavailable on this surface');
+    await this.feishu.sendDm(openId, text);
+  }
+
+  /** /upgrade installs with npm and then asks this same process to restart once idle. */
+  private upgradeDeps(): ChatUpgradeDeps {
+    return {
+      ...defaultUpgradeDeps(),
+      supervised: () => runsUnderServiceManager(process.env),
+      requestRestart: () => { requestIdleRestart(this.alertDataDir, this.botId, UPGRADE_RESTART_TIMEOUT_MS); },
+    };
+  }
+
   getControlPlane(): ControlPlaneConfig | undefined {
     return this.controlPlane;
   }
@@ -1267,6 +1287,11 @@ export class EventHandler {
         isOwner: this.owners.isOwner(event.userOpenId),
         ...configuredClaudeModel(),
         ...(this.defaultCwd ? { defaultCwd: this.defaultCwd } : {}),
+        upgrade: {
+          deps: this.upgradeDeps(),
+          progress: (text) => this.replySystemCard(event.messageId, text),
+        },
+        updateNotice: () => pendingUpdateNotice(this.alertDataDir, this.botId, runningVersion()),
       });
       if (commandResult !== null) {
         await this.feishu.replyCard(event.messageId, renderCard({

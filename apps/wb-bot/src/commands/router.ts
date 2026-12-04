@@ -16,6 +16,7 @@ import { handleHistory } from './history.js';
 import { renderQueueMetrics } from './queue-metrics.js';
 import { handleMode } from './mode.js';
 import { handleEffort, handleModel } from './model.js';
+import { handleUpgrade, type ChatUpgradeContext } from './upgrade.js';
 import { handleResume } from './resume.js';
 import { handleNewSession, handleSessions, handleSwitchSession } from './sessions.js';
 import { handleCron } from './cron.js';
@@ -56,6 +57,10 @@ export type CommandContext = {
   configuredModel?: string;
   /** Where runs go when the conversation has no cwd (WB_DEFAULT_CWD), for /worktree. */
   defaultCwd?: string;
+  /** /upgrade: version lookup, the install runner and the restart request. */
+  upgrade?: ChatUpgradeContext;
+  /** A line /status adds when a newer version is out (update-notice.ts). */
+  updateNotice?: () => string | null;
 };
 
 /**
@@ -65,7 +70,7 @@ export type CommandContext = {
 const OWNER_ONLY_COMMANDS = new Set([
   '/status', '/stop-all', '/logs', '/health', '/tasks', '/queue-metrics', '/wb', '/list-bots',
   '/cwd', '/cwd-add', '/cwd-list', '/cwd-rm', '/worktree', '/mode', '/cron', '/model', '/effort',
-  '/idlecompact',
+  '/idlecompact', '/upgrade',
 ]);
 
 function summarizeCapabilities(caps: AgentCapabilities): string {
@@ -163,6 +168,7 @@ function renderHelp(ctx: CommandContext): string {
     '/wb mute <sid> <duration> — session 维度静音 (30s/15m/2h/7d)',
     '/wb unmute <sid> — 解除 session 静音',
     '/wb mute list — 查看当前静音列表',
+    '/upgrade [now] — 当前版本和 npm 上的最新版本; now: 安装最新版, 等任务都结束后重启 bot',
   ];
 
   if (!captainEnabled) {
@@ -225,11 +231,11 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   }
   if (command === '/status') {
     const captain = resolveCaptainContext({ botId: ctx.botId });
-    if (!captain.enabled) {
-      const sessions = ctx.activeSessions ? ctx.activeSessions() : [];
-      return renderStatus(sessions, ctx.controlPlane);
-    }
-    return renderCaptainStatusCard({ bots: captain.bots, store: ctx.store, dataDir: captain.dataDir, captainBotId: ctx.botId });
+    const status = captain.enabled
+      ? renderCaptainStatusCard({ bots: captain.bots, store: ctx.store, dataDir: captain.dataDir, captainBotId: ctx.botId })
+      : renderStatus(ctx.activeSessions ? ctx.activeSessions() : [], ctx.controlPlane);
+    const notice = ctx.updateNotice?.();
+    return notice ? `${status}\n\n${notice}` : status;
   }
   if (command === '/stop-all') {
     const captain = resolveCaptainContext({ botId: ctx.botId });
@@ -325,6 +331,7 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   if (command === '/new') return handleNewSession(args, ctx);
   if (command === '/sessions') return handleSessions(args, ctx);
   if (command === '/switch') return handleSwitchSession(args, ctx);
+  if (command === '/upgrade') return handleUpgrade(args, ctx);
   if (command === '/whoami') return `你的 open_id: ${ctx.userOpenId}`;
   if (command === '/now') {
     const binding = ctx.store.getThreadBinding(ctx.botId, ctx.userOpenId, ctx.threadId);
@@ -391,5 +398,5 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   }
   // claude runs its own slash commands (/compact, /context, skills, .claude/commands) in print mode.
   if (isClaudeConversation(ctx)) return null;
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /fork /rewind /btw /idlecompact /adopt /cron /quote /summary /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /help`;
+  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /fork /rewind /btw /idlecompact /adopt /cron /quote /summary /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /upgrade /help`;
 }

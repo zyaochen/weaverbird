@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { restartRequestPath, restartStatusPath } from '../../../packages/core/src/paths.js';
@@ -50,6 +51,16 @@ export function readRestartRequest(dataDir: string, botId: string): RestartReque
 
 export function writeRestartRequest(dataDir: string, botId: string, request: RestartRequest): void {
   writeJson(restartRequestPath(dataDir, botId), request);
+}
+
+/**
+ * Asks the bot to restart once idle without following it (`wb-bot service restart` follows it).
+ * Used where nobody can wait: the bot asking itself after /upgrade now, or a CLI run inside a bot run.
+ */
+export function requestIdleRestart(dataDir: string, botId: string, timeoutMs: number, now: number = Date.now()): RestartRequest {
+  const request: RestartRequest = { id: randomUUID(), requestedAt: now, deadline: now + timeoutMs };
+  writeRestartRequest(dataDir, botId, request);
+  return request;
 }
 
 export function removeRestartRequest(dataDir: string, botId: string): void {

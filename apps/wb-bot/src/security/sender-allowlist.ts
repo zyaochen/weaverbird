@@ -35,13 +35,18 @@ export interface Owners {
   isOwner(openId: string): boolean;
 }
 
-export function ownersFromEnv(env: NodeJS.ProcessEnv = process.env): Owners {
-  const raw = env['WB_OWNER_OPEN_IDS'];
-  const ids = new Set((raw ?? '').split(',').map((part) => part.trim()).filter(Boolean));
-  const invalid = [...ids].filter((id) => !OPEN_ID_PATTERN.test(id));
+/** WB_OWNER_OPEN_IDS as a list; throws on a value that is not an open_id. */
+export function ownerOpenIds(env: NodeJS.ProcessEnv = process.env): string[] {
+  const ids = [...new Set((env['WB_OWNER_OPEN_IDS'] ?? '').split(',').map((part) => part.trim()).filter(Boolean))];
+  const invalid = ids.filter((id) => !OPEN_ID_PATTERN.test(id));
   if (invalid.length > 0) {
     throw new Error(`WB_OWNER_OPEN_IDS must be a comma-separated list of open_id values (ou_…); invalid: ${invalid.join(', ')}`);
   }
+  return ids;
+}
+
+export function ownersFromEnv(env: NodeJS.ProcessEnv = process.env): Owners {
+  const ids = new Set(ownerOpenIds(env));
   if (ids.size === 0) return { restricted: false, isOwner: () => true };
   return { restricted: true, isOwner: (openId) => ids.has(openId) };
 }
