@@ -14,6 +14,7 @@ import { USAGE, parseArgs } from './cli/parse-args.js';
 import { runInitCommand } from './cli/init.js';
 import { runDoctorCommand } from './cli/doctor.js';
 import { runServiceCommand } from './cli/service.js';
+import { runSendCommand } from './cli/send.js';
 import { MISSING_CREDENTIALS_HINT, lacksLarkCredentials, nativeModuleHint } from './cli/preflight.js';
 import { assertValidBotId } from './security/bot-id-validator.js';
 import { resolveConfigDir, botEnvPath } from './config/config-paths.js';
@@ -32,6 +33,9 @@ async function main(): Promise<void> {
   if (cliArgs.help) {
     console.log(USAGE);
     process.exit(0);
+  }
+  if (cliArgs.command === 'send') {
+    process.exit(runSendCommand(cliArgs.sendArgs ?? [], process.env, process.cwd()));
   }
   if (cliArgs.command === 'init') {
     process.exit(await runInitCommand({ ...(cliArgs.botId ? { botId: cliArgs.botId } : {}), force: cliArgs.force === true }, resolveConfigDir()));

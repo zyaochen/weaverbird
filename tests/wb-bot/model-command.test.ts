@@ -77,7 +77,7 @@ describe('/model and /effort', () => {
   });
 
   it('puts the model and effort on the claude command line, after any configured --model', () => {
-    const args = buildAgentArgs('claude-code', 'hi', '/w', undefined, 'auto', 'sonnet', [], 'high');
+    const args = buildAgentArgs('claude-code', 'hi', '/w', undefined, 'auto', 'sonnet', [], { effort: 'high' });
     expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'sonnet']);
     expect(args.slice(args.indexOf('--effort'), args.indexOf('--effort') + 2)).toEqual(['--effort', 'high']);
     expect(buildAgentArgs('claude-code', 'hi', '/w')).not.toContain('--effort');

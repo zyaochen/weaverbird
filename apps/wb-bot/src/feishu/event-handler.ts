@@ -1,7 +1,7 @@
 import pino from 'pino';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import type { AgentAdapter, AgentEvent, AgentRegistry, AgentRun, ConsentLevel } from '../../../../packages/core/src/index.js';
 import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS, CODEX_READ_ONLY_ARGS } from '../../../../packages/core/src/index.js';
 import { nodeEntryCommand } from '../../../../packages/core/src/agent/acp-bridge-main.js';
@@ -61,6 +61,7 @@ import { writeApprovalAudit } from '../approval-gate/audit.js';
 import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
+import { dropSendRequests, sendRequestProblem, SEND_MAX_PER_RUN, takeSendRequests, type SendRequest } from '../agent-send/outbox.js';
 import { isMissingClaudeSession, restoreLegacyClaudeSession } from './claude-session-files.js';
 import { ADOPT_SESSION_ACTION, adoptListing, adoptLocalSession, renderAdoptCard } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
@@ -135,6 +136,22 @@ export function stripLarkMentionPlaceholders(text: string): string {
  *
  * 测试见 `tests/wb-bot/build-agent-args.test.ts`.
  */
+/** Tells claude how to post to the conversation mid-run; see agent-send/outbox.ts. */
+export function agentSendNote(command = wbBotCommand()): string {
+  return [
+    '你在一个飞书对话里运行, 最终回复会显示在对话的运行卡片上.',
+    `任务进行中需要另外给用户发进度、截图或文件时, 运行 \`${command} send "文字"\` 或 \`${command} send --file <路径>\` (可写多个 --file).`,
+    '只在用户确实需要中途看到东西时用, 不要用它重复最终回复.',
+  ].join('\n');
+}
+
+/** `wb-bot` when it is on PATH, otherwise this install's entry run with this node. */
+function wbBotCommand(): string {
+  const onPath = (process.env['PATH'] ?? '').split(delimiter).some((dir) => dir && existsSync(join(dir, 'wb-bot')));
+  if (onPath) return 'wb-bot';
+  return `"${process.execPath}" "${siblingEntry(import.meta.url, '../main')}"`;
+}
+
 /** The model claude runs use without /model, for display in /model. */
 function configuredClaudeModel(): { configuredModel?: string } {
   const model = process.env['ANTHROPIC_MODEL'] || extractModelFromArgs((process.env['WB_CLAUDE_COMMAND'] ?? '').trim().split(/\s+/));
@@ -215,7 +232,7 @@ export function buildAgentArgs(
   consentLevel?: string,
   model?: string,
   images: readonly string[] = [],
-  effort?: string,
+  extras: { effort?: string; systemNote?: string } = {},
 ): string[] {
   void cwd;
   if (agentId === 'claude-code') {
@@ -224,7 +241,7 @@ export function buildAgentArgs(
     // A /model override comes after any --model in WB_CLAUDE_COMMAND, and the last one wins.
     const claudeModel = model ?? process.env['ANTHROPIC_MODEL'];
     if (claudeModel) args.push('--model', claudeModel);
-    if (effort) args.push('--effort', effort);
+    if (extras.effort) args.push('--effort', extras.effort);
     args.push(
       '--permission-mode',
       consentLevel === 'auto'
@@ -241,8 +258,9 @@ export function buildAgentArgs(
     // Append optional system prompt from env (e.g. fail-fast guidance for
     // internal-auth tools 这类). 不动 contract (RunRequest/ConsentLevel), pure
     // claude CLI passthrough. 多行 prompt 用 dotenv multi-line 语法或 \\n escape.
-    const appendSysPrompt = process.env['WB_CLAUDE_APPEND_SYSTEM_PROMPT'];
-    if (appendSysPrompt && appendSysPrompt.trim()) {
+    const appendSysPrompt = [process.env['WB_CLAUDE_APPEND_SYSTEM_PROMPT'], extras.systemNote]
+      .filter((part): part is string => Boolean(part?.trim())).join('\n\n');
+    if (appendSysPrompt) {
       args.push('--append-system-prompt', appendSysPrompt);
     }
     args.push(prompt);
@@ -696,6 +714,8 @@ export class EventHandler {
   private heldForRestart = false;
   /** Where each going run may write; a run of another conversation that would write there waits. */
   private readonly runLocks = new Map<string, RunLock>();
+  /** `wb-bot send` messages delivered per run, against SEND_MAX_PER_RUN. */
+  private readonly agentSendCounts = new Map<string, number>();
   private readonly cwdLock = cwdLockEnabled();
   private readonly owners = ownersFromEnv();
   /** Scopes whose running turn is a /new --carry summary: the message that asked for it, and the name for the new session. */
@@ -2209,7 +2229,11 @@ export class EventHandler {
     const chosenPrepend = agent.id === 'codex' ? codexPrependWithoutModel : prependArgs;
     const effectivePrepend = consentLevel === 'plan-only' ? withoutLooseningFlags(chosenPrepend) : chosenPrepend;
 
-    const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel ?? claudeModel, event.images, claudeEffort);
+    const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel ?? claudeModel, event.images, {
+      ...(claudeEffort ? { effort: claudeEffort } : {}),
+      // A guest's run only reads; it has nothing to send.
+      ...(this.owners.isOwner(event.userOpenId) ? { systemNote: agentSendNote() } : {}),
+    });
     const codexApprovalArgs = agent.id === 'codex' && this.approvalHookFiles
       ? this.approvalHookFiles.codexRuntimeArgs
       : [];
@@ -2267,8 +2291,8 @@ export class EventHandler {
     return level ? { consentLevel: level as ConsentLevel } : {};
   }
 
-  private buildAgentArgs(agentId: string, prompt: string, cwd: string, continuationToken?: string, consentLevel?: string, model?: string, images?: readonly string[], effort?: string): string[] {
-    return buildAgentArgs(agentId, prompt, cwd, continuationToken, consentLevel, model, images, effort);
+  private buildAgentArgs(agentId: string, prompt: string, cwd: string, continuationToken?: string, consentLevel?: string, model?: string, images?: readonly string[], extras?: { effort?: string; systemNote?: string }): string[] {
+    return buildAgentArgs(agentId, prompt, cwd, continuationToken, consentLevel, model, images, extras);
   }
 
   private reconcileLostCaptainRun(userOpenId: string, threadId: string, runId: string): void {
@@ -2439,6 +2463,12 @@ export class EventHandler {
     if (session.runId) {
       void this.voidRunApprovals(session.runId);
       void this.voidRunQuestions(session.runId);
+      const runId = session.runId;
+      // What the agent queued just before it finished still goes out, then the outbox is removed.
+      void this.deliverAgentSends(session).finally(() => {
+        dropSendRequests(this.alertDataDir, runId);
+        this.agentSendCounts.delete(runId);
+      });
     }
     this.runLocks.delete(session.scopeKey);
     // 续卡发完再接排队消息, 保证话题里先看到完整答案再看到下一轮.
@@ -2758,6 +2788,37 @@ export class EventHandler {
   }
 
   /** A run that ended while asking leaves nothing to answer: the hook, if still waiting, gives up. */
+  /** Messages the agents queued with `wb-bot send`, posted under each run's source message. */
+  private async sweepAgentSends(): Promise<void> {
+    for (const session of this.activeSessions.values()) await this.deliverAgentSends(session);
+  }
+
+  private async deliverAgentSends(session: ActiveSession): Promise<void> {
+    if (!session.runId) return;
+    let requests: SendRequest[];
+    try {
+      requests = takeSendRequests(this.alertDataDir, session.runId);
+    } catch (error) {
+      logger.warn({ runId: session.runId, error }, 'cannot read the wb-bot send outbox');
+      return;
+    }
+    for (const request of requests) {
+      const sent = this.agentSendCounts.get(session.runId) ?? 0;
+      if (sent >= SEND_MAX_PER_RUN) {
+        logger.warn({ runId: session.runId, sent }, 'dropped a wb-bot send over the per-run limit');
+        continue;
+      }
+      this.agentSendCounts.set(session.runId, sent + 1);
+      try {
+        if ('text' in request) await this.feishu.replyText(session.sourceMessageId, request.text);
+        else if (this.feishu.sendLocalFile && !sendRequestProblem(request)) await this.feishu.sendLocalFile(session.sourceMessageId, request.path);
+        else logger.warn({ runId: session.runId, path: request.path }, 'dropped a wb-bot send file that cannot be sent');
+      } catch (error) {
+        logger.warn({ runId: session.runId, error }, 'wb-bot send delivery failed');
+      }
+    }
+  }
+
   private async voidRunQuestions(runId: string): Promise<void> {
     for (const pending of this.askRequests.listPending()) {
       if (pending.runId !== runId) continue;
@@ -2775,6 +2836,7 @@ export class EventHandler {
     try {
       await this.sweepApprovalRequests();
       await this.sweepAskRequests();
+      await this.sweepAgentSends();
       await this.sweepQuietRuns();
     } finally {
       this.requestSweepInFlight = false;
