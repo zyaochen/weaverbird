@@ -727,6 +727,7 @@ export async function startTransport(
     isBusy: (task) => handler.isScheduledTaskBusy(task),
     isAllowed: (openId) => senders.allows(openId),
     fire: (task) => handler.runScheduledTask(task),
+    conditionContext: (task) => handler.scheduledTaskConditionContext(task),
     logger,
   });
   cronScheduler.start();

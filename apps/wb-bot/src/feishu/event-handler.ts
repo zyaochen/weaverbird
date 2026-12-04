@@ -62,6 +62,8 @@ import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
 import { dropSendRequests, sendRequestProblem, SEND_MAX_PER_RUN, takeSendRequests, type SendRequest } from '../agent-send/outbox.js';
+import { CRON_REQUESTS_PER_RUN, dropCronRequests, takeCronRequests, type CronRequest } from '../agent-cron/requests.js';
+import { addedLine, createTask, describeTask, removeTask, scheduleLabel } from '../commands/cron.js';
 import { isMissingClaudeSession, restoreLegacyClaudeSession } from './claude-session-files.js';
 import { ADOPT_SESSION_ACTION, adoptListing, adoptLocalSession, renderAdoptCard } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
@@ -128,12 +130,17 @@ export function stripLarkMentionPlaceholders(text: string): string {
   return text.replace(LARK_MENTION_PLACEHOLDER_RE, '');
 }
 
-/** Tells claude how to post to the conversation mid-run; see agent-send/outbox.ts. */
+/**
+ * Tells an owner's claude how to post to the conversation mid-run (agent-send/outbox.ts) and how
+ * to add scheduled tasks to it (agent-cron/requests.ts).
+ */
 export function agentSendNote(command = wbBotCommand()): string {
   return [
     '你在一个飞书对话里运行, 最终回复会显示在对话的运行卡片上.',
     `任务进行中需要另外给用户发进度、截图或文件时, 运行 \`${command} send "文字"\` 或 \`${command} send --file <路径>\` (可写多个 --file).`,
     '只在用户确实需要中途看到东西时用, 不要用它重复最终回复.',
+    `用户要你定时或过一阵再做某事时, 用 \`${command} cron add '<5 段 cron>' '到点要做的事'\` 或 \`${command} cron once <10m|2h|HH:MM> '到点要做的事'\` 建定时任务, 结果发回这个对话;`
+      + ` 可加 --if '<命令>', 到点先跑它, 退出码 0 才做. \`${command} cron list\` 查看, \`${command} cron remove <编号>\` 删除.`,
   ].join('\n');
 }
 
@@ -487,6 +494,10 @@ type ActiveSession = {
   sessionId?: string;
   /** The thread already got the one reminder that this run has gone quiet. */
   quietReminded?: boolean;
+  /** The Feishu chat and directory of the run; unknown for a run picked up after a restart. */
+  chatId?: string;
+  chatType?: string;
+  cwd?: string;
 };
 
 const ADOPT_BUSY = '这个对话还有任务在跑, 等它结束或 /stop 之后再接';
@@ -748,6 +759,8 @@ export class EventHandler {
   private readonly sideQuestions = new Set<string>();
   /** /idlecompact timers by `user:thread`. */
   private readonly idleCompactTimers = new Map<string, NodeJS.Timeout>();
+  /** `wb-bot cron` requests handled per run, against CRON_REQUESTS_PER_RUN. */
+  private readonly agentCronCounts = new Map<string, number>();
   private readonly cwdLock = cwdLockEnabled();
   private readonly owners = ownersFromEnv();
   /** Scopes whose running turn is a /new --carry summary: the message that asked for it, and the name for the new session. */
@@ -1511,7 +1524,7 @@ export class EventHandler {
   async runScheduledTask(task: ScheduledTask): Promise<void> {
     if (!this.feishu.postMessage) throw new Error('feishu.postMessage unavailable on this surface');
     const scope = scheduledTaskThreadId(task.id);
-    const header = await this.feishu.postMessage(task.chatId, `⏰ 定时任务 #${task.id} · ${task.schedule}\n${task.prompt}`, task.chatType);
+    const header = await this.feishu.postMessage(task.chatId, `⏰ 定时任务 #${task.id} · ${scheduleLabel(task)}\n${task.prompt}`, task.chatType);
     this.store.upsertThreadAlias(this.botId, task.ownerOpenId, `root:${header}`, scope);
     await this.handleMessage({
       eventId: `cron:${task.id}:${header}`,
@@ -1522,6 +1535,11 @@ export class EventHandler {
       chatId: task.chatId,
       ...(task.chatType ? { chatType: task.chatType } : {}),
     });
+  }
+
+  /** Where a task's `--if` command runs: the directory its runs use, with the env agents get (no bot secrets). */
+  scheduledTaskConditionContext(task: Pick<ScheduledTask, 'id' | 'ownerOpenId'>): { cwd: string; env: NodeJS.ProcessEnv } {
+    return { cwd: this.threadCwd(task.ownerOpenId, scheduledTaskThreadId(task.id)), env: buildFilteredEnv('agent-cli', process.env, []) };
   }
 
   private async runScheduledTaskNow(task: ScheduledTask, fromChatId: string | undefined): Promise<string> {
@@ -1991,6 +2009,9 @@ export class EventHandler {
       startedAt: Date.now(),
       agentId: agent.id,
       sessionId,
+      ...(event.chatId ? { chatId: event.chatId } : {}),
+      ...(event.chatType ? { chatType: event.chatType } : {}),
+      cwd,
     };
     this.registerSession(scopeKey, activeSession);
     this.activeSessionsByMessageId.set(event.messageId, activeSession);
@@ -2165,6 +2186,9 @@ export class EventHandler {
       startedAt: Date.now(),
       agentId: agent.id,
       sessionId: captainEnabled ? sessionId : undefined,
+      ...(event.chatId ? { chatId: event.chatId } : {}),
+      ...(event.chatType ? { chatType: event.chatType } : {}),
+      cwd,
     };
     this.registerSession(scopeKey, activeSession);
     this.activeSessionsByMessageId.set(event.messageId, activeSession);
@@ -2585,6 +2609,10 @@ export class EventHandler {
         dropSendRequests(this.alertDataDir, runId);
         this.agentSendCounts.delete(runId);
       });
+      void this.applyAgentCrons(session).finally(() => {
+        dropCronRequests(this.alertDataDir, runId);
+        this.agentCronCounts.delete(runId);
+      });
     }
     this.runLocks.delete(session.scopeKey);
     // 续卡发完再接排队消息, 保证话题里先看到完整答案再看到下一轮.
@@ -2935,6 +2963,75 @@ export class EventHandler {
     }
   }
 
+  /** Scheduled tasks the agents asked for with `wb-bot cron`, applied for each run's owner and conversation. */
+  private async sweepAgentCrons(): Promise<void> {
+    for (const session of this.activeSessions.values()) await this.applyAgentCrons(session);
+  }
+
+  private async applyAgentCrons(session: ActiveSession): Promise<void> {
+    if (!session.runId) return;
+    let requests: CronRequest[];
+    try {
+      requests = takeCronRequests(this.alertDataDir, session.runId);
+    } catch (error) {
+      logger.warn({ runId: session.runId, error }, 'cannot read the wb-bot cron spool');
+      return;
+    }
+    if (requests.length === 0) return;
+    const userOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
+    // Only an owner may add tasks (/cron is owner-only too); a guest's run is not told about the command.
+    if (!this.owners.isOwner(userOpenId)) {
+      logger.warn({ runId: session.runId, userOpenId, count: requests.length }, 'dropped wb-bot cron requests from a guest run');
+      return;
+    }
+    for (const request of requests) {
+      const handled = this.agentCronCounts.get(session.runId) ?? 0;
+      if (handled >= CRON_REQUESTS_PER_RUN) {
+        logger.warn({ runId: session.runId, handled }, 'dropped a wb-bot cron request over the per-run limit');
+        continue;
+      }
+      this.agentCronCounts.set(session.runId, handled + 1);
+      const notice = this.applyAgentCron(session, userOpenId, request);
+      logger.info({ runId: session.runId, op: request.op, notice }, 'applied a wb-bot cron request');
+      await this.feishu.replyText(session.sourceMessageId, notice).catch((error: unknown) => {
+        logger.warn({ runId: session.runId, error }, 'wb-bot cron notice failed');
+      });
+    }
+  }
+
+  /** Carries out one `wb-bot cron` request; returns the notice for the conversation. */
+  private applyAgentCron(session: ActiveSession, userOpenId: string, request: CronRequest): string {
+    if (request.op === 'remove') {
+      const task = this.store.getScheduledTask(this.botId, request.id);
+      if (!task || task.ownerOpenId !== userOpenId) return `agent 想删除定时任务 #${request.id}, 但你没有这个编号的任务`;
+      removeTask(this.store, this.botId, task);
+      return `agent 删除了定时任务 #${task.id}\n${describeTask(task, new Date()).slice(1).join('\n')}`;
+    }
+    const chatId = session.chatId ?? session.homeGroupId;
+    if (!chatId) return 'agent 想建定时任务, 但这次任务是重启后接上的, 不知道结果该发到哪个对话, 没有建; 可以用 /cron add 自己建';
+    const binding = this.store.getThreadBinding(this.botId, userOpenId, session.threadId);
+    const now = new Date();
+    const created = createTask(this.store, this.botId, {
+      spec: request.spec,
+      ownerOpenId: userOpenId,
+      chatId,
+      chatType: session.chatType ?? null,
+      // The task's session starts from this run's agent, directory and /mode.
+      seed: {
+        agentId: session.agentId,
+        cwd: session.cwd ?? binding?.cwd ?? null,
+        ...(binding?.consentLevel ? { consentLevel: binding.consentLevel } : {}),
+      },
+    }, now);
+    if (typeof created === 'string') return `agent 想建定时任务, 但没建成: ${created.replace(/^❌ /, '')}`;
+    const { task, next } = created;
+    return [
+      `⏰ agent 建了定时任务 ${addedLine(task, next)}`,
+      ...describeTask(task, now).slice(1),
+      `/cron list 查看 · /cron rm ${task.id} 删除`,
+    ].join('\n');
+  }
+
   private async voidRunQuestions(runId: string): Promise<void> {
     for (const pending of this.askRequests.listPending()) {
       if (pending.runId !== runId) continue;
@@ -2953,6 +3050,7 @@ export class EventHandler {
       await this.sweepApprovalRequests();
       await this.sweepAskRequests();
       await this.sweepAgentSends();
+      await this.sweepAgentCrons();
       await this.sweepQuietRuns();
     } finally {
       this.requestSweepInFlight = false;
