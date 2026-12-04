@@ -227,6 +227,8 @@ export const RUN_FOLLOW_UP_ACTIONS = { retry: 'run_retry', continue: 'run_contin
 export const SEND_ARTIFACT_ACTION = 'send_artifact';
 /** 排队提示卡上的按钮: 停掉正在跑的这轮, 排队的消息随即开始处理. */
 export const FOLLOW_UP_INTERRUPT_ACTION = 'follow_up_interrupt';
+/** 等同目录另一个任务的提示卡上的按钮: 不等了, 直接开始. */
+export const CWD_WAIT_SKIP_ACTION = 'cwd_wait_skip';
 
 function artifactElements(state: StreamState): Array<Record<string, unknown>> {
   const artifacts = state.artifacts ?? [];
@@ -271,6 +273,9 @@ function buildActionElements(state: StreamState): Array<Record<string, unknown>>
     }];
   }
 
+  if (state.cwdWaitNotice) {
+    return [buttonRow([callbackButton('不等了, 直接跑', CWD_WAIT_SKIP_ACTION)])];
+  }
   if (state.followUpNotice) {
     return [buttonRow([
       callbackButton('停下当前, 先处理这条', FOLLOW_UP_INTERRUPT_ACTION, 'primary_filled'),

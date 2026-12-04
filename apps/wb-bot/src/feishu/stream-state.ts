@@ -43,6 +43,8 @@ export type StreamState = {
   quietMinutes?: number;
   /** 排队提示卡: 带「停下当前, 先处理这条」按钮. */
   followUpNotice?: boolean;
+  /** Notice of a message waiting for another conversation's run in the same repo: a 「不等了, 直接跑」 button. */
+  cwdWaitNotice?: boolean;
   /** 结束后在 cwd 里找到的产物 (artifacts.ts), 结束卡上给发送按钮. */
   artifacts?: Array<{ path: string; label: string }>;
   startedAt: number;
