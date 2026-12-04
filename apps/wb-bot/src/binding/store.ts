@@ -21,6 +21,10 @@ export type ThreadBinding = {
   effort?: string;
   /** The git worktree /worktree new made for this thread; absent = none. */
   worktree?: ThreadWorktree;
+  /** The next claude run forks the session: 'tip', or the message id to cut after (/fork, /rewind). */
+  forkAt?: string;
+  /** /idlecompact: compact the session after this many idle minutes; absent = off. */
+  idleCompactMinutes?: number;
 };
 
 export type ThreadWorktree = {
@@ -124,6 +128,8 @@ type ThreadBindingRow = {
   worktree_path: string | null;
   worktree_branch: string | null;
   worktree_origin: string | null;
+  fork_at: string | null;
+  idle_compact_minutes: number | null;
 };
 
 type InflightCardRow = Record<string, unknown>;
@@ -214,7 +220,7 @@ export class BindingStore {
 
   private findThreadBindingRow(botId: string, userOpenId: string, threadId: string): ThreadBindingRow | undefined {
     const stmt = this.db.prepare(
-      `SELECT user_open_id, thread_id, agent_id, cwd, consent_level, session_name, model, effort, worktree_path, worktree_branch, worktree_origin
+      `SELECT user_open_id, thread_id, agent_id, cwd, consent_level, session_name, model, effort, worktree_path, worktree_branch, worktree_origin, fork_at, idle_compact_minutes
        FROM thread_binding WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?`,
     );
     for (const candidate of this.listThreadIdCandidates(botId, userOpenId, threadId)) {
@@ -326,6 +332,8 @@ export class BindingStore {
       ...(row.worktree_path && row.worktree_branch && row.worktree_origin
         ? { worktree: { path: row.worktree_path, branch: row.worktree_branch, originCwd: row.worktree_origin } }
         : {}),
+      ...(row.fork_at ? { forkAt: row.fork_at } : {}),
+      ...(row.idle_compact_minutes ? { idleCompactMinutes: row.idle_compact_minutes } : {}),
     };
   }
 
@@ -358,12 +366,12 @@ export class BindingStore {
       .run(consentLevel, botId, userOpenId, storageThreadId);
   }
 
-  /** /model and /effort overrides; null clears one back to the configured default. */
-  setThreadOption(botId: string, userOpenId: string, threadId: string, option: 'model' | 'effort', value: string | null): void {
+  /** Per-thread options (/model, /effort, /fork, /rewind, /idlecompact); null clears one. */
+  setThreadOption(botId: string, userOpenId: string, threadId: string, option: 'model' | 'effort' | 'forkAt' | 'idleCompactMinutes', value: string | number | null): void {
     const existing = this.getThreadBinding(botId, userOpenId, threadId);
     if (!existing) this.setCurrentAgent(botId, userOpenId, threadId, 'claude-code');
     const storageThreadId = existing?.threadId ?? threadId;
-    const column = option === 'model' ? 'model' : 'effort';
+    const column = { model: 'model', effort: 'effort', forkAt: 'fork_at', idleCompactMinutes: 'idle_compact_minutes' }[option];
     this.db.prepare(`UPDATE thread_binding SET ${column} = ? WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?`)
       .run(value, botId, userOpenId, storageThreadId);
   }
@@ -429,6 +437,8 @@ export class BindingStore {
   upsertContinuation(botId: string, userOpenId: string, threadId: string, agentId: string, token: string): void {
     const existing = this.findContinuationRow(botId, userOpenId, threadId, agentId);
     const storageThreadId = existing?.thread_id ?? threadId;
+    // A pending /fork or /rewind is done once the run reports a session other than the one it forked.
+    if (agentId === 'claude-code' && existing?.continuation_token !== token) this.clearForkAt(botId, userOpenId, storageThreadId);
     this.db.prepare(
       `INSERT INTO agent_continuation (bot_id, user_open_id, thread_id, agent_id, continuation_token)
        VALUES (?, ?, ?, ?, ?)
@@ -440,10 +450,17 @@ export class BindingStore {
   clearContinuation(botId: string, userOpenId: string, threadId: string, agentId: string): boolean {
     const existing = this.findContinuationRow(botId, userOpenId, threadId, agentId);
     if (!existing) return false;
+    // A fork of the dropped session must not apply to the next one.
+    if (agentId === 'claude-code') this.clearForkAt(botId, userOpenId, existing.thread_id);
     const result = this.db.prepare(
       'DELETE FROM agent_continuation WHERE bot_id = ? AND user_open_id = ? AND thread_id = ? AND agent_id = ?',
     ).run(botId, userOpenId, existing.thread_id, agentId);
     return result.changes > 0;
+  }
+
+  private clearForkAt(botId: string, userOpenId: string, storageThreadId: string): void {
+    this.db.prepare('UPDATE thread_binding SET fork_at = NULL WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?')
+      .run(botId, userOpenId, storageThreadId);
   }
 
   upsertInflightCard(botId: string, card: InflightCard): void {

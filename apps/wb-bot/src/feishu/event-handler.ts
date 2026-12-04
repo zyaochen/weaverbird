@@ -123,21 +123,6 @@ export function stripLarkMentionPlaceholders(text: string): string {
   return text.replace(LARK_MENTION_PLACEHOLDER_RE, '');
 }
 
-/**
- * 从 args 数组里抽 `--model` 的值. 支持 4 种 form:
- *   --model gpt-5.4         (separated)
- *   --model=gpt-5.4         (equal-sign)
- *   -m gpt-5.4              (short)
- *   -mgpt-5.4               (short concat)
- *
- * 用于把用户在 `WB_CLAUDE_COMMAND` 里写的 model 自动 propagate 到 child env
- * 作 `ANTHROPIC_MODEL`. 背景: claude-code `--print --output-format stream-json`
- * mode 某些版本不 honor CLI `--model` flag, 需要 env var 兜底. 同时 wrapper
- * `claude-w` wrapper 在 has_model_flag=1 path 下不 export ANTHROPIC_MODEL,
- * 所以 wb-bot 必须自己补这一步, 让用户单一 source of truth (WB_CLAUDE_COMMAND).
- *
- * 测试见 `tests/wb-bot/build-agent-args.test.ts`.
- */
 /** Tells claude how to post to the conversation mid-run; see agent-send/outbox.ts. */
 export function agentSendNote(command = wbBotCommand()): string {
   return [
@@ -160,6 +145,27 @@ function configuredClaudeModel(): { configuredModel?: string } {
   return model ? { configuredModel: model } : {};
 }
 
+/** What a /btw run is given: the question, answered from the conversation so far without changing anything. */
+export function sideQuestionPrompt(text: string): string {
+  const question = text.replace(/^\/btw\s*/, '');
+  return `[顺便问一句: 只根据已有上下文和只读查看回答, 不要修改任何文件, 不要请求退出 plan 模式, 直接给出答案.]\n${question}`;
+}
+
+/**
+ * 从 args 数组里抽 `--model` 的值. 支持 4 种 form:
+ *   --model gpt-5.4         (separated)
+ *   --model=gpt-5.4         (equal-sign)
+ *   -m gpt-5.4              (short)
+ *   -mgpt-5.4               (short concat)
+ *
+ * 用于把用户在 `WB_CLAUDE_COMMAND` 里写的 model 自动 propagate 到 child env
+ * 作 `ANTHROPIC_MODEL`. 背景: claude-code `--print --output-format stream-json`
+ * mode 某些版本不 honor CLI `--model` flag, 需要 env var 兜底. 同时 wrapper
+ * `claude-w` wrapper 在 has_model_flag=1 path 下不 export ANTHROPIC_MODEL,
+ * 所以 wb-bot 必须自己补这一步, 让用户单一 source of truth (WB_CLAUDE_COMMAND).
+ *
+ * 测试见 `tests/wb-bot/build-agent-args.test.ts`.
+ */
 export function extractModelFromArgs(args: readonly string[]): string | undefined {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -234,12 +240,17 @@ export function buildAgentArgs(
   consentLevel?: string,
   model?: string,
   images: readonly string[] = [],
-  extras: { effort?: string; systemNote?: string } = {},
+  extras: { effort?: string; systemNote?: string; fork?: string } = {},
 ): string[] {
   void cwd;
   if (agentId === 'claude-code') {
     const args = ['--print', '--output-format', 'stream-json', '--verbose', CLAUDE_PARTIAL_MESSAGES_FLAG];
     if (continuationToken) args.push('--resume', continuationToken);
+    // /fork, /rewind and /btw: run on a copy of the session (cut after a message), leaving it as it was.
+    if (continuationToken && extras.fork) {
+      args.push('--fork-session');
+      if (extras.fork !== 'tip') args.push('--resume-session-at', extras.fork);
+    }
     // A /model override comes after any --model in WB_CLAUDE_COMMAND, and the last one wins.
     const claudeModel = model ?? process.env['ANTHROPIC_MODEL'];
     if (claudeModel) args.push('--model', claudeModel);
@@ -728,6 +739,10 @@ export class EventHandler {
   private readonly runLocks = new Map<string, RunLock>();
   /** `wb-bot send` messages delivered per run, against SEND_MAX_PER_RUN. */
   private readonly agentSendCounts = new Map<string, number>();
+  /** Source messages of the /btw runs going: read-only, on a fork, and not kept as the session. */
+  private readonly sideQuestions = new Set<string>();
+  /** /idlecompact timers by `user:thread`. */
+  private readonly idleCompactTimers = new Map<string, NodeJS.Timeout>();
   private readonly cwdLock = cwdLockEnabled();
   private readonly owners = ownersFromEnv();
   /** Scopes whose running turn is a /new --carry summary: the message that asked for it, and the name for the new session. */
@@ -834,6 +849,8 @@ export class EventHandler {
       clearInterval(this.staleRunSweepTimer);
       this.staleRunSweepTimer = null;
     }
+    for (const timer of this.idleCompactTimers.values()) clearTimeout(timer);
+    this.idleCompactTimers.clear();
   }
 
   private reserveVisibleSessionShortId(value: string): string {
@@ -1171,6 +1188,12 @@ export class EventHandler {
       return;
     }
 
+    const btwMatch = trimmedText.match(/^\/btw(?:\s+([\s\S]*))?$/);
+    if (btwMatch) {
+      await this.handleSideQuestion(event, btwMatch[1]?.trim() ?? '');
+      return;
+    }
+
     const requireMentionMatch = trimmedText.match(/^\/require-mention(?:\s+(on|off))?\s*$/);
     if (requireMentionMatch) {
       await this.replySystemCard(event.messageId, await this.handleRequireMention(event, requireMentionMatch[1] as 'on' | 'off' | undefined));
@@ -1496,7 +1519,10 @@ export class EventHandler {
   ): Promise<void> {
     const startToken = Symbol(scopeKey);
     this.startingScopes.set(scopeKey, startToken);
-    this.runLocks.set(scopeKey, this.runLock(effectiveEvent.userOpenId, effectiveEvent.threadId, agent.id, cwd));
+    const sideQuestion = this.sideQuestions.has(effectiveEvent.messageId);
+    // A /btw run only reads, so it neither waits for the repo nor holds it.
+    this.runLocks.set(scopeKey, sideQuestion ? { lockKey: cwd, writes: false } : this.runLock(effectiveEvent.userOpenId, effectiveEvent.threadId, agent.id, cwd));
+    if (!sideQuestion) this.cancelIdleCompact(effectiveEvent.userOpenId, effectiveEvent.threadId);
     try {
       this.ackReactions.add(effectiveEvent.messageId);
       if (effectiveEvent.mergedMessageIds && effectiveEvent.mergedMessageIds.length > 0) {
@@ -1809,7 +1835,7 @@ export class EventHandler {
     if (continuationToken && agent.id === 'claude-code' && restoreLegacyClaudeSession(config.dataDir, cwd, continuationToken)) {
       logger.info({ continuationToken, cwd }, 'copied a session from the old bot-only claude config dir');
     }
-    const consentLevel = this.consentLevelFor(event.userOpenId, event.threadId, agent.id);
+    const consentLevel = this.sideQuestions.has(event.messageId) ? 'plan-only' : this.consentLevelFor(event.userOpenId, event.threadId, agent.id);
 
     const invocation = this.agentInvocation(agent, event, cwd, continuationToken, consentLevel);
     let agentEnv = invocation.env;
@@ -1945,14 +1971,17 @@ export class EventHandler {
     this.activeSessionsByMessageId.set(event.messageId, activeSession);
     this.activeSessionsByMessageId.set(replyMessageId, activeSession);
     this.activeSessionsByShortId.set(shortId, activeSession);
-    this.store.upsertInflightCard(this.botId, {
-      userOpenId: event.userOpenId,
-      threadId: event.threadId,
-      sourceMessageId: event.messageId,
-      replyMessageId,
-      runId,
-      agentId: agent.id,
-    });
+    // The record is one per agent of the thread and belongs to the main run; a /btw run is not recovered after a restart.
+    if (!this.sideQuestions.has(event.messageId)) {
+      this.store.upsertInflightCard(this.botId, {
+        userOpenId: event.userOpenId,
+        threadId: event.threadId,
+        sourceMessageId: event.messageId,
+        replyMessageId,
+        runId,
+        agentId: agent.id,
+      });
+    }
     logger.info({ scopeKey, runId, agentId: agent.id, replyMessageId }, 'spawned wb-runner session');
 
     eventsReader.start();
@@ -1982,8 +2011,10 @@ export class EventHandler {
         }
         state = reduceStreamState(activeSession.state, output);
         activeSession.state = state;
-        this.forgetMissingSession(output, event.userOpenId, event.threadId, agent.id);
-        if ((output.type === 'done' || output.type === 'system') && (output as any).continuationToken) {
+        // A /btw answer is not kept: the conversation's session stays the one it forked from.
+        const keepsSession = !this.sideQuestions.has(event.messageId);
+        if (keepsSession) this.forgetMissingSession(output, event.userOpenId, event.threadId, agent.id);
+        if (keepsSession && (output.type === 'done' || output.type === 'system') && (output as any).continuationToken) {
           this.store.upsertContinuation(this.botId, event.userOpenId, event.threadId, agent.id, (output as any).continuationToken);
         }
         await (output.type === 'tool_use' || output.type === 'tool_result' || output.type === 'done' || output.type === 'error'
@@ -2228,7 +2259,9 @@ export class EventHandler {
     continuationToken: string | undefined,
     consentLevel: string | undefined,
   ): { command: string; args: string[]; env: FilteredEnv<'agent-cli'>; stdinInput?: string; codexModel?: string } {
-    const event = { ...sourceEvent, text: this.agentPrompt(sourceEvent.userOpenId, sourceEvent.text) };
+    const sideQuestion = this.sideQuestions.has(sourceEvent.messageId);
+    const text = sideQuestion ? sideQuestionPrompt(sourceEvent.text) : sourceEvent.text;
+    const event = { ...sourceEvent, text: this.agentPrompt(sourceEvent.userOpenId, text) };
     if (agent instanceof AcpAgent) {
       const bridge = nodeEntryCommand(agent.bridgeMainPath);
       return {
@@ -2281,8 +2314,10 @@ export class EventHandler {
     const chosenPrepend = agent.id === 'codex' ? codexPrependWithoutModel : prependArgs;
     const effectivePrepend = consentLevel === 'plan-only' ? withoutLooseningFlags(chosenPrepend) : chosenPrepend;
 
+    const fork = agent.id === 'claude-code' ? (sideQuestion ? 'tip' : threadOptions?.forkAt) : undefined;
     const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel ?? claudeModel, event.images, {
       ...(claudeEffort ? { effort: claudeEffort } : {}),
+      ...(fork ? { fork } : {}),
       // A guest's run only reads; it has nothing to send.
       ...(this.owners.isOwner(event.userOpenId) ? { systemNote: agentSendNote() } : {}),
     });
@@ -2343,7 +2378,7 @@ export class EventHandler {
     return level ? { consentLevel: level as ConsentLevel } : {};
   }
 
-  private buildAgentArgs(agentId: string, prompt: string, cwd: string, continuationToken?: string, consentLevel?: string, model?: string, images?: readonly string[], extras?: { effort?: string; systemNote?: string }): string[] {
+  private buildAgentArgs(agentId: string, prompt: string, cwd: string, continuationToken?: string, consentLevel?: string, model?: string, images?: readonly string[], extras?: { effort?: string; systemNote?: string; fork?: string }): string[] {
     return buildAgentArgs(agentId, prompt, cwd, continuationToken, consentLevel, model, images, extras);
   }
 
@@ -2501,7 +2536,11 @@ export class EventHandler {
     void this.ackReactions.clear(session.sourceMessageId);
     for (const id of this.mergedAckIds.get(session.sourceMessageId) ?? []) void this.ackReactions.clear(id);
     this.mergedAckIds.delete(session.sourceMessageId);
-    this.store.clearInflightCard(this.botId, userOpenId, threadId, session.agentId);
+    const sideQuestion = this.sideQuestions.delete(session.sourceMessageId);
+    if (!sideQuestion) {
+      this.store.clearInflightCard(this.botId, userOpenId, threadId, session.agentId);
+      if (session.agentId === 'claude-code' && session.state.terminalState === 'done') this.scheduleIdleCompact(userOpenId, threadId);
+    }
     this.activeSessions.delete(session.scopeKey);
     this.activeSessionsByMessageId.delete(session.sourceMessageId);
     this.activeSessionsByMessageId.delete(session.replyMessageId);
@@ -3250,6 +3289,78 @@ export class EventHandler {
   /** The cwd the next run of the thread would use. */
   private threadCwd(userOpenId: string, threadId: string): string {
     return this.store.getThreadBinding(this.botId, userOpenId, threadId)?.cwd ?? this.defaultCwd ?? process.cwd();
+  }
+
+  /**
+   * /btw <问题>: answered next to whatever the conversation is running, on a read-only fork of its
+   * claude session; the answer is not kept, so the conversation goes on as if it was not asked.
+   */
+  private async handleSideQuestion(event: MessageEvent, question: string): Promise<void> {
+    if (!question) {
+      await this.replySystemCard(event.messageId, 'Usage: /btw <问题>');
+      return;
+    }
+    const agentId = this.store.getThreadBinding(this.botId, event.userOpenId, event.threadId)?.agentId ?? 'claude-code';
+    const agent = this.registry.lookup('claude-code');
+    if (agentId !== 'claude-code' || !agent) {
+      await this.replySystemCard(event.messageId, '/btw 只对 claude-code 生效');
+      return;
+    }
+    // Forking needs claude's command line, which only runs through wb-runner build.
+    if (!this.runnerConfig) {
+      await this.replySystemCard(event.messageId, '/btw 需要 wb-runner, 这个 bot 的运行方式不支持');
+      return;
+    }
+    if (this.draining || this.heldForRestart) {
+      await this.replySystemCard(event.messageId, 'bot 马上要重启, 重启后再问');
+      return;
+    }
+    const scopeKey = `${this.scopeKey(event.userOpenId, event.threadId, agent.id)}:btw`;
+    if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey)) {
+      await this.replySystemCard(event.messageId, '上一个 /btw 还没答完, 等它结束再问');
+      return;
+    }
+    this.sideQuestions.add(event.messageId);
+    try {
+      await this.startAgentRun(event, agent, this.threadCwd(event.userOpenId, event.threadId), scopeKey, true);
+    } catch (error) {
+      if (!this.activeSessions.has(scopeKey)) this.sideQuestions.delete(event.messageId);
+      throw error;
+    }
+  }
+
+  /** /idlecompact: after a claude run of the thread ends, compact its session once it has been idle long enough. */
+  private scheduleIdleCompact(userOpenId: string, threadId: string): void {
+    const minutes = this.store.getThreadBinding(this.botId, userOpenId, threadId)?.idleCompactMinutes;
+    this.cancelIdleCompact(userOpenId, threadId);
+    if (!minutes) return;
+    const timer = setTimeout(() => {
+      this.idleCompactTimers.delete(`${userOpenId}:${threadId}`);
+      this.idleCompact(userOpenId, threadId).catch((error: unknown) => logger.warn({ userOpenId, threadId, error }, 'idle compact failed'));
+    }, minutes * 60_000);
+    timer.unref?.();
+    this.idleCompactTimers.set(`${userOpenId}:${threadId}`, timer);
+  }
+
+  private cancelIdleCompact(userOpenId: string, threadId: string): void {
+    const key = `${userOpenId}:${threadId}`;
+    const timer = this.idleCompactTimers.get(key);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.idleCompactTimers.delete(key);
+  }
+
+  private async idleCompact(userOpenId: string, threadId: string): Promise<void> {
+    if (this.draining || this.heldForRestart) return;
+    const binding = this.store.getThreadBinding(this.botId, userOpenId, threadId);
+    // A pending /fork or /rewind cuts the session as it is; compacting it first would move the cut.
+    if (!binding?.idleCompactMinutes || binding.agentId !== 'claude-code' || binding.forkAt) return;
+    if (this.activeSessionsForThread(userOpenId, threadId).length > 0) return;
+    if ([...this.followUps.keys()].some((key) => key.startsWith(`${userOpenId}:${threadId}:`))) return;
+    if (!this.store.getContinuation(this.botId, userOpenId, threadId, 'claude-code')) return;
+    const result = await this.runHeadless({ userOpenId, threadId, prompt: '/compact' });
+    if (result.error) logger.warn({ userOpenId, threadId, error: result.error }, 'idle compact did not finish');
+    else logger.info({ userOpenId, threadId }, 'compacted an idle claude session');
   }
 
   private async handleAdopt(event: MessageEvent, key: string | undefined): Promise<void> {

@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { approvalGateDir } from '../../../../packages/core/src/paths.js';
 import { claudeProjectDir } from '../commands/adopt.js';
@@ -39,4 +39,76 @@ export function restoreLegacyClaudeSession(dataDir: string, cwd: string, session
   mkdirSync(claudeProjectDir(cwd, env), { recursive: true });
   copyFileSync(legacy, target);
   return true;
+}
+
+/** One prompt of a claude session, as /rewind lists it. */
+export type ClaudeTurn = {
+  text: string;
+  /** The assistant message just before the prompt: `--resume-session-at` it to drop this turn and the ones after. */
+  cutAfter: string | null;
+};
+
+type SessionEntry = {
+  type?: string;
+  uuid?: string;
+  parentUuid?: string | null;
+  isMeta?: boolean;
+  isSidechain?: boolean;
+  isCompactSummary?: boolean;
+  message?: { content?: unknown };
+};
+
+/** What claude records as the user's message for its own bookkeeping: slash command echoes and their output. */
+const COMMAND_ECHO = /^<(command-name|command-message|local-command-)/;
+
+function promptText(entry: SessionEntry): string | null {
+  if (entry.type !== 'user' || entry.isMeta || entry.isSidechain || entry.isCompactSummary) return null;
+  const content = entry.message?.content;
+  if (typeof content === 'string') return COMMAND_ECHO.test(content.trimStart()) ? null : content;
+  if (!Array.isArray(content)) return null;
+  const blocks = content as Array<{ type?: string; text?: unknown }>;
+  // A tool result comes back as a user message too; it is not a prompt.
+  if (blocks.some((block) => block.type === 'tool_result')) return null;
+  const text = blocks.filter((block) => block.type === 'text' && typeof block.text === 'string').map((block) => block.text as string).join('\n');
+  return text && !COMMAND_ECHO.test(text.trimStart()) ? text : null;
+}
+
+/**
+ * The prompts of a claude session, oldest first, along the branch the session continues from (the
+ * last entry's chain). Stops at a compaction: nothing before it can be resumed from. Null when the
+ * session file is not there.
+ */
+export function listClaudeTurns(cwd: string, sessionId: string, env: NodeJS.ProcessEnv = process.env): ClaudeTurn[] | null {
+  if (!/^[0-9a-f-]{36}$/.test(sessionId)) return null;
+  const path = join(claudeProjectDir(cwd, env), `${sessionId}.jsonl`);
+  if (!existsSync(path)) return null;
+  const byUuid = new Map<string, SessionEntry>();
+  let last: SessionEntry | undefined;
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    let entry: SessionEntry;
+    try {
+      entry = JSON.parse(line) as SessionEntry;
+    } catch {
+      continue; // a line claude was still writing
+    }
+    if (!entry.uuid || entry.isSidechain) continue;
+    byUuid.set(entry.uuid, entry);
+    last = entry;
+  }
+  const chain: SessionEntry[] = [];
+  const seen = new Set<string>();
+  for (let entry = last; entry?.uuid && !seen.has(entry.uuid); entry = entry.parentUuid ? byUuid.get(entry.parentUuid) : undefined) {
+    seen.add(entry.uuid);
+    chain.push(entry);
+  }
+  chain.reverse();
+  const turns: ClaudeTurn[] = [];
+  let lastAssistant: string | null = null;
+  for (const entry of chain) {
+    if (entry.type === 'assistant') lastAssistant = entry.uuid ?? null;
+    const text = promptText(entry);
+    if (text !== null) turns.push({ text, cutAfter: lastAssistant });
+  }
+  return turns;
 }

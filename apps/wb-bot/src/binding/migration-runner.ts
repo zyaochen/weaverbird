@@ -13,8 +13,9 @@ import { migration010 } from './migrations/010-scheduled-task.js';
 import { migration011 } from './migrations/011-follow-up.js';
 import { migration012 } from './migrations/012-thread-model.js';
 import { migration013 } from './migrations/013-thread-worktree.js';
+import { migration014 } from './migrations/014-thread-fork.js';
 
-const ALL_MIGRATIONS: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008, migration009, migration010, migration011, migration012, migration013];
+const ALL_MIGRATIONS: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008, migration009, migration010, migration011, migration012, migration013, migration014];
 
 export const CURRENT_SCHEMA_VERSION = ALL_MIGRATIONS.length;
 

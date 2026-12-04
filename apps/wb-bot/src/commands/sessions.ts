@@ -11,12 +11,12 @@ function pad(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-function formatTime(ms: number): string {
+export function formatTime(ms: number): string {
   const date = new Date(ms);
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function uniqueName(base: string, taken: ReadonlySet<string>): string {
+export function uniqueName(base: string, taken: ReadonlySet<string>): string {
   if (!taken.has(base)) return base;
   for (let i = 2; ; i += 1) {
     if (!taken.has(`${base} (${i})`)) return `${base} (${i})`;
