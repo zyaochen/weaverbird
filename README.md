@@ -211,6 +211,8 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 
 **回答 agent 的提问。** `claude` 想先问清楚再做时（它的 AskUserQuestion 工具），运行卡下面会弹出提问卡：只有一个单选题时每个选项是一个按钮，否则是下拉框加一个「其他」输入框。点选项、提交表单，或者直接在话题里回复一句话都算回答，答完 `claude` 接着这一轮做。30 分钟没人回答，它会把问题写进回复然后结束这一轮。
 
+**让 `codex` 也能提问（实验）。** 在配置里加 `WB_CODEX_TRANSPORT=app-server`，`codex` 改走 `codex app-server`：它的提问（`request_user_input` 工具）同样弹提问卡，它要跳出沙箱执行的命令和改动交给审批卡那套规则判断；`/mode` 和 `/effort`（`none` 到 `xhigh`）也对它生效。注意默认的 `auto` 在这个模式下是不加沙箱运行，比 `codex exec` 放得更开，审批卡仍拦那四类操作。不设时一切照旧。
+
 **在云文档评论里提问。** 在 doc / docx / sheet 的评论里 @ 机器人，答案回在同一个评论线程。
 
 **升级。** 用 `npm i -g` 装的 bot，运行 `wb-bot upgrade` 查 npm 上的最新版本，确认后安装，再等正在跑的任务都结束后重启服务；`--check` 只查不装，`--yes` 不再询问。在飞书里，主人发 `/upgrade` 看当前版本和最新版本，`/upgrade now` 直接装并在空闲时重启。bot 每天查一次新版本，有新版时私聊每位主人一次，`/status` 和 `wb-bot doctor` 里也会写；`WB_UPDATE_CHECK=0` 关掉。
@@ -266,6 +268,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `WB_ASR_BASE_URL` | 无（不转写） | 语音转写接口的地址，OpenAI 兼容，比如 `https://api.openai.com/v1` |
 | `WB_ASR_API_KEY` / `WB_ASR_MODEL` / `WB_ASR_LANGUAGE` | 无 / `whisper-1` / 无 | 转写接口的密钥、模型和语言 |
 | `WB_UPDATE_CHECK` | 开 | 设为 `0` 时不查新版本 |
+| `WB_CODEX_TRANSPORT` | 无（`codex exec`） | 设为 `app-server` 时 `codex` 改走 `codex app-server`，能提问，`/mode` 生效（实验） |
 
 ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础变量，加上 `ANTHROPIC_*`、`OPENAI_*`、`GEMINI_API_KEY`、`GOOGLE_*` 等常见的模型凭证，再加 `WB_ACP_ENV` 里列的名字。`WB_`、`LARK_`、`FEISHU_` 开头的变量写进 `WB_ACP_ENV` 也不会传。
 
@@ -282,7 +285,7 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 - **agent 默认不逐步确认。** `WB_CLAUDE_CONSENT_LEVEL` 默认是 `auto`，`claude` 以 `bypassPermissions` 运行，读写文件、执行命令都不会停下来问。只有上面说的四类操作会弹审批卡，而且是按命令文本判断的：删除只认直接写出来的 `rm`，`find -delete` 或脚本里的删除拦不住。想让它只出方案不动手，设为 `plan-only`，或者只在某个对话里发 `/mode plan`。`codex` 通过 `codex exec` 调用，沙箱和审批按 `codex` 自己的配置。
 - **bot 里的 `claude` 用你自己的配置。** 它读你的 `~/.claude`：CLAUDE.md、rules、skills、hooks 和 `permissions` 里的规则都生效，审批卡用的 hook 通过 `--settings` 叠加在上面。不想让 bot 读这些，在配置文件里设 `CLAUDE_CONFIG_DIR` 指向另一个目录。
 - **ACP agent 的审批靠它自己来问。** bot 只有在 agent 发来权限请求时才能拦，所以每一轮开始时会把 agent 切到它的「先问再做」模式（模式 id 是 `default`、`ask` 或 `manual` 的那个），请求再交给审批卡同一套规则判断。没有这种模式、或者自己不发权限请求的 agent，审批卡拦不住它。bot 不向 ACP agent 提供文件读写、终端和 MCP 服务，agent 用自己的工具；图片附件只把本地路径写进消息。实测过 `claude-agent-acp`（续接、`/mode plan`、审批拒绝和放行）；Gemini CLI、OpenCode 只按协议对接，没有实机跑过。`codex-acp` 0.16 在我的电脑上读不了 `~/.codex` 的配置，没跑起来。卡片页脚的费用是 agent 自己报的（只显示美元），通过网关换了模型时可能不准。
-- **提问卡只对 `claude` 有效。** `codex` 没有这类提问工具；ACP agent 的提问不会弹卡。只有发起这一轮的人能回答；直接回复文字时，同一句话会作为每个问题的答案。
+- **提问卡对 `claude` 有效，`codex` 要开 `WB_CODEX_TRANSPORT=app-server`。** `codex exec` 会替用户回一个空答案；ACP agent 的提问不会弹卡。app-server 通道是 `codex` 自己标的实验功能，提问工具还在开发中（按 codex-cli 0.142.5 核对），只在本机用模拟的模型接口实测过，没在飞书里跑过；以后 `codex` 改了协议，这条通道可能失效，去掉这个配置就回到 `codex exec`。只有发起这一轮的人能回答；直接回复文字时，同一句话会作为每个问题的答案。
 - **`/adopt` 接上后，对话的工作目录跟着换。** Claude Code 按目录找会话，所以接上别的目录的会话时，这个对话的 `/cwd` 会切到那个目录，`/etc`、`~/.ssh` 这类受保护的目录除外。接上之后两边是同一个会话，不要同时在电脑和飞书里用；会话刚写过（2 分钟内）时卡片上会提醒它可能还开着。
 - **定时任务只在 bot 运行时触发。** 电脑休眠或 bot 停着时错过的时间点不补跑；上一次还没跑完时，这一次跳过，`/cron list` 里记为「上一轮没跑完, 跳过」。每人最多 20 个任务，内容不超过 2000 字，不能以 `/` 开头。设了 `WB_ALLOWED_OPEN_IDS` 后，登记人不在名单里的任务会被停用。一次性任务是例外：bot 停着时错过的，启动后补跑一次。`--if` 的命令用 `/bin/sh -c` 跑，超时后整组进程会被杀掉，个别情况下 shell 本身会多跑完几行；超时一律按「不满足」处理。
 - **分叉、回退、`/btw` 和空闲压缩都只对 `claude` 有效。** `/rewind` 读的是本机 `~/.claude/projects` 里的会话文件，找不到就不能回退。`/btw` 的回答和空闲压缩的计时都不跨 bot 重启：重启时还没答完的 `/btw` 卡片不会恢复，还没到点的压缩不再执行。
