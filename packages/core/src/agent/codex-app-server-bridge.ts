@@ -341,6 +341,8 @@ export function startCodexAppServerBridge(options: CodexAppServerBridgeOptions):
   const mapper = new CodexAppServerMapper();
   let threadId: string | undefined;
   let turnId: string | undefined;
+  /** Token usage that arrived before turn/start answered with the turn id; sorted out once it has. */
+  const earlyUsage: Array<{ turnId: unknown; params: unknown }> = [];
   let cancelled = false;
   let interruptSent = false;
   let lastError: AgentEvent | undefined;
@@ -472,8 +474,13 @@ export function startCodexAppServerBridge(options: CodexAppServerBridgeOptions):
         }
         return;
       }
-      // Token usage replayed for an earlier turn arrives before this turn has an id; skip it.
-      if (method === 'thread/tokenUsage/updated' && (!turnId || record['turnId'] !== turnId)) return;
+      // Usage replayed for an earlier turn is skipped. The turn's own usage can come in before
+      // turn/start's answer has been read, so it waits for the turn id.
+      if (method === 'thread/tokenUsage/updated' && !turnId) {
+        earlyUsage.push({ turnId: record['turnId'], params });
+        return;
+      }
+      if (method === 'thread/tokenUsage/updated' && record['turnId'] !== turnId) return;
       if (method === 'item/started') {
         const item = asRecord(record['item']);
         if (item?.['type'] === 'fileChange' && typeof item['id'] === 'string') changesByItem.set(item['id'], item);
@@ -547,6 +554,9 @@ export function startCodexAppServerBridge(options: CodexAppServerBridgeOptions):
         ...(options.effort ? { effort: options.effort } : {}),
       }));
       turnId = readString(asRecord(started?.['turn'])?.['id']);
+      for (const early of earlyUsage.splice(0)) {
+        if (turnId && early.turnId === turnId) for (const event of mapper.map('thread/tokenUsage/updated', early.params)) emit(event);
+      }
       if (cancelled) {
         interrupt();
         return 130;
