@@ -1,4 +1,4 @@
-export type CliCommand = 'init' | 'doctor' | 'service' | 'send';
+export type CliCommand = 'init' | 'doctor' | 'service' | 'send' | 'upgrade';
 export type ServiceAction = 'install' | 'uninstall' | 'status' | 'restart';
 
 export type CliArgs = {
@@ -12,11 +12,17 @@ export type CliArgs = {
   now?: boolean;
   /** service restart: how long to wait for the runs, in minutes. */
   timeoutMinutes?: number;
+  /** upgrade: only report whether a newer version is out. */
+  check?: boolean;
+  /** upgrade: do not ask before installing. */
+  yes?: boolean;
+  /** upgrade: this version instead of the latest. */
+  version?: string;
   /** send: everything after `send`, as given. */
   sendArgs?: string[];
 };
 
-const COMMANDS: readonly string[] = ['init', 'doctor', 'service', 'send'];
+const COMMANDS: readonly string[] = ['init', 'doctor', 'service', 'send', 'upgrade'];
 const SERVICE_ACTIONS: readonly string[] = ['install', 'uninstall', 'status', 'restart'];
 
 export const USAGE = [
@@ -28,6 +34,9 @@ export const USAGE = [
   '                                          装成开机自启的后台服务 (macOS launchd / Linux systemd --user)',
   '  wb-bot service restart [--bot <botId>] [--timeout <分钟>] [--now]',
   '                                          等在跑的任务都结束再重启 (默认最多等 30 分钟); --now 立即重启, 会停掉在跑的任务',
+  '  wb-bot upgrade [--check] [--yes] [--version <版本>] [--bot <botId>] [--timeout <分钟>]',
+  '                                          从 npm 官方源升级 (只限 npm 全局安装), 装好后等在跑的任务都结束再重启服务;',
+  '                                          --check 只看有没有新版本, --yes 不再确认, --bot 只重启这个 bot 的服务',
   '  wb-bot send [文字] [--file <路径>]...     任务进行中往发起它的飞书对话发一条消息、图片或文件 (agent 在任务里用)',
 ].join('\n');
 
@@ -49,6 +58,16 @@ export function parseArgs(argv: string[]): CliArgs {
     if (a === '--force') { out.force = true; continue; }
     if (a === '--dry-run') { out.dryRun = true; continue; }
     if (a === '--now') { out.now = true; continue; }
+    if (out.command === 'upgrade') {
+      if (a === '--check') { out.check = true; continue; }
+      if (a === '--yes' || a === '-y') { out.yes = true; continue; }
+      if (a === '--version') {
+        const v = argv[++i];
+        if (!v || v.startsWith('-')) throw new Error('--version requires a value');
+        out.version = v.replace(/^v/, '');
+        continue;
+      }
+    }
     if (a === '--timeout') {
       const v = Number(argv[++i]);
       if (!Number.isFinite(v) || v <= 0) throw new Error('--timeout requires a number of minutes');

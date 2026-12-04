@@ -12,6 +12,9 @@ import { CWD_DENYLIST, validateCwd } from '../security/cwd-guard.js';
 import { ownersFromEnv, parseAllowedOpenIds } from '../security/sender-allowlist.js';
 import { FEISHU_SETUP_CHECKLIST } from './setup-checklist.js';
 import { nativeModuleHint } from './preflight.js';
+import { npmResolveVersion } from '../upgrade/upgrade.js';
+import { updateCheckEnabled } from '../upgrade/update-notice.js';
+import { compareVersions, isValidVersion, runningVersion } from '../upgrade/version.js';
 
 export type CheckStatus = 'ok' | 'warn' | 'error';
 /** `notes` are printed on their own indented lines under the detail. */
@@ -26,6 +29,9 @@ export interface DoctorDeps {
   /** Tenant scopes the app has been granted (application/v6/scopes). */
   fetchGrantedScopes: (appId: string, appSecret: string) => Promise<string[]>;
   openSqlite: () => void;
+  /** The running weaverbird version and a lookup of the latest published one; no version row without them. */
+  currentVersion?: string;
+  latestVersion?: () => Promise<string | null>;
 }
 
 const MIN_NODE_MAJOR = 22;
@@ -154,6 +160,20 @@ function checkAllowlist(config: BotConfig): CheckResult {
   }
 }
 
+async function checkVersion(current: string, latestVersion: (() => Promise<string | null>) | undefined): Promise<CheckResult> {
+  const name = '版本';
+  if (!latestVersion) return { name, status: 'ok', detail: `${current} (WB_UPDATE_CHECK=0, 没查新版本)` };
+  let latest: string | null;
+  try {
+    latest = await latestVersion();
+  } catch (error) {
+    return { name, status: 'ok', detail: `${current} (查不到 npm 上的最新版本: ${errorMessage(error)})` };
+  }
+  if (!latest) return { name, status: 'ok', detail: `${current} (查不到 npm 上的最新版本)` };
+  if (!isValidVersion(current) || compareVersions(latest, current) <= 0) return { name, status: 'ok', detail: `${current}, 是最新版本` };
+  return { name, status: 'warn', detail: `${current}, npm 上有新版本 ${latest}`, notes: ['wb-bot upgrade 升级 (npm 全局安装的); 源码运行的 git pull 后重新 build'] };
+}
+
 export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<CheckResult[]> {
   const results: CheckResult[] = [];
   const major = Number.parseInt(deps.nodeVersion.replace(/^v/, ''), 10);
@@ -188,6 +208,11 @@ export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<
     } else {
       results.push({ name: '默认工作目录', status: 'warn', detail: '未设置 WB_DEFAULT_CWD, 会退回 bot 启动目录' });
     }
+  }
+
+  if (deps.currentVersion) {
+    const checkOn = updateCheckEnabled({ WB_UPDATE_CHECK: config?.extraEnv['WB_UPDATE_CHECK'] ?? process.env['WB_UPDATE_CHECK'] });
+    results.push(await checkVersion(deps.currentVersion, checkOn ? deps.latestVersion : undefined));
   }
 
   const dataDir = config?.extraEnv['WB_DATA_DIR']?.trim() || deps.dataDir;
@@ -241,6 +266,8 @@ export async function runDoctorCommand(botId: string, configDir: string): Promis
       return (result.data?.scopes ?? []).filter((scope) => scope.scope_type === 'tenant' && scope.grant_status === 1).map((scope) => scope.scope_name);
     },
     openSqlite: () => new Database(':memory:').close(),
+    currentVersion: runningVersion(),
+    latestVersion: () => npmResolveVersion('latest'),
   });
   console.log(`wb-bot doctor · bot ${botId}\n`);
   console.log(renderDoctorReport(results));

@@ -218,6 +218,11 @@ export function restartStatusPath(dataDir: string, botId: string): string {
   return join(dataDir, 'service', botId, 'restart-status.json');
 }
 
+/** The bot's last new-version check and the version it already told its owners about. */
+export function updateCheckPath(dataDir: string, botId: string): string {
+  return join(dataDir, 'service', botId, 'update-check.json');
+}
+
 export function auditWalDir(dataDir: string): string {
   return join(dataDir, 'wal', 'audit');
 }

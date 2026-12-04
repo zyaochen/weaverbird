@@ -184,7 +184,7 @@ export class Supervisor {
     state.drainReader = null;
 
     const child = this.spawnFn(this.opts.bin, [this.opts.mainJs, '--bot', state.botId], {
-      env: { ...this.opts.baseEnv, BOT_ID: state.botId, WB_MODE: 'multi-bot' },
+      env: { ...this.opts.baseEnv, BOT_ID: state.botId, WB_MODE: 'multi-bot', WB_SUPERVISED: '1' },
       stdio: ['ignore', 'pipe', 'inherit'],
       detached: false,
     });
