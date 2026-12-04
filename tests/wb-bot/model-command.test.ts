@@ -76,6 +76,26 @@ describe('/model and /effort', () => {
     await expect(runCommand('/model opus', ctx({ isOwner: false }))).resolves.toBe('这个命令只有机器人的主人能用');
   });
 
+  it('lets /effort set codex\'s effort when codex runs over app-server', async () => {
+    const saved = process.env['WB_CODEX_TRANSPORT'];
+    process.env['WB_CODEX_TRANSPORT'] = 'app-server';
+    try {
+      store.setCurrentAgent('default', 'u1', 't1', 'codex');
+      await expect(runCommand('/effort', ctx())).resolves.toContain('/effort none|minimal|low|medium|high|xhigh');
+      await expect(runCommand('/effort max', ctx())).resolves.toBe('Usage: /effort none|minimal|low|medium|high|xhigh|default');
+      await expect(runCommand('/effort minimal', ctx())).resolves.toContain('已切到 effort minimal');
+      expect(store.getThreadBinding('default', 'u1', 't1')?.effort).toBe('minimal');
+      await expect(runCommand('/effort default', ctx())).resolves.toBe('已回到 codex 默认的 effort');
+      // claude keeps its own levels.
+      store.setCurrentAgent('default', 'u1', 't2', 'claude-code');
+      await expect(runCommand('/effort max', ctx({ threadId: 't2' }))).resolves.toContain('已切到 effort max');
+      await expect(runCommand('/effort minimal', ctx({ threadId: 't2' }))).resolves.toContain('Usage: /effort low|medium|high|xhigh|max');
+    } finally {
+      if (saved === undefined) delete process.env['WB_CODEX_TRANSPORT'];
+      else process.env['WB_CODEX_TRANSPORT'] = saved;
+    }
+  });
+
   it('puts the model and effort on the claude command line, after any configured --model', () => {
     const args = buildAgentArgs('claude-code', 'hi', '/w', undefined, 'auto', 'sonnet', [], { effort: 'high' });
     expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'sonnet']);

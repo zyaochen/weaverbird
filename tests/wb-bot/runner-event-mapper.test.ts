@@ -47,6 +47,27 @@ describe('runnerEventMapper', () => {
     expect(events.at(-1)).toMatchObject({ type: 'error', message: 'child exited with code 1' });
   });
 
+  it('passes the AgentEvent lines of the codex app-server bridge through', () => {
+    const map = runnerEventMapper('codex', { cwd: '/tmp/p' });
+    // As wb-runner writes the bridge's stdout: AgentEvents plus schemaVersion.
+    const lines = [
+      { type: 'system', continuationToken: 'thr-1', cwd: '/tmp/p', model: 'gpt-5.4', schemaVersion: 1 },
+      { type: 'thinking', delta: 'hmm', schemaVersion: 1 },
+      { type: 'tool_use', id: 'c1', name: 'shell', input: { command: 'ls' }, schemaVersion: 1 },
+      { type: 'tool_progress', id: 'c1', schemaVersion: 1 },
+      { type: 'tool_result', id: 'c1', output: 'a', isError: false, schemaVersion: 1 },
+      { type: 'text', delta: 'done it', schemaVersion: 1 },
+      { type: 'usage', inputTokens: 3, outputTokens: 1, schemaVersion: 1 },
+      { type: 'done', continuationToken: 'thr-1', schemaVersion: 1 },
+      { type: 'error', message: 'Quota exceeded', code: 'rate_limit', recoverable: true, schemaVersion: 1 },
+    ];
+    expect(lines.flatMap((line) => map(line))).toEqual(lines);
+    // codex exec's own error lines (no code) still go through the exec mapper.
+    expect(map({ type: 'error', message: 'stream disconnected: network' })).toEqual([
+      { type: 'error', message: 'stream disconnected: network', code: 'network', recoverable: true },
+    ]);
+  });
+
   it('passes events through unchanged for agents without a mapper', () => {
     const map = runnerEventMapper(undefined, { cwd: '/tmp/p' });
     const raw = { type: 'assistant', message: {} };

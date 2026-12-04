@@ -1,3 +1,5 @@
+import { CODEX_EFFORT_LEVELS } from '../../../../packages/core/src/agent/codex-app-server-bridge.js';
+import { codexUsesAppServer } from '../config/codex-transport.js';
 import type { CommandContext } from './router.js';
 
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/\-[\]]{0,79}$/;
@@ -35,23 +37,29 @@ export function handleModel(args: string[], ctx: CommandContext): string {
   return `已切到模型 ${arg}\n只影响这个对话, 从下一条消息开始; 恢复用 /model default.`;
 }
 
-/** /effort [level|default]: claude's reasoning effort for this conversation. */
+/** /effort [level|default]: the reasoning effort for this conversation, for claude-code, and for codex behind app-server. */
 export function handleEffort(args: string[], ctx: CommandContext): string {
   const binding = ctx.store.getThreadBinding(ctx.botId, ctx.userOpenId, ctx.threadId);
   const arg = (args[0] ?? '').toLowerCase();
+  const agentId = currentAgentId(ctx);
+  const codex = agentId === 'codex' && codexUsesAppServer();
+  const levels: readonly string[] = codex ? CODEX_EFFORT_LEVELS : EFFORT_LEVELS;
+  const defaultName = codex ? 'codex' : 'claude';
   if (!arg) {
     return [
-      `当前 effort: ${binding?.effort ?? 'claude 默认'}`,
-      `切换: /effort ${EFFORT_LEVELS.join('|')} · 恢复: /effort default`,
-      '只对 claude-code 生效.',
+      `当前 effort: ${binding?.effort ?? `${defaultName} 默认`}`,
+      `切换: /effort ${levels.join('|')} · 恢复: /effort default`,
+      codexUsesAppServer() ? '对 claude-code 和 codex 生效.' : '只对 claude-code 生效.',
     ].join('\n');
   }
-  if (currentAgentId(ctx) !== 'claude-code') return '/effort 只对 claude-code 生效';
+  if (agentId !== 'claude-code' && !codex) {
+    return codexUsesAppServer() ? '/effort 只对 claude-code 和 codex 生效' : '/effort 只对 claude-code 生效';
+  }
   if (arg === 'default' || arg === 'reset') {
     ctx.store.setThreadOption(ctx.botId, ctx.userOpenId, ctx.threadId, 'effort', null);
-    return '已回到 claude 默认的 effort';
+    return `已回到 ${defaultName} 默认的 effort`;
   }
-  if (!(EFFORT_LEVELS as readonly string[]).includes(arg)) return `Usage: /effort ${EFFORT_LEVELS.join('|')}|default`;
+  if (!levels.includes(arg)) return `Usage: /effort ${levels.join('|')}|default`;
   ctx.store.setThreadOption(ctx.botId, ctx.userOpenId, ctx.threadId, 'effort', arg);
   return `已切到 effort ${arg}\n只影响这个对话, 从下一条消息开始; 恢复用 /effort default.`;
 }

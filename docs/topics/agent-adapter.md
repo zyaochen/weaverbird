@@ -443,6 +443,24 @@ W2 plan v1 / v1.5 对 §11.5 / §11.6 字段提案的决议:
 
 consentLevel 映射: plan-only 时切到 agent 的 plan 模式; 有审批钩子时切到 agent 的 `default` / `ask` / `manual` 模式, 否则 agent 在自己的 auto 模式下不会发权限请求, 审批钩子就拦不到。桥接不声明 fs / terminal 能力, 不传 MCP server。
 
+## 附: codex app-server 传输 (0.3.0, 实验)
+
+`WB_CODEX_TRANSPORT=app-server` 时, wb-bot 的 codex 不跑 `codex exec`, 而是经 wb-runner 启动 codex app-server 桥接 (`packages/core/src/agent/codex-app-server-main.ts`), 桥接再起 `codex app-server` 并充当它的 JSON-RPC client。不改 `types.ts` 契约; 未设置时 exec 路径不变。只接了 wb-runner 生产路径, `CodexAgent` 的 pipe 路径 (wb-cli) 仍是 exec。codex 把 app-server 标为 experimental, request_user_input 标为 under development (codex-cli 0.142.5 验证)。
+
+| app-server | AgentEvent / 行为 |
+|---|---|
+| `thread/start` / `thread/resume` 返回的 thread id | `system{continuationToken, model}` 和 `done{continuationToken}`; 与 `codex exec` 的 thread id 同一种, 两种传输可互相续接 |
+| `item/agentMessage/delta` / `item/reasoning/summaryTextDelta` / `turn/plan/updated` | `text` / `thinking` / `thinking`("计划:" 清单) |
+| `item/started` / `item/completed` (commandExecution / fileChange / mcpToolCall) | `tool_use` / `tool_result` (failed / declined / 非零退出码为 isError); 输出增量节流成 `tool_progress` |
+| `thread/tokenUsage/updated` (本轮的 `last` 累加) | 轮末一次 `usage` |
+| `turn/completed` failed / `error{willRetry:false}` | `error`, code 由 `codexErrorInfo` 映射 |
+| `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` | PreToolUse 审批门已放行同一 item 时直接 accept (避免第二张卡); 否则转成 `Bash {command}` / `Write`·`Edit {file_path}` 交审批钩子; plan-only 或无钩子时 decline |
+| `item/tool/requestUserInput` | 转成 `AskUserQuestion {questions}` 交审批钩子 (问题卡), 答案按问题文本映射回问题 id; 超时 / 拒绝回 `{answers:{}}` |
+| 其他服务端请求 | elicitation decline, v1 审批 denied, 其余 -32601 |
+| SIGTERM | `turn/interrupt`, 最多等 200ms, 250ms 内退出, 不发终态事件 |
+
+consentLevel 映射 (`/mode` 和 `WB_CLAUDE_CONSENT_LEVEL` 在此模式下也作用于 codex): plan-only → read-only 沙箱 + approval never (与 exec 的 `CODEX_READ_ONLY_ARGS` 一致); normal / relaxed → workspace-write + on-request; auto → danger-full-access + never (对齐 claude 的 bypassPermissions, 审批门仍在)。审批门是 `-c` 注入的 PreToolUse 钩子; app-server 不认 `--dangerously-bypass-hook-trust` 和 `-c bypass_hook_trust`, 桥接在有审批钩子时于 `thread/start` / `thread/resume` 的 `config` 里带 `bypass_hook_trust: true`。
+
 ---
 
 ## 12. 文档元数据
@@ -455,6 +473,7 @@ consentLevel 映射: plan-only 时切到 agent 的 plan 模式; 有审批钩子�
 - **修订方式**:
   - **2026-05-30 v0.3-draft (Phase 4 C2)**: §11.5 #21-#27 v0.3 字段决议 (来源 W2 plan v1 + Phase 2 review B.H-2 / A.H-4 / B.M-4-a / D.M-3 / 决断 7 / 决断 §二.2); §11.7 (新) 决议汇总; §12 元数据更新.
   - **2026-12-02 (0.2.0)**: 追加「附: ACP agent 接入」, 记录 `AcpAgent` 与 ACP 桥接的事件映射和 consentLevel 映射.
+  - **2026-12-04 (0.3.0)**: 追加「附: codex app-server 传输」, 记录 opt-in 的 app-server 桥接的事件、审批、问题与 consentLevel 映射.
   - 后续修订: 以独立 plan / PR 形式提交.
 - **不引用范围**: 本文档不引用 `reviews/` 目录任何文件作为论据 (引用 `plans/` + `docs/topics/` + `docs/process/` + `docs/product-strategy.md` 合法)
 - **关联文档**:

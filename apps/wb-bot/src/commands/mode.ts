@@ -1,3 +1,4 @@
+import { codexUsesAppServer } from '../config/codex-transport.js';
 import type { CommandContext } from './router.js';
 
 type BotConsentLevel = 'plan-only' | 'normal' | 'relaxed' | 'auto';
@@ -44,7 +45,7 @@ export function handleMode(args: string[], ctx: CommandContext): string {
       `当前模式: ${describe(effective)}`,
       binding?.consentLevel ? `(这个对话用 /mode 设过; 配置默认是 ${describe(configured)})` : '(配置默认)',
       '切换: /mode plan · /mode auto · /mode default 回到配置默认',
-      '对 claude-code 和 ACP agent 生效, 从下一条消息开始.',
+      codexUsesAppServer() ? '对 claude-code、ACP agent 和 codex 生效, 从下一条消息开始.' : '对 claude-code 和 ACP agent 生效, 从下一条消息开始.',
     ].join('\n');
   }
   if (arg === 'default' || arg === 'reset') {

@@ -43,6 +43,8 @@ export type ApprovalHookFiles = {
   claudeSettingsPath: string;
   codexHome: string;
   codexRuntimeArgs: string[];
+  /** `-c` overrides for `codex app-server` (WB_CODEX_TRANSPORT=app-server). */
+  codexAppServerArgs: string[];
 };
 
 type ParsedCodexConfig = {
@@ -248,6 +250,24 @@ function buildCodexRuntimeArgs(wrapperScriptPath: string, sourceConfigRaw: strin
   return args;
 }
 
+// `-c` overrides for `codex app-server`, the opt-in transport (WB_CODEX_TRANSPORT=app-server).
+//
+// Unlike exec, app-server takes neither `--ignore-user-config` nor
+// `--dangerously-bypass-hook-trust`, so it reads `$CODEX_HOME/config.toml` (the one
+// buildCodexConfig writes: the user's config without its hooks, plus the approval hook) and
+// model / provider need no re-injection. The PreToolUse hook is still passed as `-c` so it does
+// not depend on that file; hook trust is bypassed per thread by the bridge
+// (`config.bypass_hook_trust` on thread/start and thread/resume), since app-server ignores a
+// `-c bypass_hook_trust` override. request_user_input is enabled only here: exec answers it with
+// nothing, app-server asks the client, which turns it into a question card.
+function buildCodexAppServerArgs(wrapperScriptPath: string): string[] {
+  return [
+    '-c', 'features.hooks=true',
+    '-c', buildCodexPreToolUseOverride(wrapperScriptPath),
+    '-c', 'features.default_mode_request_user_input=true',
+  ];
+}
+
 function getEntryKind(path: string): 'dir' | 'file' | 'other' {
   const stat = lstatSync(path);
   if (stat.isDirectory()) return 'dir';
@@ -345,6 +365,7 @@ export function prepareApprovalHookFiles(options: {
   // the live hooks/model/model_providers come from the `-c` argv, not this file.
   writeFileSync(codexConfigPath, buildCodexConfig(wrapperScriptPath, sourceConfigRaw));
   const codexRuntimeArgs = buildCodexRuntimeArgs(wrapperScriptPath, sourceConfigRaw);
+  const codexAppServerArgs = buildCodexAppServerArgs(wrapperScriptPath);
 
-  return { wrapperScriptPath, claudeSettingsPath, codexHome, codexRuntimeArgs };
+  return { wrapperScriptPath, claudeSettingsPath, codexHome, codexRuntimeArgs, codexAppServerArgs };
 }

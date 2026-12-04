@@ -26,7 +26,15 @@ export function runnerEventMapper(agentId: string | undefined, req: Pick<RunRequ
       // claude 原始流没有顶层 error, 这里的 error 只可能是 wb-runner 补的.
       return type === 'error' ? [raw as unknown as AgentEvent] : mapClaude(raw);
     }
-    if (agentId === 'codex') return mapCodexStreamEvent(raw, { prompt: '', ...req });
+    if (agentId === 'codex') {
+      // The codex app-server bridge (WB_CODEX_TRANSPORT=app-server) already writes AgentEvents.
+      // `codex exec --json` prints neither `system` nor `tool_progress` lines, and its error lines
+      // have no `code`, so these pass through without touching the exec path.
+      if (type === 'system' || type === 'tool_progress' || (type === 'error' && typeof raw['code'] === 'string')) {
+        return [raw as unknown as AgentEvent];
+      }
+      return mapCodexStreamEvent(raw, { prompt: '', ...req });
+    }
     return [raw as unknown as AgentEvent];
   };
 }
