@@ -1,5 +1,6 @@
 import pino from 'pino';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { AgentAdapter, AgentEvent, AgentRegistry, AgentRun, ConsentLevel } from '../../../../packages/core/src/index.js';
 import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS } from '../../../../packages/core/src/index.js';
@@ -24,7 +25,7 @@ import { runCommand } from '../commands/router.js';
 import { resolveConsentLevel } from '../commands/mode.js';
 import { archiveCurrentSession } from '../commands/sessions.js';
 import { allocateSessionShortId, createInitialState, reduceStreamState, type StreamState } from './stream-state.js';
-import { FOLLOW_UP_INTERRUPT_ACTION, RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, buttonRow, callbackButton, renderCard, renderContinuationCard } from './card-renderer.js';
+import { CWD_WAIT_SKIP_ACTION, FOLLOW_UP_INTERRUPT_ACTION, RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, buttonRow, callbackButton, renderCard, renderContinuationCard } from './card-renderer.js';
 import { ARTIFACT_MAX_BYTES, artifactLabel, findArtifacts } from './artifacts.js';
 import { CardPipeline } from './card-pipeline.js';
 import { validateCwd } from '../security/cwd-guard.js';
@@ -67,6 +68,7 @@ import { toChatTopicKey } from './topic-key.js';
 import type { ApiMessageItem } from '@larksuiteoapi/node-sdk';
 import type { InboundResource } from './message-parser.js';
 import { MediaCache, type ResourceDownloadType } from './media-cache.js';
+import { cwdLockEnabled, cwdLockKey } from './cwd-lock.js';
 import { buildAgentInput } from './inbound-context.js';
 import { AckReactions } from './reaction.js';
 import { mergeMessageEvents } from './pending-queue.js';
@@ -425,7 +427,20 @@ type FollowUp = {
   rowId?: number;
   /** Its notice already says it waits for the restart. */
   heldNotice?: boolean;
+  /** Its notice already says it waits for another conversation's run in the same repo. */
+  cwdNotice?: boolean;
+  /** The sender chose not to wait for that run. */
+  ignoreCwdLock?: boolean;
 };
+
+/** The repo or directory a run may write in; writes is false for plan mode, or with the lock off. */
+type RunLock = { lockKey: string; writes: boolean };
+
+function cwdWaitNotice(lockKey: string): string {
+  const home = homedir();
+  const where = lockKey === home || lockKey.startsWith(`${home}/`) ? `~${lockKey.slice(home.length)}` : lockKey;
+  return `⏳ 另一个对话正在 ${where} 里跑任务, 这条等它结束再开始, 免得两边同时改文件`;
+}
 
 const RESTART_HOLD_NOTICE = '⏳ bot 马上要重启, 这条已排队, 重启后自动处理';
 
@@ -626,6 +641,9 @@ export class EventHandler {
   private draining = false;
   /** `wb-bot service restart` is waiting for the runs to end: new messages queue until the restart. */
   private heldForRestart = false;
+  /** Where each going run may write; a run of another conversation that would write there waits. */
+  private readonly runLocks = new Map<string, RunLock>();
+  private readonly cwdLock = cwdLockEnabled();
 
   constructor(
     private readonly registry: AgentRegistry,
@@ -1275,7 +1293,8 @@ export class EventHandler {
     } else {
       // C3: busy check per (user, thread, agent). 进行中就排队, 本轮结束后合并成下一轮.
       // 起跑中 (卡片还在创建、session 还没注册) 和等待接续排队消息的 scope 同样算忙, 否则会并发起两轮.
-      if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey) || this.followUps.has(scopeKey)) {
+      if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey) || this.followUps.has(scopeKey)
+        || this.cwdHolder(scopeKey, this.runLock(event.userOpenId, event.threadId, agent.id, cwd))) {
         await this.enqueueFollowUp(scopeKey, {
           event: { ...event, ...inputExtras, text: promptText },
           agent,
@@ -1338,6 +1357,7 @@ export class EventHandler {
   ): Promise<void> {
     const startToken = Symbol(scopeKey);
     this.startingScopes.set(scopeKey, startToken);
+    this.runLocks.set(scopeKey, this.runLock(effectiveEvent.userOpenId, effectiveEvent.threadId, agent.id, cwd));
     try {
       this.ackReactions.add(effectiveEvent.messageId);
       if (effectiveEvent.mergedMessageIds && effectiveEvent.mergedMessageIds.length > 0) {
@@ -1360,6 +1380,7 @@ export class EventHandler {
         await this.handleMessageViaPipe(effectiveEvent, agent, cwd, replyMessageId, scopeKey, isAgentOverride, forcedRunId);
       }
     } catch (error) {
+      if (!this.activeSessions.has(scopeKey)) this.runLocks.delete(scopeKey);
       // 起跑就失败 (没注册 session, 不会走 cleanupSession): 起跑窗口里排进来的消息要接着处理, 不能一直挂着.
       if (!this.activeSessions.has(scopeKey) && this.followUps.has(scopeKey)) {
         setImmediate(() => {
@@ -1404,12 +1425,20 @@ export class EventHandler {
       void activeSession.pipeline.flush(renderCard(activeSession.state));
     }
     item.heldNotice = this.heldForRestart;
+    const ownRun = this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey);
+    const lock = this.runLock(item.event.userOpenId, item.event.threadId, item.agent.id, item.cwd);
+    item.cwdNotice = !this.heldForRestart && !ownRun && this.cwdHolder(scopeKey, lock) !== null;
     const noticeId = await this.feishu.replyCard(item.event.messageId, renderCard({
       ...createInitialState('system', 'Weaverbird', 'bot'),
-      text: this.heldForRestart ? RESTART_HOLD_NOTICE : `⏳ ${item.agent.id} 正在处理上一条, 这条已排队 (第 ${queue.length} 条), 结束后自动接着处理`,
+      text: this.heldForRestart
+        ? RESTART_HOLD_NOTICE
+        : item.cwdNotice
+          ? cwdWaitNotice(lock.lockKey)
+          : `⏳ ${item.agent.id} 正在处理上一条, 这条已排队 (第 ${queue.length} 条), 结束后自动接着处理`,
       includeMeta: false,
       // Interrupting the run in front would not start this one before the restart.
-      followUpNotice: !this.heldForRestart,
+      followUpNotice: !this.heldForRestart && !item.cwdNotice,
+      cwdWaitNotice: item.cwdNotice,
       stopState: 'running',
       terminalState: 'running',
     }));
@@ -1573,6 +1602,14 @@ export class EventHandler {
     if (this.heldForRestart) {
       this.noteHeldForRestart(queue);
       return;
+    }
+    const last = queue[queue.length - 1]!;
+    if (!queue.some((item) => item.ignoreCwdLock)) {
+      const lock = this.runLock(last.event.userOpenId, last.event.threadId, last.agent.id, last.cwd);
+      if (this.cwdHolder(scopeKey, lock)) {
+        this.noteWaitingForCwd(queue, lock.lockKey);
+        return;
+      }
     }
     this.followUps.delete(scopeKey);
     this.forgetFollowUps(queue);
@@ -2320,13 +2357,19 @@ export class EventHandler {
       void this.voidRunApprovals(session.runId);
       void this.voidRunQuestions(session.runId);
     }
+    this.runLocks.delete(session.scopeKey);
     // 续卡发完再接排队消息, 保证话题里先看到完整答案再看到下一轮.
     void this.finishRunCard(session).finally(() => {
-      if (!this.followUps.has(session.scopeKey)) return;
       setImmediate(() => {
-        this.drainFollowUps(session.scopeKey).catch((error: unknown) => {
-          logger.error({ scopeKey: session.scopeKey, error }, 'follow-up drain failed');
-        });
+        // Own queue first; then the other conversations' messages that waited for this repo.
+        // Each drain takes its lock before the next one checks, so they do not both start.
+        const waiting = [session.scopeKey, ...[...this.followUps.keys()].filter((key) => key !== session.scopeKey)];
+        for (const scopeKey of waiting) {
+          if (!this.followUps.has(scopeKey) || this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey)) continue;
+          this.drainFollowUps(scopeKey).catch((error: unknown) => {
+            logger.error({ scopeKey, error }, 'follow-up drain failed');
+          });
+        }
       });
     });
   }
@@ -3047,7 +3090,7 @@ export class EventHandler {
       return { toast: { type: 'info', content: 'duplicate' } };
     }
     // M13-H: 未知 action 提前动手, 给用户真话不是 "duplicate".
-    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, ADOPT_SESSION_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
+    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, CWD_WAIT_SKIP_ACTION, ADOPT_SESSION_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
     if (!KNOWN_ACTIONS.has(event.action)) {
       logger.warn({ action: event.action, messageId: event.messageId }, 'unknown card action');
       return { toast: { type: 'error', content: `未知操作: ${event.action}, 请联系 owner` } };
@@ -3058,6 +3101,7 @@ export class EventHandler {
     if (event.action === SEND_ARTIFACT_ACTION) return this.handleSendArtifact(event);
     if (event.action === AGENT_ASK_ANSWER_ACTION) return this.handleAskAnswer(event);
     if (event.action === FOLLOW_UP_INTERRUPT_ACTION) return this.handleFollowUpInterrupt(event);
+    if (event.action === CWD_WAIT_SKIP_ACTION) return this.handleCwdWaitSkip(event);
     if (event.action === ADOPT_SESSION_ACTION) return this.handleAdoptAction(event);
     const reverseAtThreadId = this.reverseAtThreadIdFor(event);
     const clickedSession = this.activeSessionsByMessageId.get(event.messageId);
@@ -3274,6 +3318,57 @@ export class EventHandler {
     return new Set([...this.activeSessions.keys(), ...this.startingScopes.keys(), ...this.headlessScopes]).size;
   }
 
+  /** Where a run of this thread would write. Plan mode does not write, so it neither waits nor blocks. */
+  private runLock(userOpenId: string, threadId: string, agentId: string, cwd: string): RunLock {
+    const writes = this.cwdLock && this.consentLevelFor(userOpenId, threadId, agentId) !== 'plan-only';
+    return { lockKey: writes ? cwdLockKey(cwd) : cwd, writes };
+  }
+
+  /**
+   * Another conversation's run that may write where this one would, if any. Runs of different
+   * agents in one conversation do not wait for each other: the user started both and sees both.
+   */
+  private cwdHolder(scopeKey: string, lock: RunLock): string | null {
+    if (!lock.writes) return null;
+    const conversation = scopeKey.slice(0, scopeKey.lastIndexOf(':'));
+    for (const [key, held] of this.runLocks) {
+      if (key.slice(0, key.lastIndexOf(':')) !== conversation && held.writes && held.lockKey === lock.lockKey) return key;
+    }
+    return null;
+  }
+
+  private noteWaitingForCwd(queue: FollowUp[], lockKey: string): void {
+    for (const item of queue) {
+      if (item.cwdNotice || !item.noticeMessageId) continue;
+      item.cwdNotice = true;
+      void this.feishu.updateCard(item.noticeMessageId, renderCard({
+        ...createInitialState('system', 'Weaverbird', 'bot'),
+        text: cwdWaitNotice(lockKey),
+        includeMeta: false,
+        cwdWaitNotice: true,
+        stopState: 'running',
+        terminalState: 'running',
+      })).catch((error: unknown) => logger.warn({ noticeId: item.noticeMessageId, error }, 'follow-up notice update failed'));
+    }
+  }
+
+  /** 「不等了, 直接跑」 on a message waiting for another conversation's run in the same repo. */
+  private async handleCwdWaitSkip(event: CardActionEvent): Promise<Record<string, unknown>> {
+    for (const [scopeKey, queue] of this.followUps) {
+      const item = queue.find((queued) => queued.noticeMessageId === event.messageId);
+      if (!item) continue;
+      if (item.event.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发这条消息的人能点' } };
+      if (this.heldForRestart) return { toast: { type: 'info', content: 'bot 马上要重启, 这条重启后处理' } };
+      if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey)) {
+        return { toast: { type: 'info', content: '这条排在本对话上一条后面, 它结束就开始' } };
+      }
+      for (const queued of queue) queued.ignoreCwdLock = true;
+      void this.drainFollowUps(scopeKey).catch((error: unknown) => logger.error({ scopeKey, error }, 'follow-up drain failed'));
+      return { toast: { type: 'success', content: '不等了, 马上开始' } };
+    }
+    return { toast: { type: 'info', content: '这条已经开始, 或者不在队列里了' } };
+  }
+
   private noteHeldForRestart(queue: FollowUp[]): void {
     for (const item of queue) {
       if (item.heldNotice || !item.noticeMessageId) continue;
@@ -3315,6 +3410,7 @@ export class EventHandler {
           let displayName: string | undefined;
           let runStartedAt: number | undefined;
           let continuedSession = false;
+          let specCwd: string | undefined;
           try {
             const specRaw = readFileSync(runSpecPath(dataDir, card.runId, botId), 'utf8');
             const spec = JSON.parse(specRaw) as Record<string, unknown>;
@@ -3322,6 +3418,7 @@ export class EventHandler {
             const specStartedAt = typeof spec['startedAt'] === 'string' ? Date.parse(spec['startedAt']) : Number.NaN;
             if (Number.isFinite(specStartedAt)) runStartedAt = specStartedAt;
             continuedSession = typeof spec['continuationToken'] === 'string';
+            if (typeof spec['cwd'] === 'string') specCwd = spec['cwd'];
             const agent = agentId ? this.registry.lookup(agentId) : null;
             displayName = agent?.displayName;
           } catch { /* spec.json may not exist */ }
@@ -3349,6 +3446,10 @@ export class EventHandler {
                 }
               }
               this.reattachEventsStream(card, runDir, agentId, runStartedAt, continuedSession);
+              // The run came back: it still holds its repo against other conversations' runs.
+              if (specCwd) {
+                this.runLocks.set(this.scopeKey(card.userOpenId, card.threadId, agentId ?? 'system'), this.runLock(card.userOpenId, card.threadId, agentId ?? 'system', specCwd));
+              }
             }
           } else {
             const gate = this.reserveStaleSelfHeal(card);

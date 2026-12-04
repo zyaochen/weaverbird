@@ -76,6 +76,9 @@ describe('event handler', () => {
       async replyText() { return 'msg-1'; },
     }, testCwd);
 
+    // Two directories: runs of different conversations in one place would wait for each other.
+    const otherCwd = mkTmpDir();
+    store.setCurrentCwd('default', 'u2', 't2', otherCwd);
     try {
       const p1 = handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: '/agent claude-code hello' });
       const p2 = handler.handleMessage({ eventId: 'e2', userOpenId: 'u2', threadId: 't2', messageId: 'm2', text: '/agent codex hello' });
@@ -95,6 +98,7 @@ describe('event handler', () => {
     } finally {
       handler.dispose();
       rmSync(testCwd, { recursive: true, force: true });
+      rmSync(otherCwd, { recursive: true, force: true });
     }
   });
 

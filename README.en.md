@@ -156,6 +156,8 @@ After a restart, `/list-agents` shows both and `/use gemini` switches to it. Car
 
 **Stop, or interrupt.** Press Stop on the card or send `/stop`. Messages sent while a run is going are queued and merged into the next run; the queue is kept in the local database, so a restart does not lose it and the messages are handled after it (ones queued for more than a day are dropped). To have it drop the current run and handle the new message now, press 停下当前, 先处理这条 (stop the current run, handle this one first) on the queued-message notice; 全部停止 (stop all) also drops the queued messages.
 
+**Two conversations do not change one repo at the same time.** While a run of one conversation is going in a git repo (a directory, outside git), a message from another conversation that would run in the same repo is queued; its notice says what it waits for, and it starts when that run ends. Press 不等了, 直接跑 (don't wait, run now) to skip the wait. Conversations in `/mode plan` only read, so they neither wait nor block; claude and codex running side by side in one conversation do not wait for each other either. `WB_CWD_LOCK=off` turns this off.
+
 **Get the outputs back.** Files created or changed in the working directory during the run (up to 20 MB each, at most 3) are listed on the final card, one per row. A file is only uploaded when you press the Send button next to it.
 
 **Approve risky actions.** When the agent is about to push to the main branch, change or read environment variables, upgrade an external dependency, or delete files outside the working directory, an approval card pops up in Feishu. Approve to continue; deny to end the run. If nobody answers, the four kinds are denied after 10, 30, 60 and 10 minutes respectively.
