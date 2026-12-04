@@ -15,6 +15,10 @@ export type ThreadBinding = {
   consentLevel?: string;
   /** Name of the current session, set by /new <name> or /switch. */
   sessionName?: string;
+  /** /model override; absent = the configured model. */
+  model?: string;
+  /** /effort override (claude); absent = claude's default. */
+  effort?: string;
 };
 
 export type SavedSession = {
@@ -105,6 +109,8 @@ type ThreadBindingRow = {
   agent_id: string;
   cwd: string | null;
   consent_level: string | null;
+  model: string | null;
+  effort: string | null;
   session_name: string | null;
 };
 
@@ -196,7 +202,7 @@ export class BindingStore {
 
   private findThreadBindingRow(botId: string, userOpenId: string, threadId: string): ThreadBindingRow | undefined {
     const stmt = this.db.prepare(
-      'SELECT user_open_id, thread_id, agent_id, cwd, consent_level, session_name FROM thread_binding WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?',
+      'SELECT user_open_id, thread_id, agent_id, cwd, consent_level, session_name, model, effort FROM thread_binding WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?',
     );
     for (const candidate of this.listThreadIdCandidates(botId, userOpenId, threadId)) {
       const row = stmt.get(botId, userOpenId, candidate) as ThreadBindingRow | undefined;
@@ -302,6 +308,8 @@ export class BindingStore {
       cwd: row.cwd,
       ...(row.consent_level ? { consentLevel: row.consent_level } : {}),
       ...(row.session_name ? { sessionName: row.session_name } : {}),
+      ...(row.model ? { model: row.model } : {}),
+      ...(row.effort ? { effort: row.effort } : {}),
     };
   }
 
@@ -332,6 +340,16 @@ export class BindingStore {
     const storageThreadId = existing?.threadId ?? threadId;
     this.db.prepare('UPDATE thread_binding SET consent_level = ? WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?')
       .run(consentLevel, botId, userOpenId, storageThreadId);
+  }
+
+  /** /model and /effort overrides; null clears one back to the configured default. */
+  setThreadOption(botId: string, userOpenId: string, threadId: string, option: 'model' | 'effort', value: string | null): void {
+    const existing = this.getThreadBinding(botId, userOpenId, threadId);
+    if (!existing) this.setCurrentAgent(botId, userOpenId, threadId, 'claude-code');
+    const storageThreadId = existing?.threadId ?? threadId;
+    const column = option === 'model' ? 'model' : 'effort';
+    this.db.prepare(`UPDATE thread_binding SET ${column} = ? WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?`)
+      .run(value, botId, userOpenId, storageThreadId);
   }
 
   setSessionName(botId: string, userOpenId: string, threadId: string, name: string | null): void {

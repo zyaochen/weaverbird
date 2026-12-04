@@ -42,6 +42,9 @@ describe('command router', () => {
     await expect(runCommand('/cwd-add tmp /tmp', ctx())).resolves.toContain('已保存 cwd alias');
     await expect(runCommand('/cwd tmp', ctx())).resolves.toContain('已设置 cwd');
     await expect(runCommand('/cwd-rm tmp', ctx())).resolves.toContain('已删除 alias');
+    // On claude an unknown slash command is claude's own (/compact, skills); elsewhere it is an error.
+    await expect(runCommand('/nope', ctx())).resolves.toBeNull();
+    store.setCurrentAgent('default', 'u1', 't1', 'codex');
     await expect(runCommand('/nope', ctx())).resolves.toContain('未知命令 /nope');
   });
 

@@ -15,6 +15,7 @@ import { renderHealth } from './health.js';
 import { handleHistory } from './history.js';
 import { renderQueueMetrics } from './queue-metrics.js';
 import { handleMode } from './mode.js';
+import { handleEffort, handleModel } from './model.js';
 import { handleResume } from './resume.js';
 import { handleNewSession, handleSessions, handleSwitchSession } from './sessions.js';
 import { handleCron } from './cron.js';
@@ -49,6 +50,8 @@ export type CommandContext = {
   now?: () => Date;
   /** False for a guest (WB_OWNER_OPEN_IDS set and the sender not in it); unset means owner. */
   isOwner?: boolean;
+  /** The model runs use when /model is not set (WB_CLAUDE_COMMAND --model or ANTHROPIC_MODEL), for display. */
+  configuredModel?: string;
 };
 
 /**
@@ -57,7 +60,7 @@ export type CommandContext = {
  */
 const OWNER_ONLY_COMMANDS = new Set([
   '/status', '/stop-all', '/logs', '/health', '/tasks', '/queue-metrics', '/wb', '/list-bots',
-  '/cwd', '/cwd-add', '/cwd-list', '/cwd-rm', '/mode', '/cron',
+  '/cwd', '/cwd-add', '/cwd-list', '/cwd-rm', '/mode', '/cron', '/model', '/effort',
 ]);
 
 function summarizeCapabilities(caps: AgentCapabilities): string {
@@ -107,6 +110,9 @@ function renderHelp(ctx: CommandContext): string {
     '/whoami — 你的 open_id, 填进 WB_ALLOWED_OPEN_IDS 用',
     '/reset-context',
     '/mode [plan|auto|default] — 这个对话里 agent 只出方案还是直接动手 (claude-code 和 ACP agent)',
+    '/model [名字|default] — 这个对话用的模型 (claude-code 和 codex)',
+    '/effort [low|medium|high|xhigh|max|default] — 这个对话 claude 的思考力度',
+    '/compact 等 claude 自带的命令和你的自定义命令 — 直接发, 交给 claude 执行; 和 weaverbird 命令重名时写成 //命令',
     '/new [名字] — 存档当前会话, 开一个新的',
     '/new --carry [名字] — 同上, 新会话带着旧会话的交接摘要',
     '/sessions — 列出存档的会话 (/sessions rm <名字> 删除)',
@@ -180,6 +186,10 @@ async function renderAgents(ctx: CommandContext): Promise<string> {
   return value;
 }
 
+function isClaudeConversation(ctx: CommandContext): boolean {
+  return (ctx.store.getThreadBinding(ctx.botId, ctx.userOpenId, ctx.threadId)?.agentId ?? 'claude-code') === 'claude-code';
+}
+
 export async function runCommand(input: string, ctx: CommandContext): Promise<string | null> {
   const trimmed = input.trimStart();
   if (!trimmed.startsWith('/')) return null;
@@ -187,7 +197,15 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   // Before parseCommand: a prompt may contain an apostrophe, which it would read as a quote.
   const cron = trimmed.match(/^\/cron(?:\s+([\s\S]*))?$/);
   if (cron) return handleCron(cron[1] ?? '', ctx);
-  const [command, ...args] = parseCommand(trimmed);
+  let tokens: string[];
+  try {
+    tokens = parseCommand(trimmed);
+  } catch (error) {
+    // `/compact don't drop the plan`: not ours to parse; claude gets it as written.
+    if (isClaudeConversation(ctx)) return null;
+    return `命令解析失败: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  const [command, ...args] = tokens;
   if (!command) return null;
   if (command === '/list-agents' || command === '/agents') return renderAgents(ctx);
   if (command === '/help') {
@@ -290,6 +308,8 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     return token ? `已切换到 ${agentId}; 继续之前 ${agentId} 会话` : `已切换到 ${agentId}; ${agentId} 上下文从头开始`;
   }
   if (command === '/mode') return handleMode(args, ctx);
+  if (command === '/model') return handleModel(args, ctx);
+  if (command === '/effort') return handleEffort(args, ctx);
   if (command === '/new') return handleNewSession(args, ctx);
   if (command === '/sessions') return handleSessions(args, ctx);
   if (command === '/switch') return handleSwitchSession(args, ctx);
@@ -297,7 +317,9 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   if (command === '/now') {
     const binding = ctx.store.getThreadBinding(ctx.botId, ctx.userOpenId, ctx.threadId);
     const mode = binding?.consentLevel ? `\n模式: ${binding.consentLevel} (/mode)` : '';
-    return `agent: ${binding?.agentId ?? 'claude-code'}\ncwd: ${binding?.cwd ?? '-'}\n上下文: ${binding && ctx.store.getContinuation(ctx.botId, ctx.userOpenId, ctx.threadId, binding.agentId) ? '有' : '无'}${mode}`;
+    const model = binding?.model ? `\n模型: ${binding.model} (/model)` : '';
+    const effort = binding?.effort ? `\neffort: ${binding.effort} (/effort)` : '';
+    return `agent: ${binding?.agentId ?? 'claude-code'}\ncwd: ${binding?.cwd ?? '-'}\n上下文: ${binding && ctx.store.getContinuation(ctx.botId, ctx.userOpenId, ctx.threadId, binding.agentId) ? '有' : '无'}${mode}${model}${effort}`;
   }
   if (command === '/reset-context') {
     const binding = ctx.store.getThreadBinding(ctx.botId, ctx.userOpenId, ctx.threadId);
@@ -349,5 +371,7 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     ctx.setFollowFlag(ctx.threadId);
     return `⏰ /follow 已设置, 当前 thread (${sessions.length} 个 active run) 完成时将额外通知`;
   }
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /new /sessions /switch /adopt /cron /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /status /logs /health /tasks /queue-metrics /list-bots /help`;
+  // claude runs its own slash commands (/compact, /context, skills, .claude/commands) in print mode.
+  if (isClaudeConversation(ctx)) return null;
+  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /adopt /cron /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /status /logs /health /tasks /queue-metrics /list-bots /help`;
 }

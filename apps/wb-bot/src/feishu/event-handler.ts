@@ -135,6 +135,12 @@ export function stripLarkMentionPlaceholders(text: string): string {
  *
  * 测试见 `tests/wb-bot/build-agent-args.test.ts`.
  */
+/** The model claude runs use without /model, for display in /model. */
+function configuredClaudeModel(): { configuredModel?: string } {
+  const model = process.env['ANTHROPIC_MODEL'] || extractModelFromArgs((process.env['WB_CLAUDE_COMMAND'] ?? '').trim().split(/\s+/));
+  return model ? { configuredModel: model } : {};
+}
+
 export function extractModelFromArgs(args: readonly string[]): string | undefined {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -209,13 +215,16 @@ export function buildAgentArgs(
   consentLevel?: string,
   model?: string,
   images: readonly string[] = [],
+  effort?: string,
 ): string[] {
   void cwd;
   if (agentId === 'claude-code') {
     const args = ['--print', '--output-format', 'stream-json', '--verbose', CLAUDE_PARTIAL_MESSAGES_FLAG];
     if (continuationToken) args.push('--resume', continuationToken);
-    const claudeModel = process.env['ANTHROPIC_MODEL'];
+    // A /model override comes after any --model in WB_CLAUDE_COMMAND, and the last one wins.
+    const claudeModel = model ?? process.env['ANTHROPIC_MODEL'];
     if (claudeModel) args.push('--model', claudeModel);
+    if (effort) args.push('--effort', effort);
     args.push(
       '--permission-mode',
       consentLevel === 'auto'
@@ -1141,6 +1150,9 @@ export class EventHandler {
     const agentMatch = trimmedText.match(AGENT_PREFIX);
     let agentOverride: AgentAdapter | null = null;
     let promptText = event.text;
+    // `//help`: the agent's own /help, not weaverbird's.
+    const slashPassthrough = !agentMatch && trimmedText.startsWith('//');
+    if (slashPassthrough) promptText = trimmedText.slice(1);
     if (agentMatch) {
       const requestedAgentId = agentMatch[1]!;
       const promptBody = agentMatch[2]!;
@@ -1170,7 +1182,7 @@ export class EventHandler {
 
     // Route through command router (Batch-W2-E commands: /status, /stop-all, /logs, etc.)
     // Skip router if /agent was matched (it starts with /, but it's weaverbird syntax, not a router command)
-    if (!agentOverride) {
+    if (!agentOverride && !slashPassthrough) {
       const commandResult = await runCommand(event.text, {
         userOpenId: event.userOpenId,
         threadId: event.threadId,
@@ -1191,6 +1203,7 @@ export class EventHandler {
         ...(event.chatType ? { chatType: event.chatType } : {}),
         runScheduledTask: (task) => this.runScheduledTaskNow(task, event.chatId),
         isOwner: this.owners.isOwner(event.userOpenId),
+        ...configuredClaudeModel(),
       });
       if (commandResult !== null) {
         await this.feishu.replyCard(event.messageId, renderCard({
@@ -1987,9 +2000,11 @@ export class EventHandler {
     const sessionId = this.sessionIdFor(event.userOpenId, event.threadId);
     const homeGroupId = this.homeGroupIdFor(event);
     const continuationToken = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id) ?? undefined;
+    const threadModel = this.store.getThreadBinding(this.botId, event.userOpenId, event.threadId)?.model;
     const run = agent.run({
       prompt: this.agentPrompt(event.userOpenId, event.text),
       cwd,
+      ...(threadModel ? { model: threadModel } : {}),
       ...(event.images && event.images.length > 0 ? { images: event.images } : {}),
       ...(event.attachments && event.attachments.length > 0 ? { attachments: event.attachments } : {}),
       continuationToken,
@@ -2183,14 +2198,18 @@ export class EventHandler {
     // D1: 对称 claude 的 model 抽取. WB_CODEX_COMMAND="codex --model X" 时
     // `--model X` 必须以 `exec --model X` 形式 splice 进 codex argv (core CodexAgent
     // 同位置), 不能放到 codex 子命令前. 这里把它从 prepend 抽出, 由 buildAgentArgs splice 进位.
-    const codexModel = agent.id === 'codex' ? extractModelFromArgs(codexPrepend) : undefined;
-    const codexPrependWithoutModel = agent.id === 'codex' && codexModel
+    const threadOptions = this.store.getThreadBinding(this.botId, event.userOpenId, event.threadId);
+    const codexModel = agent.id === 'codex' ? threadOptions?.model ?? extractModelFromArgs(codexPrepend) : undefined;
+    const claudeModel = agent.id === 'claude-code' ? threadOptions?.model : undefined;
+    if (claudeModel) agentEnv['ANTHROPIC_MODEL'] = claudeModel;
+    const claudeEffort = agent.id === 'claude-code' ? threadOptions?.effort : undefined;
+    const codexPrependWithoutModel = agent.id === 'codex' && extractModelFromArgs(codexPrepend)
       ? stripModelArgs(codexPrepend)
       : codexPrepend;
     const chosenPrepend = agent.id === 'codex' ? codexPrependWithoutModel : prependArgs;
     const effectivePrepend = consentLevel === 'plan-only' ? withoutLooseningFlags(chosenPrepend) : chosenPrepend;
 
-    const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel, event.images);
+    const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel ?? claudeModel, event.images, claudeEffort);
     const codexApprovalArgs = agent.id === 'codex' && this.approvalHookFiles
       ? this.approvalHookFiles.codexRuntimeArgs
       : [];
@@ -2248,8 +2267,8 @@ export class EventHandler {
     return level ? { consentLevel: level as ConsentLevel } : {};
   }
 
-  private buildAgentArgs(agentId: string, prompt: string, cwd: string, continuationToken?: string, consentLevel?: string, model?: string, images?: readonly string[]): string[] {
-    return buildAgentArgs(agentId, prompt, cwd, continuationToken, consentLevel, model, images);
+  private buildAgentArgs(agentId: string, prompt: string, cwd: string, continuationToken?: string, consentLevel?: string, model?: string, images?: readonly string[], effort?: string): string[] {
+    return buildAgentArgs(agentId, prompt, cwd, continuationToken, consentLevel, model, images, effort);
   }
 
   private reconcileLostCaptainRun(userOpenId: string, threadId: string, runId: string): void {
@@ -3004,6 +3023,7 @@ export class EventHandler {
     const run = agent.run({
       prompt: this.agentPrompt(input.userOpenId, input.prompt),
       cwd,
+      ...(binding?.model ? { model: binding.model } : {}),
       continuationToken: this.store.getContinuation(this.botId, input.userOpenId, input.threadId, agent.id) ?? undefined,
       ...this.consentLevelOption(input.userOpenId, input.threadId, agent.id),
     });
