@@ -49,6 +49,8 @@ export type ParseInboundOptions = {
   fetchSubMessages?: (messageId: string) => Promise<ApiMessageItem[]>;
   /** Names for senders inside forwarded bundles; without it they show as open_id. */
   userNames?: UserNameResolver;
+  /** The bot's display name, for stripping an `@名字` typed as plain text. */
+  botName?: string;
 };
 
 function legacyText(content: string): string {
@@ -95,6 +97,20 @@ export function stripParagraphTags(text: string): string {
   return text.replace(/<\/p>\s*<p>/g, '\n').replace(/^\s*<p>/, '').replace(/<\/p>\s*$/, '').trim();
 }
 
+/**
+ * 单聊里没有 @ 选择器, 用户照群聊习惯手打的 `@子涵 现在几点` 是普通文字, 不是 mention.
+ * 只剥开头那一个 `@bot名字`, 句中提到 bot 的名字照原样留给 agent.
+ */
+export function stripTypedBotName(text: string, botName: string | undefined): string {
+  const name = botName?.trim();
+  if (!name) return text;
+  const lead = text.match(/^\s*@/);
+  if (!lead || !text.startsWith(name, lead[0].length)) return text;
+  const rest = text.slice(lead[0].length + name.length);
+  if (rest && !/^\s/.test(rest)) return text;
+  return rest.trimStart();
+}
+
 function toRawEvent(message: RawLarkMessage, senderOpenId: string | undefined): RawMessageEvent {
   return {
     sender: { sender_id: { open_id: senderOpenId } },
@@ -139,7 +155,7 @@ export async function parseInboundMessage(message: RawLarkMessage, opts: ParseIn
   const parentId = message.parent_id || undefined;
   // 老 payload / 测试桩可能缺 message_type: 只有 text 一种形态, 走原解析, 不进 SDK.
   if (!message.message_type) {
-    return { text: legacyText(content), msgType, resources: [], parentId, mentionAll: false };
+    return { text: stripTypedBotName(legacyText(content), opts.botName), msgType, resources: [], parentId, mentionAll: false };
   }
   const normalized = await normalize(toRawEvent(message, opts.senderOpenId), {
     botIdentity: { openId: opts.botOpenId, name: '' },
@@ -151,7 +167,7 @@ export async function parseInboundMessage(message: RawLarkMessage, opts: ParseIn
     } : {}),
   });
   let text = normalized.content;
-  if (msgType === 'text') text = stripParagraphTags(text);
+  if (msgType === 'text') text = stripTypedBotName(stripParagraphTags(text), opts.botName);
   if (msgType === 'interactive' && (!text.trim() || text.trim() === INTERACTIVE_PLACEHOLDER)) text = interactiveText(content) || text;
   const people = mentionedPeople(normalized.mentions, opts.botOpenId);
   // `/` 命令按整段文本解析参数, 不追加.
