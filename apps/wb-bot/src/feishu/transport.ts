@@ -43,7 +43,7 @@ import { IpcServer } from '../../../../packages/core/src/reverse-channel/index.j
 import { wireUpReverseChannel } from '../server/wire-up.js';
 import { errorSerializers } from './log-redact.js';
 import { siblingEntry } from '../boot/entry-path.js';
-import { DenialThrottle, denialNotice, senderAllowlistFromEnv } from '../security/sender-allowlist.js';
+import { DenialThrottle, denialNotice, ownersFromEnv, parseAllowedOpenIds, senderAllowlistFromEnv } from '../security/sender-allowlist.js';
 import { logSink } from '../boot/log-sink.js';
 import { CronScheduler } from '../cron/scheduler.js';
 
@@ -491,6 +491,9 @@ export async function startTransport(
   const senders = senderAllowlistFromEnv();
   const denials = new DenialThrottle();
   if (!senders.enabled) logger.warn('WB_ALLOWED_OPEN_IDS is not set: anyone who can message this bot can run commands on this computer');
+  if (!ownersFromEnv().restricted && parseAllowedOpenIds(process.env['WB_ALLOWED_OPEN_IDS']).length > 1) {
+    logger.warn('WB_OWNER_OPEN_IDS is not set: everyone on WB_ALLOWED_OPEN_IDS can run commands on this computer as you');
+  }
   const handler = new EventHandler(registry, store, {
     async replyCard(messageId, card) {
       try {

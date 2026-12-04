@@ -145,8 +145,13 @@ describe('wb-bot doctor', () => {
   it('checks WB_ALLOWED_OPEN_IDS and honours WB_DATA_DIR from the config file', async () => {
     writeConfig(`WB_ALLOWED_OPEN_IDS=ou_a,ou_b\nWB_DATA_DIR=${join(dir, 'other-data')}\n`);
     const results = await runDoctorChecks('default', baseDeps());
-    expect(results.find((r) => r.name === '使用名单')).toMatchObject({ status: 'ok', detail: expect.stringContaining('2 个人') });
+    // Two people and no owner: both can run commands as you.
+    expect(results.find((r) => r.name === '使用名单')).toMatchObject({ status: 'warn', detail: expect.stringContaining('没设 WB_OWNER_OPEN_IDS') });
     expect(results.find((r) => r.name === '数据目录')?.detail).toContain('other-data');
+
+    writeConfig('WB_ALLOWED_OPEN_IDS=ou_a,ou_b\nWB_OWNER_OPEN_IDS=ou_a\n');
+    const owned = await runDoctorChecks('default', baseDeps());
+    expect(owned.find((r) => r.name === '使用名单')).toMatchObject({ status: 'ok', detail: expect.stringContaining('其中 1 个是主人') });
 
     writeConfig('WB_ALLOWED_OPEN_IDS=alice\n');
     const bad = await runDoctorChecks('default', baseDeps());

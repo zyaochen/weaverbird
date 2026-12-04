@@ -25,6 +25,29 @@ export function senderAllowlistFromEnv(env: NodeJS.ProcessEnv = process.env): Se
   return { enabled: true, allows: (openId) => openId !== undefined && ids.has(openId) };
 }
 
+/**
+ * Who owns the bot. With `WB_OWNER_OPEN_IDS` set, everyone else the bot answers is a guest: the
+ * agent only reads (plan mode; codex in its read-only sandbox) and the commands that reach beyond
+ * the guest's own conversation are refused. Unset, everyone the bot answers is an owner, as before.
+ */
+export interface Owners {
+  readonly restricted: boolean;
+  isOwner(openId: string): boolean;
+}
+
+export function ownersFromEnv(env: NodeJS.ProcessEnv = process.env): Owners {
+  const raw = env['WB_OWNER_OPEN_IDS'];
+  const ids = new Set((raw ?? '').split(',').map((part) => part.trim()).filter(Boolean));
+  const invalid = [...ids].filter((id) => !OPEN_ID_PATTERN.test(id));
+  if (invalid.length > 0) {
+    throw new Error(`WB_OWNER_OPEN_IDS must be a comma-separated list of open_id values (ou_…); invalid: ${invalid.join(', ')}`);
+  }
+  if (ids.size === 0) return { restricted: false, isOwner: () => true };
+  return { restricted: true, isOwner: (openId) => ids.has(openId) };
+}
+
+export const GUEST_REFUSAL = '这个命令只有机器人的主人能用';
+
 export function denialNotice(openId: string): string {
   return `你不在这个机器人的使用名单里，消息没有处理。需要使用的话，把你的 open_id 发给机器人的主人：${openId}`;
 }
