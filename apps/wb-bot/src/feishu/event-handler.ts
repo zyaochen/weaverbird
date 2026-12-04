@@ -2367,8 +2367,8 @@ export class EventHandler {
     const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel ?? claudeModel, event.images, {
       ...(claudeEffort ? { effort: claudeEffort } : {}),
       ...(fork ? { fork } : {}),
-      // A guest's run only reads; it has nothing to send.
-      ...(this.owners.isOwner(event.userOpenId) ? { systemNote: agentSendNote() } : {}),
+      // A guest's run and a /btw answer only read; they have nothing to send or schedule.
+      ...(this.owners.isOwner(event.userOpenId) && !sideQuestion ? { systemNote: agentSendNote() } : {}),
     });
     const codexApprovalArgs = agent.id === 'codex' && this.approvalHookFiles
       ? this.approvalHookFiles.codexRuntimeArgs

@@ -222,6 +222,7 @@ describe('/btw', () => {
       expect(args.slice(args.indexOf('--permission-mode'), args.indexOf('--permission-mode') + 2)).toEqual(['--permission-mode', 'plan']);
       expect(args.at(-1)).toBe(sideQuestionPrompt('/btw which file holds the lock?'));
       expect(args.at(-1)).toMatch(/^\[顺便问一句.*\]\nwhich file holds the lock\?$/);
+      expect(args.join(' ')).not.toContain(' send ');
     } finally {
       handler.dispose();
     }
