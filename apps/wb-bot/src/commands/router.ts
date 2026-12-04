@@ -19,6 +19,7 @@ import { handleEffort, handleModel } from './model.js';
 import { handleResume } from './resume.js';
 import { handleNewSession, handleSessions, handleSwitchSession } from './sessions.js';
 import { handleCron } from './cron.js';
+import { handleWorktree } from './worktree.js';
 import { handleWbSync } from './wb-sync.js';
 import { handleWbAudit } from './wb-audit.js';
 import { handleWbApproval } from './wb-approval.js';
@@ -52,6 +53,8 @@ export type CommandContext = {
   isOwner?: boolean;
   /** The model runs use when /model is not set (WB_CLAUDE_COMMAND --model or ANTHROPIC_MODEL), for display. */
   configuredModel?: string;
+  /** Where runs go when the conversation has no cwd (WB_DEFAULT_CWD), for /worktree. */
+  defaultCwd?: string;
 };
 
 /**
@@ -60,7 +63,7 @@ export type CommandContext = {
  */
 const OWNER_ONLY_COMMANDS = new Set([
   '/status', '/stop-all', '/logs', '/health', '/tasks', '/queue-metrics', '/wb', '/list-bots',
-  '/cwd', '/cwd-add', '/cwd-list', '/cwd-rm', '/mode', '/cron', '/model', '/effort',
+  '/cwd', '/cwd-add', '/cwd-list', '/cwd-rm', '/worktree', '/mode', '/cron', '/model', '/effort',
 ]);
 
 function summarizeCapabilities(caps: AgentCapabilities): string {
@@ -131,6 +134,7 @@ function renderHelp(ctx: CommandContext): string {
     '/cwd-add <name> <abs-path>',
     '/cwd-list',
     '/cwd-rm <name>',
+    '/worktree [new [分支名]|list|remove] — 这个对话用自己的 git worktree 和分支, 和同仓库的其他对话互不干扰',
   ];
 
   const group = [
@@ -359,6 +363,7 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
     ctx.store.setCurrentCwd(ctx.botId, ctx.userOpenId, ctx.threadId, result.path);
     return `已设置 cwd: ${result.path}`;
   }
+  if (command === '/worktree') return handleWorktree(args, ctx);
   if (command === '/stop') return '当前没有可停止的运行';
   if (command === '/follow') {
     if (!ctx.activeSessionsForThread || !ctx.setFollowFlag) {
@@ -373,5 +378,5 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   }
   // claude runs its own slash commands (/compact, /context, skills, .claude/commands) in print mode.
   if (isClaudeConversation(ctx)) return null;
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /adopt /cron /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /status /logs /health /tasks /queue-metrics /list-bots /help`;
+  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /adopt /cron /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /help`;
 }
