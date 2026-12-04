@@ -158,11 +158,16 @@ type Harness = {
   close(): void;
 };
 
+/** Available whether or not `claude` is on PATH; CI has no `claude`. */
+class AvailableClaude extends ClaudeCodeAgent {
+  override async isAvailable(): Promise<boolean> { return true; }
+}
+
 function harness(dataDir: string): Harness {
   const replies: Array<{ id: string; card: string }> = [];
   const updates: Array<{ id: string; card: string }> = [];
   const store = new BindingStore(join(dataDir, 'wb-bot.db'));
-  const handler = new EventHandler(new DefaultAgentRegistry([{ agent: new ClaudeCodeAgent(), command: 'claude' }]), store, {
+  const handler = new EventHandler(new DefaultAgentRegistry([{ agent: new AvailableClaude() }]), store, {
     async replyCard(id, card) { replies.push({ id, card: JSON.stringify(card) }); return `card-${replies.length}`; },
     async updateCard(id, card) { updates.push({ id, card: JSON.stringify(card) }); },
     async replyText() { return 'text-1'; },
@@ -222,7 +227,7 @@ describe('EventHandler and agent questions', () => {
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let posted = 0;
     const store = new BindingStore(join(dataDir, 'wb-bot.db'));
-    const handler = new EventHandler(new DefaultAgentRegistry([{ agent: new ClaudeCodeAgent(), command: 'claude' }]), store, {
+    const handler = new EventHandler(new DefaultAgentRegistry([{ agent: new AvailableClaude() }]), store, {
       async replyCard() { posted += 1; await gate; return 'card-1'; },
       async updateCard() {},
       async replyText() { return 'text-1'; },
