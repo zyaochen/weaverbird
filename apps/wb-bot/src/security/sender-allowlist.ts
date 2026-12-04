@@ -48,6 +48,14 @@ export function ownersFromEnv(env: NodeJS.ProcessEnv = process.env): Owners {
 
 export const GUEST_REFUSAL = '这个命令只有机器人的主人能用';
 
+/**
+ * A guest's run is held in plan mode by the bot, and nobody in the chat can approve leaving it.
+ * Without this note the agent ends with "approve the plan and I'll do it", which a guest can't.
+ */
+export function guestPrompt(text: string): string {
+  return `[只读访客] 发这条消息的人不是机器人的主人。这一轮只能读, 不能改文件, 也没有人能批准退出 plan 模式。不要请求退出 plan 模式, 直接给出答案或方案。\n\n${text}`;
+}
+
 export function denialNotice(openId: string): string {
   return `你不在这个机器人的使用名单里，消息没有处理。需要使用的话，把你的 open_id 发给机器人的主人：${openId}`;
 }
