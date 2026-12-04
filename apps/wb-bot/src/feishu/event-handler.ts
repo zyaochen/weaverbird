@@ -5,6 +5,9 @@ import { basename, delimiter, join } from 'node:path';
 import type { AgentAdapter, AgentEvent, AgentRegistry, AgentRun, ConsentLevel } from '../../../../packages/core/src/index.js';
 import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS, CODEX_READ_ONLY_ARGS } from '../../../../packages/core/src/index.js';
 import { nodeEntryCommand } from '../../../../packages/core/src/agent/acp-bridge-main.js';
+import { codexAppServerBridgeArgs, codexAppServerMainPath } from '../../../../packages/core/src/agent/codex-app-server-main.js';
+import { CODEX_EFFORT_LEVELS } from '../../../../packages/core/src/agent/codex-app-server-bridge.js';
+import { codexUsesAppServer } from '../config/codex-transport.js';
 import { CLAUDE_PARTIAL_MESSAGES_FLAG } from '../../../../packages/core/src/agent/claude-code.js';
 import {
   resolveDataDir,
@@ -23,6 +26,7 @@ import { BindingStore, scheduledTaskThreadId, type InflightCard, type ScheduledT
 import type { TaskIndex } from '../binding/task-index.js';
 import { runCommand } from '../commands/router.js';
 import { resolveConsentLevel } from '../commands/mode.js';
+import { EFFORT_LEVELS } from '../commands/model.js';
 import { archiveCurrentSession, validateName } from '../commands/sessions.js';
 import { allocateSessionShortId, createInitialState, reduceStreamState, type StreamState } from './stream-state.js';
 import { CWD_WAIT_SKIP_ACTION, FOLLOW_UP_INTERRUPT_ACTION, RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, buttonRow, callbackButton, renderCard, renderContinuationCard } from './card-renderer.js';
@@ -2320,6 +2324,7 @@ export class EventHandler {
         stdinInput: `${event.text}\n`,
       };
     }
+    if (agent.id === 'codex' && codexUsesAppServer()) return this.codexAppServerInvocation(event, continuationToken, consentLevel);
     // D1: codex 路径 env passthrough 复用 core CodexAgent 的 CODEX_PASSTHROUGH_KEYS,
     // 不在此重复 keys 列表 (单一 source of truth). claude-code 路径维持原 ANTHROPIC_* 透传.
     const passthroughKeys: readonly string[] = agent.id === 'claude-code'
@@ -2356,7 +2361,8 @@ export class EventHandler {
     const codexModel = agent.id === 'codex' ? threadOptions?.model ?? extractModelFromArgs(codexPrepend) : undefined;
     const claudeModel = agent.id === 'claude-code' ? threadOptions?.model : undefined;
     if (claudeModel) agentEnv['ANTHROPIC_MODEL'] = claudeModel;
-    const claudeEffort = agent.id === 'claude-code' ? threadOptions?.effort : undefined;
+    // The effort is kept per conversation, not per agent: pass on only what claude accepts.
+    const claudeEffort = agent.id === 'claude-code' && (EFFORT_LEVELS as readonly string[]).includes(threadOptions?.effort ?? '') ? threadOptions?.effort ?? undefined : undefined;
     const codexPrependWithoutModel = agent.id === 'codex' && extractModelFromArgs(codexPrepend)
       ? stripModelArgs(codexPrepend)
       : codexPrepend;
@@ -2396,6 +2402,49 @@ export class EventHandler {
     };
   }
 
+  /**
+   * codex behind the app-server bridge (WB_CODEX_TRANSPORT=app-server): `node codex-app-server-main
+   * … -- <WB_CODEX_COMMAND> app-server -c …`, prompt on stdin. Model, effort and consent go to the
+   * bridge, which sets them on the thread and turn; approvals and questions go through the same
+   * hook wrapper claude uses.
+   */
+  private codexAppServerInvocation(
+    event: MessageEvent,
+    continuationToken: string | undefined,
+    consentLevel: string | undefined,
+  ): { command: string; args: string[]; env: FilteredEnv<'agent-cli'>; stdinInput: string; codexModel?: string } {
+    const codexRaw = (process.env['WB_CODEX_COMMAND'] ?? '').trim();
+    const [codexHead, ...codexPrepend] = codexRaw ? codexRaw.split(/\s+/) : ['codex'];
+    const threadOptions = this.store.getThreadBinding(this.botId, event.userOpenId, event.threadId);
+    const model = threadOptions?.model ?? extractModelFromArgs(codexPrepend);
+    const effort = (CODEX_EFFORT_LEVELS as readonly string[]).includes(threadOptions?.effort ?? '') ? threadOptions?.effort ?? undefined : undefined;
+    const prepend = extractModelFromArgs(codexPrepend) ? stripModelArgs(codexPrepend) : codexPrepend;
+    const codex = [
+      codexHead!,
+      ...(consentLevel === 'plan-only' ? withoutLooseningFlags(prepend) : prepend),
+      'app-server',
+      ...(this.approvalHookFiles?.codexAppServerArgs ?? []),
+    ];
+    const bridge = nodeEntryCommand(codexAppServerMainPath());
+    const env = buildFilteredEnv('agent-cli', process.env, CODEX_PASSTHROUGH_KEYS);
+    if (this.approvalHookFiles) env['CODEX_HOME'] = this.approvalHookFiles.codexHome;
+    return {
+      command: bridge.command,
+      args: [...bridge.args, ...codexAppServerBridgeArgs({
+        ...(continuationToken ? { token: continuationToken } : {}),
+        ...(consentLevel ? { consent: consentLevel } : {}),
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        images: event.images ?? [],
+        ...(this.approvalHookFiles ? { approvalHook: this.approvalHookFiles.wrapperScriptPath } : {}),
+        codex,
+      })],
+      env,
+      stdinInput: `${event.text}\n`,
+      ...(model ? { codexModel: model } : {}),
+    };
+  }
+
   /** What the agent is given: the message, with the read-only note in front for a guest. */
   private agentPrompt(userOpenId: string, text: string): string {
     return this.owners.isOwner(userOpenId) ? text : guestPrompt(text);
@@ -2412,12 +2461,15 @@ export class EventHandler {
 
   /**
    * Consent for this thread: the /mode override, capped by WB_CLAUDE_CONSENT_LEVEL. Applies to
-   * Claude Code and ACP agents; codex ignores it.
+   * Claude Code, ACP agents and codex behind app-server; `codex exec` ignores it.
    */
   private consentLevelFor(userOpenId: string, threadId: string, agentId: string): string | undefined {
     // A guest's runs only read, whatever the agent: claude and ACP agents in plan mode, codex in its read-only sandbox.
     if (!this.owners.isOwner(userOpenId)) return 'plan-only';
-    if (agentId !== 'claude-code' && !(this.registry.lookup(agentId) instanceof AcpAgent)) return undefined;
+    const appliesToAgent = agentId === 'claude-code'
+      || this.registry.lookup(agentId) instanceof AcpAgent
+      || (agentId === 'codex' && codexUsesAppServer());
+    if (!appliesToAgent) return undefined;
     const override = this.store.getThreadBinding(this.botId, userOpenId, threadId)?.consentLevel;
     return resolveConsentLevel(this.claudeConsentLevel, override);
   }

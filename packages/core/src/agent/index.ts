@@ -5,4 +5,5 @@ export * from './codex.js';
 export * from './acp-agent.js';
 export * from './acp-bridge.js';
 export * from './acp-mapper.js';
+export * from './codex-app-server-bridge.js';
 export * from './registry.js';
