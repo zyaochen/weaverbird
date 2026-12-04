@@ -1,14 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 import { ARTIFACT_MAX_BYTES } from '../feishu/artifacts.js';
+import { dropSpool, takeSpoolFiles, writeSpoolFile } from './spool.js';
 
 /**
  * Messages an agent posts to its own conversation while it runs (`wb-bot send`).
  *
  * The command runs inside the agent's process tree and has no Feishu credentials: it drops one
- * JSON file per message under `<dataDir>/agent-send/<runId>/`, and the bot, which knows the run's
- * conversation, sends them in order and deletes them. A run can only reach its own conversation.
+ * JSON file per message under `<dataDir>/agent-send/<runId>/` (see spool.ts), and the bot, which
+ * knows the run's conversation, sends them in order. A run can only reach its own conversation.
  */
 
 export const SEND_TEXT_MAX_CHARS = 4000;
@@ -16,15 +16,6 @@ export const SEND_TEXT_MAX_CHARS = 4000;
 export const SEND_MAX_PER_RUN = 30;
 
 export type SendRequest = { text: string } | { path: string };
-
-const RUN_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
-
-let sequence = 0;
-
-function outboxDir(dataDir: string, runId: string): string {
-  if (!RUN_ID_PATTERN.test(runId)) throw new Error(`invalid run id: ${runId}`);
-  return join(dataDir, 'agent-send', runId);
-}
 
 /** Checks a request before it is queued; returns why it cannot be sent, or null. */
 export function sendRequestProblem(request: SendRequest): string | null {
@@ -43,39 +34,22 @@ export function sendRequestProblem(request: SendRequest): string | null {
 export function writeSendRequest(dataDir: string, runId: string, request: SendRequest): void {
   const problem = sendRequestProblem(request);
   if (problem) throw new Error(problem);
-  const dir = outboxDir(dataDir, runId);
-  mkdirSync(dir, { recursive: true });
-  // Sorted by name: time, then the order within this process, so one `send` keeps its order.
-  sequence += 1;
-  const name = `${Date.now().toString().padStart(15, '0')}-${sequence.toString().padStart(6, '0')}-${randomUUID()}`;
-  const tmp = join(dir, `.${name}.tmp`);
-  writeFileSync(tmp, JSON.stringify(request));
-  renameSync(tmp, join(dir, `${name}.json`));
+  writeSpoolFile(dataDir, 'agent-send', runId, request);
 }
 
 /** The run's queued messages, oldest first, removed from the outbox. Unreadable files are dropped. */
 export function takeSendRequests(dataDir: string, runId: string): SendRequest[] {
-  const dir = outboxDir(dataDir, runId);
-  if (!existsSync(dir)) return [];
   const out: SendRequest[] = [];
-  for (const name of readdirSync(dir).filter((file) => file.endsWith('.json')).sort()) {
-    const path = join(dir, name);
-    try {
-      const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
-      if (typeof parsed['text'] === 'string') out.push({ text: parsed['text'] });
-      else if (typeof parsed['path'] === 'string') out.push({ path: parsed['path'] });
-    } catch {
-      // A file that is not a request is dropped below like a delivered one.
-    }
-    rmSync(path, { force: true });
+  for (const parsed of takeSpoolFiles(dataDir, 'agent-send', runId)) {
+    if (typeof parsed['text'] === 'string') out.push({ text: parsed['text'] });
+    else if (typeof parsed['path'] === 'string') out.push({ path: parsed['path'] });
   }
   return out;
 }
 
 /** Messages queued after the run ended are not sent. */
 export function dropSendRequests(dataDir: string, runId: string): void {
-  if (!RUN_ID_PATTERN.test(runId)) return;
-  rmSync(join(dataDir, 'agent-send', runId), { recursive: true, force: true });
+  dropSpool(dataDir, 'agent-send', runId);
 }
 
 /** `wb-bot send` arguments: `--file <path>` (repeatable) and the rest as text. */

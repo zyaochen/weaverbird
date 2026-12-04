@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6,8 +6,11 @@ import type { AgentAdapter, AgentRegistry, AgentRun, RunRequest } from '../../pa
 import { BindingStore, scheduledTaskThreadId, type ScheduledTask } from '../../apps/wb-bot/src/binding/store.js';
 import { SCHEDULED_TASK_LIMIT } from '../../apps/wb-bot/src/commands/cron.js';
 import { runCommand, type CommandContext } from '../../apps/wb-bot/src/commands/router.js';
-import { CronScheduler } from '../../apps/wb-bot/src/cron/scheduler.js';
+import { runCondition } from '../../apps/wb-bot/src/cron/condition.js';
+import { parseOnceTime } from '../../apps/wb-bot/src/cron/once.js';
+import { CronScheduler, FINISHED_ONCE_KEEP_MS } from '../../apps/wb-bot/src/cron/scheduler.js';
 import { EventHandler } from '../../apps/wb-bot/src/feishu/event-handler.js';
+import { GUEST_REFUSAL } from '../../apps/wb-bot/src/security/sender-allowlist.js';
 
 let dir = '';
 let store: BindingStore;
@@ -130,16 +133,115 @@ describe('/cron commands', () => {
   });
 });
 
+describe('/cron once and --if', () => {
+  it.each([
+    ['10m', new Date(2026, 11, 2, 8, 40), 1],
+    ['2h', new Date(2026, 11, 2, 10, 30), 1],
+    ['1d', new Date(2026, 11, 3, 8, 30), 1],
+    ['09:15', new Date(2026, 11, 2, 9, 15), 1],
+    ['08:00', new Date(2026, 11, 3, 8, 0), 1],
+    ['08:30', new Date(2026, 11, 3, 8, 30), 1],
+    ['2026-12-05 09:30', new Date(2026, 11, 5, 9, 30), 2],
+    ['2026-12-05T9:30', new Date(2026, 11, 5, 9, 30), 1],
+  ])('reads %s in local time', (when, expected, consumed) => {
+    expect(parseOnceTime([...when.split(' '), 'prompt'], NOW)).toEqual({ runAt: expected, consumed });
+  });
+
+  it.each([
+    ['2026-12-01 09:00', '已经过去'],
+    ['2026-02-30 09:00', '没有这个日期'],
+    ['2026-12-05', '日期后面要跟 HH:MM'],
+    ['25:00', '没有 25:00'],
+    ['0m', '大于 0'],
+    ['400d', '一年'],
+  ])('refuses %s', (when, message) => {
+    expect(parseOnceTime(when.split(' '), NOW)).toEqual({ error: expect.stringContaining(message) });
+  });
+
+  it('is not a time otherwise', () => {
+    expect(parseOnceTime(['tomorrow', 'x'], NOW)).toBeNull();
+    expect(parseOnceTime([], NOW)).toBeNull();
+  });
+
+  it('adds a one-shot task and lists it as such', async () => {
+    const reply = await runCommand('/cron once 2h check the deploy\nand the logs', ctx());
+    expect(reply).toContain('✅ 已添加一次性任务 #1: 一次性 · 12-02 10:30');
+    expect(store.getScheduledTask('default', 1)).toMatchObject({ schedule: '@once', runAt: new Date(2026, 11, 2, 10, 30).getTime(), prompt: 'check the deploy\nand the logs', condition: null });
+    await runCommand('/cron once 2026-12-05 09:30 later', ctx());
+    const list = await runCommand('/cron list', ctx());
+    expect(list).toContain('#1 · 一次性 · 12-02 10:30\n   check the deploy');
+    expect(list).toContain('#2 · 一次性 · 12-05 09:30');
+    await expect(runCommand('/cron pause 2', ctx())).resolves.toContain('已暂停 #2');
+    await expect(runCommand('/cron list', ctx())).resolves.toContain('#2 · 一次性 · 12-05 09:30 · ⏸ 已暂停');
+    await expect(runCommand('/cron resume 2', ctx())).resolves.toBe('已恢复 #2 · 一次性 · 12-05 09:30');
+  });
+
+  it.each([
+    ['/cron once tomorrow x', /用法/],
+    ['/cron once 2h', /用法/],
+    ['/cron once 07:00:00 x', /用法/],
+    ['/cron once 2026-12-01 09:00 x', /时间写得不对: 这个时间已经过去了/],
+  ])('rejects %s', async (input, message) => {
+    await expect(runCommand(input, ctx())).resolves.toMatch(message);
+    expect(store.listScheduledTasks('default')).toHaveLength(0);
+  });
+
+  it('keeps an --if command, written before or after the time, with any quotes', async () => {
+    const reply = await runCommand("/cron add --if 'test -n \"$(git status --porcelain)\"' @daily commit the changes", ctx());
+    expect(reply).toContain('运行前先在任务目录里跑 test -n "$(git status --porcelain)", 退出码是 0 才运行');
+    expect(store.getScheduledTask('default', 1)).toMatchObject({ schedule: '@daily', prompt: 'commit the changes', condition: 'test -n "$(git status --porcelain)"' });
+
+    await runCommand('/cron once 10m --if “git diff --quiet” all clean?', ctx());
+    expect(store.getScheduledTask('default', 2)).toMatchObject({ prompt: 'all clean?', condition: 'git diff --quiet' });
+    await runCommand('/cron add 0 9 * * * --if=true daily', ctx());
+    expect(store.getScheduledTask('default', 3)).toMatchObject({ schedule: '0 9 * * *', prompt: 'daily', condition: 'true' });
+    await expect(runCommand('/cron list', ctx())).resolves.toContain('   --if git diff --quiet');
+  });
+
+  it.each([
+    ["/cron add --if 'test -f x @daily x", /少了结尾的引号/],
+    ["/cron add --if '' @daily x", /后面要跟一条命令/],
+    ["/cron add --if a @daily --if b x", /--if 只能写一个/],
+    [`/cron add --if '${'x'.repeat(1001)}' @daily x`, /命令太长/],
+  ])('rejects the --if in %s', async (input, message) => {
+    await expect(runCommand(input, ctx())).resolves.toMatch(message);
+    expect(store.listScheduledTasks('default')).toHaveLength(0);
+  });
+
+  it('is for owners only, like the rest of /cron', async () => {
+    await expect(runCommand('/cron once 2h x', ctx({ isOwner: false }))).resolves.toBe(GUEST_REFUSAL);
+    await expect(runCommand("/cron add --if true @daily x", ctx({ isOwner: false }))).resolves.toBe(GUEST_REFUSAL);
+    expect(store.listScheduledTasks('default')).toHaveLength(0);
+  });
+
+  it('runs an --if command with a timeout and keeps the start of its output', async () => {
+    await expect(runCondition('echo ok; exit 0', { cwd: dir })).resolves.toMatchObject({ passed: true, exitCode: 0, output: 'ok' });
+    await expect(runCondition('echo nope >&2; exit 4', { cwd: dir })).resolves.toMatchObject({ passed: false, exitCode: 4, output: 'nope' });
+    const started = Date.now();
+    const slow = await runCondition('sleep 5 & sleep 5; echo late', { cwd: dir, timeoutMs: 200 });
+    // Not `output: ''`: on macOS the shell itself now and then outlives the group kill and prints
+    // the rest (seen under load with /bin/sh, bash and dash alike); it still counts as failed.
+    expect(slow).toMatchObject({ passed: false, timedOut: true });
+    expect(Date.now() - started).toBeLessThan(3000);
+    const huge = await runCondition('yes | head -c 100000', { cwd: dir });
+    expect(huge.passed).toBe(true);
+    expect(huge.output.length).toBeLessThanOrEqual(2000);
+    await expect(runCondition('true', { cwd: join(dir, 'missing') })).resolves.toMatchObject({ passed: false, error: expect.any(String) });
+  });
+});
+
 describe('CronScheduler', () => {
-  function scheduler(now: () => Date, overrides: { busy?: boolean; allowed?: boolean; fire?: (task: ScheduledTask) => Promise<void> } = {}) {
+  function scheduler(now: () => Date, overrides: { busy?: boolean | (() => boolean); allowed?: boolean; fire?: (task: ScheduledTask) => Promise<void> } = {}) {
     const fired: number[] = [];
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const busy = overrides.busy;
     const instance = new CronScheduler({
       store,
       botId: 'default',
-      isBusy: () => overrides.busy ?? false,
+      isBusy: () => (typeof busy === 'function' ? busy() : busy ?? false),
       isAllowed: () => overrides.allowed ?? true,
       fire: overrides.fire ?? (async (task) => { fired.push(task.id); }),
+      conditionContext: () => ({ cwd: dir }),
       logger,
       now,
     });
@@ -178,6 +280,75 @@ describe('CronScheduler', () => {
     add('30 8 * * *');
     expect(scheduler(() => NOW, { allowed: false }).instance.tick()).toEqual([]);
     expect(store.getScheduledTask('default', 1)).toMatchObject({ enabled: false, lastStatus: 'disabled_not_allowed' });
+  });
+
+  const addOnce = (runAt: Date, condition?: string) => store.createScheduledTask('default', {
+    ownerOpenId: 'u1', chatId: 'oc_1', chatType: 'p2p', schedule: '@once', prompt: 'x', runAt: runAt.getTime(), ...(condition ? { condition } : {}),
+  });
+
+  it('fires a one-shot task once when its time comes, then keeps it as finished', async () => {
+    addOnce(new Date(2026, 11, 2, 8, 40));
+    expect(scheduler(() => NOW).instance.tick()).toEqual([]);
+    const due = scheduler(() => new Date(2026, 11, 2, 8, 40, 10));
+    expect(due.instance.tick()).toEqual([1]);
+    expect(due.fired).toEqual([1]);
+    // Neither the same minute, nor later, nor after a restart fires it again.
+    expect(due.instance.tick()).toEqual([]);
+    expect(scheduler(() => new Date(2026, 11, 2, 9, 0)).instance.tick()).toEqual([]);
+    expect(store.getScheduledTask('default', 1)).toMatchObject({ enabled: false, lastStatus: 'started' });
+
+    const list = await runCommand('/cron list', ctx());
+    expect(list).toContain('#1 · 一次性 · 12-02 08:40 · 已结束 · 上次');
+    expect(list).toContain('你的定时任务 (0/20)');
+    await expect(runCommand('/cron resume 1', ctx())).resolves.toContain('是一次性任务, 已经到过点了');
+  });
+
+  it('removes a finished one-shot task and its session a week later', () => {
+    addOnce(new Date(2026, 11, 2, 8, 40));
+    store.upsertContinuation('default', 'u1', scheduledTaskThreadId(1), 'claude-code', 'tok');
+    scheduler(() => new Date(2026, 11, 2, 8, 41)).instance.tick();
+    scheduler(() => new Date(Date.now() + FINISHED_ONCE_KEEP_MS - 60_000)).instance.tick();
+    expect(store.getScheduledTask('default', 1)).not.toBeNull();
+    scheduler(() => new Date(Date.now() + FINISHED_ONCE_KEEP_MS + 60_000)).instance.tick();
+    expect(store.getScheduledTask('default', 1)).toBeNull();
+    expect(store.getContinuation('default', 'u1', scheduledTaskThreadId(1), 'claude-code')).toBeNull();
+  });
+
+  it('holds a due one-shot task while its session is busy instead of losing it', () => {
+    addOnce(new Date(2026, 11, 2, 8, 30));
+    let busy = true;
+    const { instance, fired } = scheduler(() => NOW, { busy: () => busy });
+    expect(instance.tick()).toEqual([]);
+    expect(store.getScheduledTask('default', 1)).toMatchObject({ enabled: true, lastFiredAt: null });
+    busy = false;
+    expect(instance.tick()).toEqual([1]);
+    expect(fired).toEqual([1]);
+  });
+
+  it('skips a fire whose --if command fails, and fires when it passes', async () => {
+    store.createScheduledTask('default', { ownerOpenId: 'u1', chatId: 'oc_1', chatType: 'p2p', schedule: '30 8 * * *', prompt: 'x', condition: 'test -f ready.flag' });
+    const first = scheduler(() => NOW);
+    expect(first.instance.tick()).toEqual([1]);
+    await vi.waitFor(() => expect(store.getScheduledTask('default', 1)?.lastStatus).toBe('skipped_condition'));
+    expect(first.fired).toEqual([]);
+    expect(first.logger.info).toHaveBeenCalledWith(expect.objectContaining({ taskId: 1, exitCode: 1, cwd: dir }), expect.stringContaining('--if'));
+    await expect(runCommand('/cron list', ctx())).resolves.toMatch(/上次 \d\d-\d\d \d\d:\d\d --if 条件不满足, 跳过/);
+
+    // The command runs in the task's directory.
+    writeFileSync(join(dir, 'ready.flag'), '');
+    const second = scheduler(() => new Date(2026, 11, 3, 8, 30));
+    expect(second.instance.tick()).toEqual([1]);
+    await vi.waitFor(() => expect(second.fired).toEqual([1]));
+    expect(store.getScheduledTask('default', 1)?.lastStatus).toBe('started');
+  });
+
+  it('a one-shot task skipped by its --if is finished too', async () => {
+    addOnce(new Date(2026, 11, 2, 8, 30), 'exit 3');
+    const { instance, fired } = scheduler(() => NOW);
+    instance.tick();
+    await vi.waitFor(() => expect(store.getScheduledTask('default', 1)?.lastStatus).toBe('skipped_condition'));
+    expect(scheduler(() => new Date(2026, 11, 2, 8, 31)).instance.tick()).toEqual([]);
+    expect(fired).toEqual([]);
   });
 
   it('records a fire that fails to start', async () => {
@@ -223,6 +394,18 @@ describe('EventHandler.runScheduledTask', () => {
     // A reply to the task's message (its root) carries on the task's session.
     await handler.handleMessage({ eventId: 'e-reply', userOpenId: 'u1', threadId: 'root:om_header_2', rootId: 'om_header_2', chatId: 'oc_1', chatType: 'p2p', messageId: 'om_reply', text: 'and the logs?' });
     expect(requests[2]).toMatchObject({ prompt: 'and the logs?', continuationToken: 'tok-2', cwd: proj });
+
+    await runCommand('/cron once 18:00 check the release', ctx());
+    await handler.runScheduledTask(store.getScheduledTask('default', 2)!);
+    expect(posted.at(-1)?.text).toBe('⏰ 定时任务 #2 · 一次性 · 12-02 18:00\ncheck the release');
+    // The --if command runs where the task's runs do, without the bot's own secrets.
+    vi.stubEnv('LARK_APP_SECRET', 'secret');
+    try {
+      expect(handler.scheduledTaskConditionContext({ id: 2, ownerOpenId: 'u1' })).toMatchObject({ cwd: proj });
+      expect(handler.scheduledTaskConditionContext({ id: 2, ownerOpenId: 'u1' }).env['LARK_APP_SECRET']).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
 });

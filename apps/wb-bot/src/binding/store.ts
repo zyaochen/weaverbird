@@ -45,7 +45,10 @@ export type SavedSession = {
 /** Saved sessions kept per thread; the oldest go first. */
 export const SAVED_SESSION_LIMIT = 20;
 
-export type ScheduledTaskStatus = 'started' | 'skipped_busy' | 'failed' | 'disabled_not_allowed';
+export type ScheduledTaskStatus = 'started' | 'skipped_busy' | 'skipped_condition' | 'failed' | 'disabled_not_allowed';
+
+/** The schedule column of a one-shot task (`/cron once`); its time is in runAt. */
+export const ONCE_SCHEDULE = '@once';
 
 export type ScheduledTask = {
   id: number;
@@ -58,7 +61,16 @@ export type ScheduledTask = {
   createdAt: number;
   lastFiredAt: number | null;
   lastStatus: ScheduledTaskStatus | null;
+  /** One-shot task: fires once at or after this time (epoch ms); null for a cron task. */
+  runAt: number | null;
+  /** `--if`: shell command run before each fire; the fire is skipped unless it exits 0. */
+  condition: string | null;
 };
+
+/** A one-shot task that has had its one fire (run, or skipped by its condition). */
+export function isFinishedOnce(task: Pick<ScheduledTask, 'runAt' | 'lastFiredAt'>): boolean {
+  return task.runAt !== null && task.lastFiredAt !== null;
+}
 
 /** The binding scope (thread id) a scheduled task runs in. */
 export function scheduledTaskThreadId(id: number): string {
@@ -76,9 +88,11 @@ type ScheduledTaskRow = {
   created_at: number;
   last_fired_at: number | null;
   last_status: string | null;
+  run_at: number | null;
+  condition: string | null;
 };
 
-const SCHEDULED_TASK_COLUMNS = 'id, owner_open_id, chat_id, chat_type, schedule, prompt, enabled, created_at, last_fired_at, last_status';
+const SCHEDULED_TASK_COLUMNS = 'id, owner_open_id, chat_id, chat_type, schedule, prompt, enabled, created_at, last_fired_at, last_status, run_at, condition';
 
 function toScheduledTask(row: ScheduledTaskRow): ScheduledTask {
   return {
@@ -92,7 +106,25 @@ function toScheduledTask(row: ScheduledTaskRow): ScheduledTask {
     createdAt: row.created_at,
     lastFiredAt: row.last_fired_at,
     lastStatus: row.last_status as ScheduledTaskStatus | null,
+    runAt: row.run_at,
+    condition: row.condition,
   };
+}
+
+/**
+ * `ownerOpenId`'s tasks, read without opening the store for writing: `wb-bot cron list` runs in
+ * the agent's process while the bot holds the database.
+ */
+export function readScheduledTasks(dbPath: string, botId: string, ownerOpenId: string): ScheduledTask[] {
+  const db = new (BetterSqlite3 as unknown as { new (path: string, options?: { readonly?: boolean; fileMustExist?: boolean; timeout?: number }): InstanceType<typeof BetterSqlite3> })(
+    dbPath, { readonly: true, fileMustExist: true, timeout: 5000 },
+  );
+  try {
+    const rows = db.prepare(`SELECT ${SCHEDULED_TASK_COLUMNS} FROM scheduled_task WHERE bot_id = ? AND owner_open_id = ? ORDER BY id`).all(botId, ownerOpenId);
+    return (rows as ScheduledTaskRow[]).map(toScheduledTask);
+  } finally {
+    db.close();
+  }
 }
 
 export type CwdAlias = {
@@ -569,14 +601,17 @@ export class BindingStore {
     return this.db.prepare('DELETE FROM run_card WHERE updated_at < ?').run(Date.now() - olderThanMs).changes;
   }
 
-  createScheduledTask(botId: string, task: Pick<ScheduledTask, 'ownerOpenId' | 'chatId' | 'chatType' | 'schedule' | 'prompt'>): ScheduledTask {
+  createScheduledTask(
+    botId: string,
+    task: Pick<ScheduledTask, 'ownerOpenId' | 'chatId' | 'chatType' | 'schedule' | 'prompt'> & Partial<Pick<ScheduledTask, 'runAt' | 'condition'>>,
+  ): ScheduledTask {
     if (this.readOnly) throw new Error('binding store is read-only (migration failed); cannot add scheduled tasks');
     const insert = this.db.transaction(() => {
       const row = this.db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS next FROM scheduled_task WHERE bot_id = ?').get(botId) as { next: number };
       this.db.prepare(
-        `INSERT INTO scheduled_task (bot_id, id, owner_open_id, chat_id, chat_type, schedule, prompt, enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-      ).run(botId, row.next, task.ownerOpenId, task.chatId, task.chatType, task.schedule, task.prompt, Date.now());
+        `INSERT INTO scheduled_task (bot_id, id, owner_open_id, chat_id, chat_type, schedule, prompt, enabled, created_at, run_at, condition)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      ).run(botId, row.next, task.ownerOpenId, task.chatId, task.chatType, task.schedule, task.prompt, Date.now(), task.runAt ?? null, task.condition ?? null);
       return row.next;
     });
     return this.getScheduledTask(botId, insert())!;

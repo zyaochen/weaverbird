@@ -15,6 +15,7 @@ import { runInitCommand } from './cli/init.js';
 import { runDoctorCommand } from './cli/doctor.js';
 import { runServiceCommand } from './cli/service.js';
 import { runSendCommand } from './cli/send.js';
+import { runCronCommand } from './cli/cron.js';
 import { MISSING_CREDENTIALS_HINT, lacksLarkCredentials, nativeModuleHint } from './cli/preflight.js';
 import { assertValidBotId } from './security/bot-id-validator.js';
 import { resolveConfigDir, botEnvPath } from './config/config-paths.js';
@@ -40,6 +41,9 @@ async function main(): Promise<void> {
   }
   if (cliArgs.command === 'send') {
     process.exit(runSendCommand(cliArgs.sendArgs ?? [], process.env, process.cwd()));
+  }
+  if (cliArgs.command === 'cron') {
+    process.exit(runCronCommand(cliArgs.cronArgs ?? [], process.env));
   }
   if (cliArgs.command === 'init') {
     process.exit(await runInitCommand({ ...(cliArgs.botId ? { botId: cliArgs.botId } : {}), force: cliArgs.force === true }, resolveConfigDir()));
