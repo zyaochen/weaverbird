@@ -122,6 +122,8 @@ function renderHelp(ctx: CommandContext): string {
     '/switch <名字或序号> — 切回存档的会话',
     '/adopt [all|会话 id] — 接上电脑上的 Claude Code 会话 (all: 所有目录), 也给出回电脑接着用的命令',
     '/cron add <时间> <内容> — 定时让 agent 做事 (/cron list · run · pause · resume · rm)',
+    '/quote [N] [要求] — 把这个话题最近 N 条消息 (默认 20, 最多 50) 交给 agent, 按要求回答',
+    '/summary [要求] — 总结这个话题最近 50 条消息: 结论, 分歧, 待办',
     '/stop',
     '/follow — 标记当前 thread, 完成时通过新消息额外通知',
     '/help',
@@ -378,5 +380,5 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   }
   // claude runs its own slash commands (/compact, /context, skills, .claude/commands) in print mode.
   if (isClaudeConversation(ctx)) return null;
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /adopt /cron /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /help`;
+  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /adopt /cron /quote /summary /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /help`;
 }

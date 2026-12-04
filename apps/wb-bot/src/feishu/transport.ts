@@ -37,6 +37,7 @@ import { Keepalive, httpProbe } from './keepalive.js';
 import { uploadKind } from './artifacts.js';
 import { DocCommentChannel, createDocCommentApi } from './doc-comment.js';
 import { UserNameCache } from './user-names.js';
+import { historyFromListedMessages, type ListedMessage } from './topic-history.js';
 import { CaptainService, createCaptainConcurrencyContainer, createCaptainSessionStore, type CaptainConcurrencyContainer } from '../../../../packages/core/src/captain/index.js';
 import { ConcurrencyQueueEntryStatus } from '../../../../packages/core/src/captain/concurrency-queue-store.js';
 import { IpcServer } from '../../../../packages/core/src/reverse-channel/index.js';
@@ -164,6 +165,16 @@ const FEISHU_OPEN_DOMAIN = 'https://open.feishu.cn';
 
 /** CardKit 实体映射只为运行中和重启恢复服务, 保留 7 天足够. */
 const CARD_ENTITY_TTL_MS = 7 * 24 * 3600 * 1000;
+
+/** `im.v1.message.list` page_size ceiling. */
+const LIST_PAGE_MAX = 50;
+
+/** Feishu's own code and msg when the API answered with one (e.g. a missing scope), else the error message. */
+function larkErrorText(error: unknown): string {
+  const data = (error as { response?: { data?: { code?: unknown; msg?: unknown } } } | null)?.response?.data;
+  if (data && typeof data.code === 'number') return `飞书返回 ${data.code}: ${typeof data.msg === 'string' ? data.msg : ''}`.trim();
+  return error instanceof Error ? error.message : String(error);
+}
 
 function extractErrorDetails(error: unknown): Record<string, unknown> {
   if (!(error instanceof Error)) return { error: String(error) };
@@ -588,6 +599,27 @@ export async function startTransport(
       }
     },
     fetchMessage: fetchSubMessages,
+    async listThreadMessages(container, limit) {
+      const target = container.threadId
+        ? { container_id_type: 'thread', container_id: container.threadId }
+        : { container_id_type: 'chat', container_id: container.chatId ?? '' };
+      const items: ListedMessage[] = [];
+      let pageToken: string | undefined;
+      try {
+        do {
+          const result = await client.im.v1.message.list({
+            params: { ...target, sort_type: 'ByCreateTimeDesc', page_size: Math.min(LIST_PAGE_MAX, limit - items.length), ...(pageToken ? { page_token: pageToken } : {}) },
+          });
+          if (result.code !== undefined && result.code !== 0) throw new Error(`im.message.list code ${result.code}: ${result.msg ?? ''}`);
+          items.push(...((result.data?.items ?? []) as ListedMessage[]));
+          pageToken = result.data?.has_more ? result.data.page_token : undefined;
+        } while (pageToken && items.length < limit);
+      } catch (error) {
+        logger.warn({ container, error: extractErrorDetails(error) }, 'listThreadMessages failed');
+        throw new Error(larkErrorText(error));
+      }
+      return historyFromListedMessages(items.slice(0, limit), { botOpenId, botAppId: env.LARK_APP_ID, fetchSubMessages, userNames, ...(botName ? { botName } : {}) });
+    },
     async addReaction(messageId, emojiType) {
       const result = await client.im.v1.messageReaction.create({
         path: { message_id: messageId },
@@ -759,6 +791,7 @@ export async function startTransport(
             text: parsed.text,
             chatId: parsed.chatId || undefined,
             rootId: parsed.rootId || undefined,
+            ...(parsed.larkThreadId ? { larkThreadId: parsed.larkThreadId } : {}),
             ...(parsed.chatType ? { chatType: parsed.chatType } : {}),
             ...(parsed.resources.length > 0 ? { resources: parsed.resources } : {}),
             ...(parsed.parentId ? { parentId: parsed.parentId } : {}),
