@@ -115,9 +115,28 @@ The following are optional; without them only the listed feature is affected:
 
 **Start a new session without retelling the story.** When a session has grown long and you want a clean one without explaining the background again, send `/new --carry [name]`: the agent first writes a handover summary in the old session (the requests and conventions you gave, the changes it made, what is left to do), and that turn's card is the summary; then the old session is archived and the new one starts from the summary. If the summary turn fails or is stopped, no new session is opened and you stay in the old one.
 
+**Fork, rewind, and ask on the side.** These three work with `claude` only. None of them changes the current session's file, and `/switch` takes you back to the original session at any time.
+
+```text
+/fork another approach
+/rewind
+/rewind 2
+/btw which file was the lock added in?
+```
+
+- `/fork [name]`: from the next message the conversation goes on in a copy of the current session (`claude --fork-session`); the original is archived as "<its name or the time> (分叉前)".
+- `/rewind` lists the last 10 messages you sent; `/rewind 2` drops everything from the 2nd latest on, and the next message continues from before it (`--resume-session-at`). The session as it was is archived too. Only the conversation goes back: files the agent changed stay changed, and nothing before a compaction (`/compact`) can be reached.
+- `/btw <question>`: asks one question with the current context without adding it to the session. It is answered on a read-only copy of the session, next to the running task instead of queueing behind it, and then dropped; the conversation afterwards does not know it was asked.
+
+**Compact the context when idle.** After `/idlecompact 30`, when a `claude` run in this conversation ends and the conversation then stays idle for 30 minutes, the bot sends `/compact` for you, without a card; `/idlecompact off` turns it off. Owners only.
+
 **Pick up a session from your computer.** Halfway through a Claude Code session on your computer and heading out? Send `/adopt`: the bot lists the 8 most recent Claude Code sessions you started in a terminal in the current working directory (runs of the bot, ACP agents and scripts are left out; if the directory has none, it lists every directory's); press 接上 (continue) and the conversation moves to that session's directory and your next message continues it, while the current one is archived as `/new` does. The card also shows `claude --resume <id>` for this conversation's current session; run it in that directory when you are back at the computer to continue in the terminal. `/adopt all` lists every directory's sessions, and `/adopt <first characters of the session id>` adopts one in one step.
 
 **Plan first, change later.** Send `/mode plan` in a conversation and the agent only reads code and proposes a plan there, without changing files; `/mode default` goes back. `/mode` can only be more careful than `WB_CLAUDE_CONSENT_LEVEL` in the config, never looser. It applies to `claude` and ACP agents, not to `codex`.
+
+**Change the model and the reasoning effort.** `/model sonnet` changes the model of this conversation only, from its next message, keeping the context; `/model default` goes back to the configured one. `claude` takes `opus`, `sonnet`, `haiku` or a full model name; for `codex`, use a model name it knows. `/effort high` sets `claude`'s reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). Only owners can change them; `/now` shows the current values.
+
+**Use `claude`'s own commands.** In a `claude` conversation, a `/` command the bot does not know goes to `claude` as written, so `/compact`, `/context`, skills and your `.claude/commands` work as messages. When a name clashes with a bot command, use two slashes: `//help` sends `/help` to `claude`.
 
 **Switch agent and directory.**
 
@@ -127,6 +146,8 @@ The following are optional; without them only the listed feature is affected:
 ```
 
 By default `/cwd` only accepts directories under `~/projects`, `~/code`, `~/work` and `/tmp`; add others first with `/cwd-add <name> <absolute path>`.
+
+**One worktree per conversation.** Conversations on one repo take turns by default (see "Two conversations do not change one repo at the same time" below). To let them run side by side, send `/worktree new` in a conversation: the bot makes a new branch from the current HEAD (default `wb/<last 8 characters of the conversation id>`) in `<repo name>.wb-worktrees/<branch>` next to the repo, and moves the conversation's working directory and its `claude` session there. `/worktree list` shows the repo's worktrees and marks the ones the bot made; `/worktree remove` deletes this conversation's worktree and moves back, keeping the branch. `remove` refuses while there are uncommitted changes; add `--force` when you are sure. Owners only, and not while a run is going.
 
 **Run something on a schedule.** Register a time and a prompt in a conversation; when the time comes the bot posts a 「⏰ 定时任务」 (scheduled task) message there and the agent's run card goes under it. Times are 5-field cron expressions (minute hour day month weekday) or `@hourly`, `@daily`, `@weekly`, `@monthly`, in the time zone of the computer the bot runs on.
 
@@ -145,6 +166,15 @@ claude-code · /Users/me/code/my-repo · 每次接着这个任务自己的会话
 
 Each scheduled task has its own session. It takes the agent, working directory and `/mode` of the conversation it was added in, and every run continues the task's previous run, without mixing in what you discuss in that conversation. Reply under the 「⏰ 定时任务」 message to talk to the task's session. `/cron run 1` runs it now, `/cron pause 1` / `/cron resume 1` pause and resume it, and `/cron rm 1` deletes the task and its session.
 
+For a task that runs once, use `/cron once` with `10m`, `2h`, `1d`, `HH:MM` (today, or tomorrow if it has passed) or `YYYY-MM-DD HH:MM`. Put `--if '<command>'` before the time and the command runs in the task's directory first each time (60 seconds at most); the agent runs only if it exits 0, otherwise the run is skipped and `/cron list` notes it:
+
+```text
+/cron once 2h check whether the release logged errors
+/cron add --if 'test -s /tmp/new-alerts' */30 * * * * look at the new alerts
+```
+
+The agent can add tasks too: `claude` runs started by an owner are told about `wb-bot cron add|once|list|remove`, so when you say something like "remind me to check the results at 9 tomorrow", the task it adds belongs to this conversation, and the bot posts 「agent 建了定时任务 #…」 (the agent added scheduled task #…) there.
+
 **Use other agents.** Any agent that speaks [ACP (Agent Client Protocol)](https://agentclientprotocol.com) can be added, for example `claude-agent-acp` (Claude Code over ACP), Gemini CLI or OpenCode. Install the agent, then list it in the config file as `id=command args`, separated by semicolons:
 
 ```bash
@@ -156,11 +186,22 @@ After a restart, `/list-agents` shows both and `/use gemini` switches to it. Car
 
 **Send images, files and chat history.** Images, files, audio and video, rich text and forwarded chat bundles are parsed; attachments are downloaded locally and handed to the agent. Quote a message when you ask, and the quoted text goes in front of your question. If you @ other people, the agent gets their names and open_ids.
 
+**Voice messages as text.** With `WB_ASR_BASE_URL` set (any OpenAI-compatible `/audio/transcriptions` endpoint), voice messages are transcribed first; the agent gets the audio file's path and a `[语音转写] …` (transcript) line. If transcription fails, the run starts anyway, with `[语音转写失败: …]` (transcription failed) in the prompt and a note on the run card. Unset, voice messages reach the agent as audio files only.
+
+**Hand a topic's discussion to the agent.** `/quote [N] [instruction]` puts the topic's last N messages (default 20, at most 50; the whole chat's when you are not in a topic) in front of your instruction; `/summary [instruction]` takes the last 50 and asks for conclusions, disagreements and to-dos.
+
+```text
+/quote 30 rework the plan based on this discussion
+/summary
+```
+
 **Stop, or interrupt.** Press Stop on the card or send `/stop`. Messages sent while a run is going are queued and merged into the next run; the queue is kept in the local database, so a restart does not lose it and the messages are handled after it (ones queued for more than a day are dropped). To have it drop the current run and handle the new message now, press 停下当前, 先处理这条 (stop the current run, handle this one first) on the queued-message notice; 全部停止 (stop all) also drops the queued messages.
 
 **Two conversations do not change one repo at the same time.** While a run of one conversation is going in a git repo (a directory, outside git), a message from another conversation that would run in the same repo is queued; its notice says what it waits for, and it starts when that run ends. Press 不等了, 直接跑 (don't wait, run now) to skip the wait. Conversations in `/mode plan` only read, so they neither wait nor block; claude and codex running side by side in one conversation do not wait for each other either. `WB_CWD_LOCK=off` turns this off.
 
 **Get the outputs back.** Files created or changed in the working directory during the run (up to 20 MB each, at most 3) are listed on the final card, one per row. A file is only uploaded when you press the Send button next to it.
+
+**Post while a run is going.** `claude` runs started by an owner are told about `wb-bot send`: halfway through, the agent can run `wb-bot send "tests pass, moving on to the docs"` or `wb-bot send --file /abs/path/chart.png`, and the text or file is posted under the message that started the run. The command only works inside a run the bot started, only reaches that run's conversation, and is capped at 30 messages a run.
 
 **Approve risky actions.** When the agent is about to push to the main branch, change or read environment variables, upgrade an external dependency, or delete files outside the working directory, an approval card pops up in Feishu. Approve to continue; deny to end the run. If nobody answers, the four kinds are denied after 10, 30, 60 and 10 minutes respectively.
 
@@ -171,6 +212,8 @@ After a restart, `/list-agents` shows both and `/use gemini` switches to it. Car
 **Answer the agent's questions.** When `claude` wants to ask before going on (its AskUserQuestion tool), a question card appears under the run card: one button per option when there is a single single-choice question, otherwise dropdowns with an "other" text box. Pressing an option, submitting the form, or simply replying in the thread answers it, and `claude` carries on with the same run. If nobody answers in 30 minutes, it writes the questions into its reply and ends the run.
 
 **Ask in cloud-doc comments.** @ the bot in a comment on a doc, docx or sheet, and the answer goes into the same comment thread.
+
+**Upgrade.** If the bot was installed with `npm i -g`, `wb-bot upgrade` looks up the latest version on npm, installs it once you confirm, and restarts the service after the running tasks end; `--check` only looks, `--yes` skips the question. In Feishu, owners send `/upgrade` to see the current and latest versions, and `/upgrade now` to install and restart when idle. The bot checks for a new version once a day and, when there is one, tells each owner once in a private message; `/status` and `wb-bot doctor` show it too. `WB_UPDATE_CHECK=0` turns the check off.
 
 Common commands:
 
@@ -188,8 +231,17 @@ Common commands:
 | `/new --carry [name]` | the same, and the new session starts from a summary of the old one |
 | `/sessions` | list archived sessions; `/sessions rm <name>` deletes one |
 | `/switch <name or number>` | go back to an archived session |
+| `/fork [name]` | continue on a copy of the session, archiving the original (`claude`) |
+| `/rewind [N]` | drop the last N messages and continue from before them; without N, list the recent ones (`claude`) |
+| `/btw <question>` | ask with the context, read-only, without interrupting the run or adding to the session (`claude`) |
+| `/idlecompact [minutes\|off]` | `/compact` after the conversation has been idle that long (`claude`) |
+| `/model [name\|default]` | the model of this conversation (`claude` and `codex`) |
+| `/effort [level\|default]` | `claude`'s reasoning effort in this conversation |
+| `/worktree [new\|list\|remove]` | give this conversation its own git worktree and branch |
+| `/quote [N] [instruction]` / `/summary` | hand the topic's recent messages to the agent / have it summarize them |
+| `/upgrade [now]` | see or install a new version |
 | `/adopt [all\|session id]` | continue a Claude Code session from your computer (`all`: from any directory), and get the command to go back to it there |
-| `/cron add <time> <prompt>` | add a scheduled task; manage with `/cron list`, `run`, `pause`, `resume`, `rm <number>` |
+| `/cron add <time> <prompt>` | add a scheduled task; `/cron once` runs once, `--if '<command>'` checks first; manage with `/cron list`, `run`, `pause`, `resume`, `rm <number>` |
 | `/status` | tasks that are running |
 | `/tasks [N]` | recent tasks |
 | `/health` | connection, database and other status |
@@ -211,6 +263,9 @@ The config file is `~/.weaverbird/configs/.env.<bot id>`. `wb-bot init` writes i
 | `WB_CLAUDE_CONSENT_LEVEL` | `auto` | permission mode for `claude`, see [Limitations](#limitations) |
 | `WB_GROUP_REPLY_IN_THREAD` | on | `0` makes plain group messages get a quoted reply instead of a thread |
 | `WB_DATA_DIR` | `~/.weaverbird` | where the database, logs and attachment cache live |
+| `WB_ASR_BASE_URL` | none (no transcription) | OpenAI-compatible transcription endpoint, e.g. `https://api.openai.com/v1` |
+| `WB_ASR_API_KEY` / `WB_ASR_MODEL` / `WB_ASR_LANGUAGE` | none / `whisper-1` / none | its key, model and language |
+| `WB_UPDATE_CHECK` | on | `0` turns the new-version check off |
 
 ACP agents get an allowlisted environment: basics such as `PATH` and `HOME`, the usual model credentials (`ANTHROPIC_*`, `OPENAI_*`, `GEMINI_API_KEY`, `GOOGLE_*` and so on), and the names in `WB_ACP_ENV`. Names starting with `WB_`, `LARK_` or `FEISHU_` are not passed even if listed in `WB_ACP_ENV`.
 
@@ -229,7 +284,10 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 - **An ACP agent is only gated when it asks.** The bot can only stop an ACP agent when the agent sends a permission request, so at the start of every run it switches the agent to its ask-first mode (the mode whose id is `default`, `ask` or `manual`) and judges the requests with the same rules as the approval cards. An agent without such a mode, or one that never asks, is not stopped by approval cards. The bot offers ACP agents no file, terminal or MCP services; they use their own tools. Image attachments are passed as local paths in the message. Tested with `claude-agent-acp` (continuing, `/mode plan`, approval deny and allow); Gemini CLI and OpenCode are wired by the protocol but have not been run. `codex-acp` 0.16 could not read my `~/.codex` config and did not start. The cost in the card footer is what the agent reports (shown only in USD); it may be off when a gateway swaps the model.
 - **Question cards only work with `claude`.** `codex` has no such question tool, and questions from ACP agents do not get a card. Only the person who started the run can answer; a plain text reply is used as the answer to every question.
 - **`/adopt` moves the conversation to the session's directory.** Claude Code finds a session by its directory, so adopting a session from another directory switches this conversation's `/cwd` there, unless it is a protected one such as `/etc` or `~/.ssh`. After adopting, the computer and Feishu share one session, so don't use both at the same time; the card warns when the session was written in the last 2 minutes and may still be open.
-- **Scheduled tasks only fire while the bot is running.** Times missed while the computer sleeps or the bot is stopped are not made up; if the previous run is still going, the run is skipped and `/cron list` shows 「上一轮没跑完, 跳过」 (previous run not finished, skipped). Each person can have up to 20 tasks, prompts are at most 2000 characters and cannot start with `/`. With `WB_ALLOWED_OPEN_IDS` set, tasks whose owner is no longer on the list are paused.
+- **Scheduled tasks only fire while the bot is running.** Times missed while the computer sleeps or the bot is stopped are not made up; if the previous run is still going, the run is skipped and `/cron list` shows 「上一轮没跑完, 跳过」 (previous run not finished, skipped). Each person can have up to 20 tasks, prompts are at most 2000 characters and cannot start with `/`. With `WB_ALLOWED_OPEN_IDS` set, tasks whose owner is no longer on the list are paused. One-shot tasks are the exception: one missed while the bot was down runs once after it starts. `--if` commands run with `/bin/sh -c`; on timeout the whole process group is killed, though now and then the shell itself runs a few more lines. A timeout always counts as "not met".
+- **Fork, rewind, `/btw` and idle compaction work with `claude` only.** `/rewind` reads the session file under `~/.claude/projects` on this computer and cannot rewind without it. Neither `/btw` answers nor idle-compaction timers survive a bot restart: a `/btw` card still running at the restart is not recovered, and a compaction not yet due does not happen.
+- **Voice transcription and `/quote` were only tested against stand-ins.** Transcription sends OpenAI's `/audio/transcriptions` request; a service with another format fails (the run still starts, without text). In groups, `/quote` needs the app's 「获取群组中所有消息」 (read all messages in groups) permission; the bot's own run cards may show up as `[interactive card]` in the quoted history.
+- **`wb-bot upgrade` handles global npm installs only.** Run from source, it refuses and tells you how to update. A real `npm i -g` plus service restart has only run with stand-ins in unit tests.
 - **The agent works on the computer the bot runs on.** If that computer sleeps or loses the network, the bot stops responding; it reconnects when the network is back.
 - **The background service is macOS and Linux only.** `wb-bot service install` creates a launchd agent or a systemd user unit that starts at login; on Linux, run `loginctl enable-linger $USER` if it should run while you are logged out. On Windows you need another supervisor.
 - **Buttons on old cards are kept for 7 days.** After that they report that they have expired; send a new message instead.
