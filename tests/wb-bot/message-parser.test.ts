@@ -115,6 +115,18 @@ describe('parseInboundMessage', () => {
     expect(parsed.text).toBe('【告警】【已恢复】机器SSH访问异常\n事故时间: 17:31 - 18:18\n【 事故概述 】详情 (https://example.com/incident/1)');
   });
 
+  it('strips a leading @botName typed as plain text in a p2p chat', async () => {
+    const parsed = await parseInboundMessage(message('text', { text: '@子涵 现在几点' }, { chat_type: 'p2p' }), { botOpenId: BOT, botName: '子涵' });
+    expect(parsed.text).toBe('现在几点');
+  });
+
+  it('keeps the bot name when it is not a leading @ of the whole name', async () => {
+    const opts = { botOpenId: BOT, botName: '子涵' };
+    expect((await parseInboundMessage(message('text', { text: '问下 @子涵 的配置' }), opts)).text).toBe('问下 @子涵 的配置');
+    expect((await parseInboundMessage(message('text', { text: '@子涵test 是谁' }), opts)).text).toBe('@子涵test 是谁');
+    expect((await parseInboundMessage(message('text', { text: '@子涵 现在几点' }), { botOpenId: BOT })).text).toBe('@子涵 现在几点');
+  });
+
   it('falls back to legacy text parsing when message_type is absent', async () => {
     const parsed = await parseInboundMessage({ content: '{"text":"hello"}' }, { botOpenId: BOT });
     expect(parsed).toEqual({ text: 'hello', msgType: 'text', resources: [], parentId: undefined, mentionAll: false });
@@ -142,6 +154,11 @@ describe('readSender', () => {
     });
     const parsed = await readSender(raw, BOT);
     expect(parsed.openId).toBe('ou_user');
+    const typed = parseLarkMessagePayload({
+      sender: { sender_id: { open_id: 'ou_user' } },
+      message: { message_id: 'om_10', chat_id: 'oc_9', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text: '@子涵 /status' }) },
+    });
+    expect((await readSender(typed, BOT, undefined, undefined, '子涵')).text).toBe('/status');
     expect(parsed.msgType).toBe('image');
     expect(parsed.resources).toEqual([{ type: 'image', fileKey: 'img_9' }]);
     expect(parsed.parentId).toBe('om_8');

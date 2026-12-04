@@ -204,6 +204,7 @@ export async function readSender(
   botOpenId: string,
   fetchSubMessages?: ParseInboundOptions['fetchSubMessages'],
   userNames?: ParseInboundOptions['userNames'],
+  botName?: string,
 ): Promise<ParsedSender> {
   const message = data.message ?? data.event?.message;
   const sender = data.sender ?? data.event?.sender;
@@ -217,7 +218,7 @@ export async function readSender(
     chatType: typeof message?.chat_type === 'string' ? message.chat_type : null,
   });
   const openId = asString(sender?.sender_id?.open_id);
-  const parsed = await parseInboundMessage(message ?? {}, { botOpenId, senderOpenId: openId, fetchSubMessages, ...(userNames ? { userNames } : {}) });
+  const parsed = await parseInboundMessage(message ?? {}, { botOpenId, senderOpenId: openId, fetchSubMessages, ...(userNames ? { userNames } : {}), ...(botName ? { botName } : {}) });
   // 话题里的每条消息 parent_id 都指向话题根, 那是结构不是引用; 只有显式回复别的消息才算引用.
   const larkThreadId = asString(message?.thread_id);
   const parentId = parsed.parentId && !(larkThreadId && parsed.parentId === rootId) ? parsed.parentId : undefined;
@@ -396,9 +397,11 @@ export async function startTransport(
     return (result.data?.items ?? []) as ApiMessageItem[];
   };
   let botOpenId: string;
+  let botName: string | undefined;
   try {
     const botIdentity = await identityFetcher.fetch();
     botOpenId = botIdentity.openId;
+    botName = botIdentity.appName;
     logger.info({ botId: options.botId, openIdBotSelf: botIdentity.openId, appName: botIdentity.appName }, '✅ bot identity verified');
   } catch (error) {
     const details = extractErrorDetails(error);
@@ -723,7 +726,7 @@ export async function startTransport(
       // 解析 (含 merge_forward 子消息拉取) 也放进异步段, 不占 ack 窗口.
       setImmediate(() => {
         void (async () => {
-          const parsed = await readSender(raw, botOpenId, fetchSubMessages, userNames);
+          const parsed = await readSender(raw, botOpenId, fetchSubMessages, userNames, botName);
           if (!senders.allows(parsed.openId)) {
             logger.warn({ eventId, userOpenId: parsed.openId, chatId: parsed.chatId }, 'ignored message from a sender outside WB_ALLOWED_OPEN_IDS');
             if (parsed.openId && denials.shouldNotify(parsed.openId)) {
