@@ -1224,6 +1224,7 @@ export class EventHandler {
         runScheduledTask: (task) => this.runScheduledTaskNow(task, event.chatId),
         isOwner: this.owners.isOwner(event.userOpenId),
         ...configuredClaudeModel(),
+        ...(this.defaultCwd ? { defaultCwd: this.defaultCwd } : {}),
       });
       if (commandResult !== null) {
         await this.feishu.replyCard(event.messageId, renderCard({

@@ -19,6 +19,15 @@ export type ThreadBinding = {
   model?: string;
   /** /effort override (claude); absent = claude's default. */
   effort?: string;
+  /** The git worktree /worktree new made for this thread; absent = none. */
+  worktree?: ThreadWorktree;
+};
+
+export type ThreadWorktree = {
+  path: string;
+  branch: string;
+  /** The thread's cwd before /worktree new; /worktree remove goes back to it. */
+  originCwd: string;
 };
 
 export type SavedSession = {
@@ -112,6 +121,9 @@ type ThreadBindingRow = {
   model: string | null;
   effort: string | null;
   session_name: string | null;
+  worktree_path: string | null;
+  worktree_branch: string | null;
+  worktree_origin: string | null;
 };
 
 type InflightCardRow = Record<string, unknown>;
@@ -202,7 +214,8 @@ export class BindingStore {
 
   private findThreadBindingRow(botId: string, userOpenId: string, threadId: string): ThreadBindingRow | undefined {
     const stmt = this.db.prepare(
-      'SELECT user_open_id, thread_id, agent_id, cwd, consent_level, session_name, model, effort FROM thread_binding WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?',
+      `SELECT user_open_id, thread_id, agent_id, cwd, consent_level, session_name, model, effort, worktree_path, worktree_branch, worktree_origin
+       FROM thread_binding WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?`,
     );
     for (const candidate of this.listThreadIdCandidates(botId, userOpenId, threadId)) {
       const row = stmt.get(botId, userOpenId, candidate) as ThreadBindingRow | undefined;
@@ -310,6 +323,9 @@ export class BindingStore {
       ...(row.session_name ? { sessionName: row.session_name } : {}),
       ...(row.model ? { model: row.model } : {}),
       ...(row.effort ? { effort: row.effort } : {}),
+      ...(row.worktree_path && row.worktree_branch && row.worktree_origin
+        ? { worktree: { path: row.worktree_path, branch: row.worktree_branch, originCwd: row.worktree_origin } }
+        : {}),
     };
   }
 
@@ -350,6 +366,14 @@ export class BindingStore {
     const column = option === 'model' ? 'model' : 'effort';
     this.db.prepare(`UPDATE thread_binding SET ${column} = ? WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?`)
       .run(value, botId, userOpenId, storageThreadId);
+  }
+
+  /** Remembers the worktree /worktree new made for the thread; null forgets it. Does not touch cwd. */
+  setThreadWorktree(botId: string, userOpenId: string, threadId: string, worktree: ThreadWorktree | null): void {
+    const existing = this.getThreadBinding(botId, userOpenId, threadId);
+    if (!existing) this.setCurrentAgent(botId, userOpenId, threadId, 'claude-code');
+    this.db.prepare('UPDATE thread_binding SET worktree_path = ?, worktree_branch = ?, worktree_origin = ? WHERE bot_id = ? AND user_open_id = ? AND thread_id = ?')
+      .run(worktree?.path ?? null, worktree?.branch ?? null, worktree?.originCwd ?? null, botId, userOpenId, existing?.threadId ?? threadId);
   }
 
   setSessionName(botId: string, userOpenId: string, threadId: string, name: string | null): void {
