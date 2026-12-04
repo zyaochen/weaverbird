@@ -93,6 +93,9 @@ describe('guest runs', () => {
       await vi.waitFor(() => expect(t.requests).toHaveLength(2));
       expect(t.requests[0]!.consentLevel).toBe('plan-only');
       expect(t.requests[1]!.consentLevel).toBe('auto');
+      // Nobody can approve leaving plan mode for a guest, so the agent is told not to ask.
+      expect(t.requests[0]!.prompt).toMatch(/^\[只读访客\][^\n]*不要请求退出 plan 模式[\s\S]*clean up the repo$/);
+      expect(t.requests[1]!.prompt).toBe('clean up the repo');
       expect(t.cards.some((card) => card.includes('只读不改'))).toBe(true);
     } finally {
       t.handler.dispose();

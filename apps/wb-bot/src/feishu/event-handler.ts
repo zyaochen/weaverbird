@@ -69,7 +69,7 @@ import type { ApiMessageItem } from '@larksuiteoapi/node-sdk';
 import type { InboundResource } from './message-parser.js';
 import { MediaCache, type ResourceDownloadType } from './media-cache.js';
 import { cwdLockEnabled, cwdLockKey } from './cwd-lock.js';
-import { GUEST_REFUSAL, ownersFromEnv } from '../security/sender-allowlist.js';
+import { GUEST_REFUSAL, guestPrompt, ownersFromEnv } from '../security/sender-allowlist.js';
 import { buildAgentInput } from './inbound-context.js';
 import { AckReactions } from './reaction.js';
 import { mergeMessageEvents } from './pending-queue.js';
@@ -1988,7 +1988,7 @@ export class EventHandler {
     const homeGroupId = this.homeGroupIdFor(event);
     const continuationToken = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id) ?? undefined;
     const run = agent.run({
-      prompt: event.text,
+      prompt: this.agentPrompt(event.userOpenId, event.text),
       cwd,
       ...(event.images && event.images.length > 0 ? { images: event.images } : {}),
       ...(event.attachments && event.attachments.length > 0 ? { attachments: event.attachments } : {}),
@@ -2136,11 +2136,12 @@ export class EventHandler {
    */
   private agentInvocation(
     agent: AgentAdapter,
-    event: MessageEvent,
+    sourceEvent: MessageEvent,
     cwd: string,
     continuationToken: string | undefined,
     consentLevel: string | undefined,
   ): { command: string; args: string[]; env: FilteredEnv<'agent-cli'>; stdinInput?: string; codexModel?: string } {
+    const event = { ...sourceEvent, text: this.agentPrompt(sourceEvent.userOpenId, sourceEvent.text) };
     if (agent instanceof AcpAgent) {
       const bridge = nodeEntryCommand(agent.bridgeMainPath);
       return {
@@ -2214,6 +2215,11 @@ export class EventHandler {
       ...(stdinInput !== undefined ? { stdinInput } : {}),
       ...(codexModel ? { codexModel } : {}),
     };
+  }
+
+  /** What the agent is given: the message, with the read-only note in front for a guest. */
+  private agentPrompt(userOpenId: string, text: string): string {
+    return this.owners.isOwner(userOpenId) ? text : guestPrompt(text);
   }
 
   /** Message notices plus a reminder when /mode has switched this thread to plan. */
@@ -2996,7 +3002,7 @@ export class EventHandler {
     }
     this.headlessScopes.add(scopeKey);
     const run = agent.run({
-      prompt: input.prompt,
+      prompt: this.agentPrompt(input.userOpenId, input.prompt),
       cwd,
       continuationToken: this.store.getContinuation(this.botId, input.userOpenId, input.threadId, agent.id) ?? undefined,
       ...this.consentLevelOption(input.userOpenId, input.threadId, agent.id),
