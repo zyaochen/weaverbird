@@ -174,6 +174,9 @@ export function mapCodexStreamEvent(payload: unknown, req: RunRequest): AgentEve
   return [];
 }
 
+/** Config override that keeps codex in its read-only sandbox; for runs that must not write (plan-only). */
+export const CODEX_READ_ONLY_ARGS = ['-c', 'sandbox_mode="read-only"'] as const;
+
 export class CodexAgent extends CLISubprocessAgent {
   readonly id = 'codex';
   readonly displayName = 'Codex';
@@ -221,6 +224,7 @@ export class CodexAgent extends CLISubprocessAgent {
     // following `--json` flag terminates it instead of swallowing the trailing `-`.
     const images = req.images ?? [];
     if (images.length > 0) args.splice(req.continuationToken ? 2 : 1, 0, ...images.flatMap((path) => ['--image', path]));
+    if (req.consentLevel === 'plan-only') args.splice(req.continuationToken ? 2 : 1, 0, ...CODEX_READ_ONLY_ARGS);
     return {
       command: 'codex',
       args,

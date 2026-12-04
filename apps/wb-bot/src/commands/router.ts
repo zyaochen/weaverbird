@@ -1,3 +1,4 @@
+import { GUEST_REFUSAL } from '../security/sender-allowlist.js';
 import type { AgentCapabilities, AgentRegistry } from '../../../../packages/core/src/index.js';
 import type { MetricsSnapshot } from '../../../../packages/core/src/captain/queue-metrics/contracts.js';
 import { BindingStore, type ScheduledTask } from '../binding/store.js';
@@ -46,7 +47,18 @@ export type CommandContext = {
   /** Starts a scheduled task now (/cron run); returns the reply text. */
   runScheduledTask?: (task: ScheduledTask) => Promise<string>;
   now?: () => Date;
+  /** False for a guest (WB_OWNER_OPEN_IDS set and the sender not in it); unset means owner. */
+  isOwner?: boolean;
 };
+
+/**
+ * Commands a guest may not use: they show or stop other people's runs, change where or how the
+ * agent works, or run things unattended.
+ */
+const OWNER_ONLY_COMMANDS = new Set([
+  '/status', '/stop-all', '/logs', '/health', '/tasks', '/queue-metrics', '/wb', '/list-bots',
+  '/cwd', '/cwd-add', '/cwd-list', '/cwd-rm', '/mode', '/cron',
+]);
 
 function summarizeCapabilities(caps: AgentCapabilities): string {
   const parts: string[] = [caps.type, caps.context.costClass];
@@ -170,6 +182,7 @@ async function renderAgents(ctx: CommandContext): Promise<string> {
 export async function runCommand(input: string, ctx: CommandContext): Promise<string | null> {
   const trimmed = input.trimStart();
   if (!trimmed.startsWith('/')) return null;
+  if (ctx.isOwner === false && OWNER_ONLY_COMMANDS.has(trimmed.split(/\s+/)[0]!)) return GUEST_REFUSAL;
   // Before parseCommand: a prompt may contain an apostrophe, which it would read as a quote.
   const cron = trimmed.match(/^\/cron(?:\s+([\s\S]*))?$/);
   if (cron) return handleCron(cron[1] ?? '', ctx);

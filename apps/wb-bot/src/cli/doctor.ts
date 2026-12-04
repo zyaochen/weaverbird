@@ -9,7 +9,7 @@ import { loadBotEnvFromFile, type BotConfig } from '../config/bot-env.js';
 import { botEnvPath } from '../config/config-paths.js';
 import { createLarkBotIdentityFetcher, type BotIdentity } from '../feishu/bot-identity.js';
 import { CWD_DENYLIST, validateCwd } from '../security/cwd-guard.js';
-import { parseAllowedOpenIds } from '../security/sender-allowlist.js';
+import { ownersFromEnv, parseAllowedOpenIds } from '../security/sender-allowlist.js';
 import { FEISHU_SETUP_CHECKLIST } from './setup-checklist.js';
 import { nativeModuleHint } from './preflight.js';
 
@@ -123,6 +123,25 @@ function checkAllowlist(config: BotConfig): CheckResult {
   const name = '使用名单';
   try {
     const ids = parseAllowedOpenIds(config.extraEnv['WB_ALLOWED_OPEN_IDS']);
+    const owners = ownersFromEnv({ WB_OWNER_OPEN_IDS: config.extraEnv['WB_OWNER_OPEN_IDS'] });
+    if (owners.restricted) {
+      const ownerIds = ids.filter((id) => owners.isOwner(id));
+      const detail = ids.length > 0
+        ? `只响应 ${ids.length} 个人, 其中 ${ownerIds.length} 个是主人, 其余只读 (WB_OWNER_OPEN_IDS)`
+        : '任何人都能发消息, 主人以外只读 (WB_OWNER_OPEN_IDS)';
+      if (ids.length > 0 && ownerIds.length === 0) {
+        return { name, status: 'warn', detail, notes: ['WB_OWNER_OPEN_IDS 里的人都不在 WB_ALLOWED_OPEN_IDS 里, 机器人不会响应他们'] };
+      }
+      return { name, status: 'ok', detail };
+    }
+    if (ids.length > 1) {
+      return {
+        name,
+        status: 'warn',
+        detail: `只响应 ${ids.length} 个人, 但没设 WB_OWNER_OPEN_IDS: 每个人都能让 agent 以你的身份在这台电脑上执行命令`,
+        notes: ['把你自己的 open_id 填进 WB_OWNER_OPEN_IDS, 其他人就只能只读'],
+      };
+    }
     if (ids.length > 0) return { name, status: 'ok', detail: `只响应 ${ids.length} 个人 (WB_ALLOWED_OPEN_IDS)` };
     return {
       name,

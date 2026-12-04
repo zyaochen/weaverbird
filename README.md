@@ -199,6 +199,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 |---|---|---|
 | `LARK_APP_ID` / `LARK_APP_SECRET` | 无 | 飞书应用凭证，必填 |
 | `WB_ALLOWED_OPEN_IDS` | 无（不限制） | 允许使用机器人的人的 open_id，逗号分隔 |
+| `WB_OWNER_OPEN_IDS` | 无（能用的人都是主人） | 机器人主人的 open_id，逗号分隔；其他人是访客，agent 只读不改，见[限制](#限制) |
 | `WB_DEFAULT_CWD` | 启动 bot 的目录，须在 `/cwd` 允许范围内 | 会话没设 `/cwd` 时用的工作目录 |
 | `WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND` | `claude` / `codex` | 实际调用的命令，可以带参数，比如 `claude --model sonnet` |
 | `WB_ACP_AGENTS` | 无 | 要接入的 ACP agent，`id=命令 参数`，分号分隔；id 用小写字母、数字和 `-`，不能叫 `claude-code` / `codex` |
@@ -219,6 +220,7 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 ## 限制
 
 - **不设 `WB_ALLOWED_OPEN_IDS` 时，谁能发消息，谁就能用你的电脑。** 设了以后，名单外的人发消息、点按钮、在评论里 @ 机器人都不会被处理；没设时，只要能私聊机器人或在群里 @ 它，就能让 agent 在你的电脑上执行命令。另外也请把飞书应用的「可用范围」限制在你自己或可信的人。
+- **访客只读，但读得到 agent 读得到的东西。** 设了 `WB_OWNER_OPEN_IDS` 后，使用名单里不是主人的人是访客：他们发起的任务里，`claude` 和 ACP agent 按 plan 模式跑，`codex` 在它的只读沙箱里跑，`WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND` 里放宽权限的参数对访客不生效，卡片上会写「你不是这个机器人的主人, agent 只读不改」。`/cwd`、`/mode`、`/cron`、`/adopt`、`/status`、`/stop-all`、`/logs` 这类会碰到别人的对话或这台电脑设置的命令，访客发了只收到「这个命令只有机器人的主人能用」。只读拦的是写，不拦读：访客能问到工作目录里的代码，也可能让 agent 读出这台电脑上它读得到的其他文件。所以名单里只放可信的人。名单里不止一个人又没设 `WB_OWNER_OPEN_IDS` 时，启动日志和 `wb-bot doctor` 会提醒。
 - **agent 默认不逐步确认。** `WB_CLAUDE_CONSENT_LEVEL` 默认是 `auto`，`claude` 以 `bypassPermissions` 运行，读写文件、执行命令都不会停下来问。只有上面说的四类操作会弹审批卡，而且是按命令文本判断的：删除只认直接写出来的 `rm`，`find -delete` 或脚本里的删除拦不住。想让它只出方案不动手，设为 `plan-only`，或者只在某个对话里发 `/mode plan`。`codex` 通过 `codex exec` 调用，沙箱和审批按 `codex` 自己的配置。
 - **bot 里的 `claude` 用你自己的配置。** 它读你的 `~/.claude`：CLAUDE.md、rules、skills、hooks 和 `permissions` 里的规则都生效，审批卡用的 hook 通过 `--settings` 叠加在上面。不想让 bot 读这些，在配置文件里设 `CLAUDE_CONFIG_DIR` 指向另一个目录。
 - **ACP agent 的审批靠它自己来问。** bot 只有在 agent 发来权限请求时才能拦，所以每一轮开始时会把 agent 切到它的「先问再做」模式（模式 id 是 `default`、`ask` 或 `manual` 的那个），请求再交给审批卡同一套规则判断。没有这种模式、或者自己不发权限请求的 agent，审批卡拦不住它。bot 不向 ACP agent 提供文件读写、终端和 MCP 服务，agent 用自己的工具；图片附件只把本地路径写进消息。实测过 `claude-agent-acp`（续接、`/mode plan`、审批拒绝和放行）；Gemini CLI、OpenCode 只按协议对接，没有实机跑过。`codex-acp` 0.16 在我的电脑上读不了 `~/.codex` 的配置，没跑起来。卡片页脚的费用是 agent 自己报的（只显示美元），通过网关换了模型时可能不准。

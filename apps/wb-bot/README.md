@@ -33,6 +33,13 @@ npm run wb-bot:dev -- --bot mybot          # 用这份配置启动
 
 `WB_ALLOWED_OPEN_IDS` 填逗号分隔的 open_id。设了以后，名单外的人发消息、点卡片按钮、在云文档评论里 @bot 都不处理；发消息的人每 10 分钟最多收到一次提示，提示里带他自己的 open_id。不设时任何能给 bot 发消息的人都能让 agent 在这台电脑上执行命令，启动日志和 `doctor` 都会提醒。自己的 open_id 用 `/whoami` 查。
 
+`WB_OWNER_OPEN_IDS` 填主人的 open_id（逗号分隔，格式同上，填错启动即报错）。设了以后，bot 响应的人里不是主人的是访客：
+
+- 访客的 run 一律 `plan-only`：claude-code 和 ACP agent 走 plan 模式；codex 加 `-c sandbox_mode="read-only"`（新会话插在 `exec` 后，续接插在 `exec resume` 后）。`WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND` 里的 `--dangerously-skip-permissions`、`--dangerously-bypass-approvals-and-sandbox`、`--full-auto`、`--yolo`、`--permission-mode`、`--sandbox` / `-s` 对访客的 run 去掉。运行卡顶部提示「你不是这个机器人的主人, agent 只读不改」。
+- 访客发 `/status`、`/stop-all`、`/logs`、`/health`、`/tasks`、`/queue-metrics`、`/wb`、`/list-bots`、`/cwd`、`/cwd-add`、`/cwd-list`、`/cwd-rm`、`/mode`、`/cron`、`/adopt`（含卡片上的「接上」）只回「这个命令只有机器人的主人能用」。`/new`、`/switch`、`/use`、`/stop` 这类只动自己对话的命令照常。
+- 只读拦写不拦读：plan 模式和只读沙箱下 agent 仍能读它读得到的文件。
+- 不设时 bot 响应的人都是主人，行为和以前一样；`WB_ALLOWED_OPEN_IDS` 里不止一个人又没设它时，启动日志和 `doctor` 提醒。`doctor` 也会指出主人都不在使用名单里的情况。
+
 ### 装成后台服务
 
 ```bash
@@ -97,6 +104,7 @@ wb-bot service uninstall --bot mybot
 | `WB_DOC_COMMENTS` | 开 | `0` 不处理云文档评论事件 |
 | `WB_GROUP_REPLY_IN_THREAD` | 开 | `0` 普通群消息改为引用回复，只有话题里的消息和话题群消息回进话题 |
 | `WB_CWD_LOCK` | 开 | `off` 时不同对话的任务可以同时在一个仓库里跑 |
+| `WB_OWNER_OPEN_IDS` | 无（都是主人） | 主人的 open_id；其他人是访客，只读，见「限制谁能用」 |
 | `WB_QUIET_NOTICE_MS` | `300000` | 多久没有新输出时在运行卡上提示；话题里的提醒在它的 3 倍时 |
 | `WB_AGENT_ICON_DIR` | `<配置目录>/icons` | 自定义卡片标题图标的目录，见下 |
 

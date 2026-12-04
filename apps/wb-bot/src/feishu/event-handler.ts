@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { AgentAdapter, AgentEvent, AgentRegistry, AgentRun, ConsentLevel } from '../../../../packages/core/src/index.js';
-import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS } from '../../../../packages/core/src/index.js';
+import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS, CODEX_READ_ONLY_ARGS } from '../../../../packages/core/src/index.js';
 import { nodeEntryCommand } from '../../../../packages/core/src/agent/acp-bridge-main.js';
 import { CLAUDE_PARTIAL_MESSAGES_FLAG } from '../../../../packages/core/src/agent/claude-code.js';
 import {
@@ -69,6 +69,7 @@ import type { ApiMessageItem } from '@larksuiteoapi/node-sdk';
 import type { InboundResource } from './message-parser.js';
 import { MediaCache, type ResourceDownloadType } from './media-cache.js';
 import { cwdLockEnabled, cwdLockKey } from './cwd-lock.js';
+import { GUEST_REFUSAL, ownersFromEnv } from '../security/sender-allowlist.js';
 import { buildAgentInput } from './inbound-context.js';
 import { AckReactions } from './reaction.js';
 import { mergeMessageEvents } from './pending-queue.js';
@@ -256,10 +257,36 @@ export function buildAgentArgs(
     // `--image <FILE>...` 是变长参数, 必须紧跟子命令、后面接 `--json` 之类的 flag 截断,
     // 否则会吞掉末尾的 `-`. 图片路径同时已写进 prompt 正文.
     if (images.length > 0) args.splice(continuationToken ? 2 : 1, 0, ...images.flatMap((path) => ['--image', path]));
+    if (consentLevel === 'plan-only') args.splice(continuationToken ? 2 : 1, 0, ...CODEX_READ_ONLY_ARGS);
     return args;
   }
   // unknown agent: fallback to legacy form so 测试/未来 agents 不会无 args 卡住
   return ['--quiet', '-p', prompt];
+}
+
+const LOOSENING_FLAGS = new Set([
+  '--dangerously-skip-permissions', '--allow-dangerously-skip-permissions',
+  '--dangerously-bypass-approvals-and-sandbox', '--full-auto', '--yolo',
+]);
+const LOOSENING_FLAGS_WITH_VALUE = new Set(['--permission-mode', '--sandbox', '-s']);
+
+/**
+ * Drops what in WB_CLAUDE_COMMAND / WB_CODEX_COMMAND would undo a read-only run: permission
+ * bypasses, and permission mode or sandbox choices (the run sets its own).
+ */
+export function withoutLooseningFlags(args: readonly string[]): string[] {
+  const kept: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (LOOSENING_FLAGS.has(arg)) continue;
+    const name = arg.split('=')[0]!;
+    if (LOOSENING_FLAGS_WITH_VALUE.has(name)) {
+      if (!arg.includes('=')) i++;
+      continue;
+    }
+    kept.push(arg);
+  }
+  return kept;
 }
 
 function injectCodexExecArgs(args: string[], extraArgs: string[]): string[] {
@@ -644,6 +671,7 @@ export class EventHandler {
   /** Where each going run may write; a run of another conversation that would write there waits. */
   private readonly runLocks = new Map<string, RunLock>();
   private readonly cwdLock = cwdLockEnabled();
+  private readonly owners = ownersFromEnv();
 
   constructor(
     private readonly registry: AgentRegistry,
@@ -1137,6 +1165,7 @@ export class EventHandler {
         ...(event.chatId ? { chatId: event.chatId } : {}),
         ...(event.chatType ? { chatType: event.chatType } : {}),
         runScheduledTask: (task) => this.runScheduledTaskNow(task, event.chatId),
+        isOwner: this.owners.isOwner(event.userOpenId),
       });
       if (commandResult !== null) {
         await this.feishu.replyCard(event.messageId, renderCard({
@@ -2132,7 +2161,8 @@ export class EventHandler {
     const codexPrependWithoutModel = agent.id === 'codex' && codexModel
       ? stripModelArgs(codexPrepend)
       : codexPrepend;
-    const effectivePrepend = agent.id === 'codex' ? codexPrependWithoutModel : prependArgs;
+    const chosenPrepend = agent.id === 'codex' ? codexPrependWithoutModel : prependArgs;
+    const effectivePrepend = consentLevel === 'plan-only' ? withoutLooseningFlags(chosenPrepend) : chosenPrepend;
 
     const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel, event.images);
     const codexApprovalArgs = agent.id === 'codex' && this.approvalHookFiles
@@ -2165,7 +2195,8 @@ export class EventHandler {
   private runNotices(event: MessageEvent, agentId: string): { notices?: string[] } {
     const notices = [...(event.notices ?? [])];
     const level = this.consentLevelFor(event.userOpenId, event.threadId, agentId);
-    if (level === 'plan-only' && this.claudeConsentLevel !== 'plan-only') notices.push('这个对话是 plan 模式, 只出方案不动手; /mode default 恢复');
+    if (!this.owners.isOwner(event.userOpenId)) notices.push('你不是这个机器人的主人, agent 只读不改');
+    else if (level === 'plan-only' && this.claudeConsentLevel !== 'plan-only') notices.push('这个对话是 plan 模式, 只出方案不动手; /mode default 恢复');
     return notices.length > 0 ? { notices } : {};
   }
 
@@ -2174,6 +2205,8 @@ export class EventHandler {
    * Claude Code and ACP agents; codex ignores it.
    */
   private consentLevelFor(userOpenId: string, threadId: string, agentId: string): string | undefined {
+    // A guest's runs only read, whatever the agent: claude and ACP agents in plan mode, codex in its read-only sandbox.
+    if (!this.owners.isOwner(userOpenId)) return 'plan-only';
     if (agentId !== 'claude-code' && !(this.registry.lookup(agentId) instanceof AcpAgent)) return undefined;
     const override = this.store.getThreadBinding(this.botId, userOpenId, threadId)?.consentLevel;
     return resolveConsentLevel(this.claudeConsentLevel, override);
@@ -2975,6 +3008,11 @@ export class EventHandler {
   }
 
   private async handleAdopt(event: MessageEvent, key: string | undefined): Promise<void> {
+    // The sessions listed are the owner's own, on this computer.
+    if (!this.owners.isOwner(event.userOpenId)) {
+      await this.replySystemCard(event.messageId, GUEST_REFUSAL);
+      return;
+    }
     if (!this.registry.lookup('claude-code')) {
       await this.replySystemCard(event.messageId, '/adopt 只接 Claude Code 的会话, 这个机器人没有启用 claude-code');
       return;
@@ -3000,6 +3038,7 @@ export class EventHandler {
     const origin = this.adoptCards.get(event.messageId);
     if (!origin || !event.requestId) return { toast: { type: 'info', content: '这张卡已经过期, 重新发 /adopt' } };
     if (origin.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发 /adopt 的人能接' } };
+    if (!this.owners.isOwner(event.userOpenId)) return { toast: { type: 'error', content: GUEST_REFUSAL } };
     if (this.activeSessionsForThread(origin.userOpenId, origin.threadId).length > 0) return { toast: { type: 'info', content: ADOPT_BUSY } };
     const text = adoptLocalSession(this.adoptScope(origin.userOpenId, origin.threadId), origin.cwd, event.requestId);
     this.adoptCards.delete(event.messageId);
