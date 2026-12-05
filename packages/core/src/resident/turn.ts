@@ -17,6 +17,8 @@ const SUBMIT_TIMEOUT_MS = 20_000;
 const IDLE_SETTLE_MS = 3000;
 /** How long to wait for claude's input box to take a paste. */
 const PASTE_READY_MS = 5000;
+/** After turn_duration, read on this long for the turn's last records (claude may write them after it). */
+const END_GRACE_MS = 1000;
 /** Ctrl+C clears the input box once; a second one soon after would quit claude. */
 const CLEAR_WAIT_MS = 400;
 
@@ -96,12 +98,16 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
     }
     await clock.sleep(POLL_MS);
   }
+  // claude busy with something of its own (a /compact, a background task's report): the prompt
+  // queues behind it, and that turn's end is not ours.
+  if (readState(pid)?.status === 'busy') tracker.expect(options.prompt);
   await tmux.paste(target, options.prompt);
   await clock.sleep(pasteSettleMs(options.prompt));
   await tmux.sendKeys(target, 'Enter');
   let lastEnter = clock.now();
   let enters = 0;
   let idleSince: number | null = null;
+  let endedAt: number | null = null;
   let escSent = false;
 
   while (true) {
@@ -124,6 +130,10 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
       }
     }
 
+    if (tracker.ended && !tracker.outcome) {
+      endedAt ??= clock.now();
+      if (clock.now() - endedAt >= END_GRACE_MS) tracker.finish();
+    }
     if (tracker.outcome) {
       const usage = tracker.usageEvent();
       if (usage) emit(usage);

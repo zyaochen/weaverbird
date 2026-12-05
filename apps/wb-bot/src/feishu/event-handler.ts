@@ -69,6 +69,8 @@ import { dropSendRequests, sendRequestProblem, SEND_MAX_PER_RUN, takeSendRequest
 import { CRON_REQUESTS_PER_RUN, dropCronRequests, takeCronRequests, type CronRequest } from '../agent-cron/requests.js';
 import { addedLine, createTask, describeTask, removeTask, scheduleLabel } from '../commands/cron.js';
 import { isMissingClaudeSession, restoreLegacyClaudeSession } from './claude-session-files.js';
+import { residentTurnArgs, residentTurnMainPath } from '../../../../packages/core/src/resident/resident-turn-main.js';
+import { claudeBackendSetting, residentIdleMinutes, residentMax, resolveTmux, ResidentClaudes } from '../resident/manager.js';
 import { ADOPT_SESSION_ACTION, adoptListing, adoptLocalSession, renderAdoptCard } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
@@ -225,6 +227,44 @@ export function stripModelArgs(args: readonly string[]): string[] {
 }
 
 /**
+ * The claude flags that set how a session runs, the same for `claude -p` and a claude kept
+ * running in tmux: model, effort, permission mode and the appended system prompt.
+ */
+export function claudeLaunchArgs(
+  consentLevel?: string,
+  model?: string,
+  extras: { effort?: string; systemNote?: string } = {},
+): string[] {
+  const args: string[] = [];
+  // A /model override comes after any --model in WB_CLAUDE_COMMAND, and the last one wins.
+  const claudeModel = model ?? process.env['ANTHROPIC_MODEL'];
+  if (claudeModel) args.push('--model', claudeModel);
+  if (extras.effort) args.push('--effort', extras.effort);
+  args.push(
+    '--permission-mode',
+    consentLevel === 'auto'
+      ? 'bypassPermissions'
+      : consentLevel === 'relaxed'
+        ? 'acceptEdits'
+        : consentLevel === 'plan-only'
+          ? 'plan'
+          : 'default',
+  );
+  if (consentLevel !== 'plan-only') {
+    args.push('--dangerously-skip-permissions');
+  }
+  // Append optional system prompt from env (e.g. fail-fast guidance for
+  // internal-auth tools 这类). 不动 contract (RunRequest/ConsentLevel), pure
+  // claude CLI passthrough. 多行 prompt 用 dotenv multi-line 语法或 \\n escape.
+  const appendSysPrompt = [process.env['WB_CLAUDE_APPEND_SYSTEM_PROMPT'], extras.systemNote]
+    .filter((part): part is string => Boolean(part?.trim())).join('\n\n');
+  if (appendSysPrompt) {
+    args.push('--append-system-prompt', appendSysPrompt);
+  }
+  return args;
+}
+
+/**
  * 构造传给 claude-code / codex CLI 的 argv.
  *
  * **wb-bot invariant**: wb-bot 永远 backend 进程, 通过 `spawn` + `stdio: ['ignore', file, file]`
@@ -267,32 +307,7 @@ export function buildAgentArgs(
       args.push('--fork-session');
       if (extras.fork !== 'tip') args.push('--resume-session-at', extras.fork);
     }
-    // A /model override comes after any --model in WB_CLAUDE_COMMAND, and the last one wins.
-    const claudeModel = model ?? process.env['ANTHROPIC_MODEL'];
-    if (claudeModel) args.push('--model', claudeModel);
-    if (extras.effort) args.push('--effort', extras.effort);
-    args.push(
-      '--permission-mode',
-      consentLevel === 'auto'
-        ? 'bypassPermissions'
-        : consentLevel === 'relaxed'
-          ? 'acceptEdits'
-          : consentLevel === 'plan-only'
-            ? 'plan'
-            : 'default',
-    );
-    if (consentLevel !== 'plan-only') {
-      args.push('--dangerously-skip-permissions');
-    }
-    // Append optional system prompt from env (e.g. fail-fast guidance for
-    // internal-auth tools 这类). 不动 contract (RunRequest/ConsentLevel), pure
-    // claude CLI passthrough. 多行 prompt 用 dotenv multi-line 语法或 \\n escape.
-    const appendSysPrompt = [process.env['WB_CLAUDE_APPEND_SYSTEM_PROMPT'], extras.systemNote]
-      .filter((part): part is string => Boolean(part?.trim())).join('\n\n');
-    if (appendSysPrompt) {
-      args.push('--append-system-prompt', appendSysPrompt);
-    }
-    args.push(prompt);
+    args.push(...claudeLaunchArgs(consentLevel, model, extras), prompt);
     return args;
   }
   // codex: mirror core CodexAgent.buildProcessSpec (packages/core/src/agent/codex.ts:186-196).
@@ -749,6 +764,9 @@ export class EventHandler {
   private readonly adoptCards = new Map<string, { userOpenId: string; threadId: string; cwd: string }>();
   private readonly headlessScopes = new Set<string>();
   private staleRunSweepTimer: ReturnType<typeof setInterval> | null = null;
+  /** Claudes kept running in tmux (WB_CLAUDE_BACKEND, default); absent when claude runs as `claude -p`. */
+  private readonly residentClaudes?: ResidentClaudes;
+  private residentReapTimer: ReturnType<typeof setInterval> | null = null;
   private staleRunSweepInFlight = false;
   /** Posting a card can take longer than the sweep interval; without this the next sweep posts it again. */
   private requestSweepInFlight = false;
@@ -810,7 +828,32 @@ export class EventHandler {
         void this.sweepStaleRuns();
       }, this.staleRunSweepMs);
       this.staleRunSweepTimer.unref?.();
+      this.residentClaudes = this.startResidentClaudes();
     }
+  }
+
+  /** Resident claudes unless WB_CLAUDE_BACKEND=print or tmux is missing; then each message runs `claude -p`. */
+  private startResidentClaudes(): ResidentClaudes | undefined {
+    if (claudeBackendSetting() !== 'resident') return undefined;
+    const tmuxBin = resolveTmux();
+    if (!tmuxBin) {
+      logger.warn('tmux not found: claude runs as `claude -p` per message (install tmux to keep it running)');
+      return undefined;
+    }
+    const resident = new ResidentClaudes(this.alertDataDir, this.botId, tmuxBin);
+    resident.reconcile()
+      .then((orphans) => { if (orphans.length > 0) logger.info({ orphans }, 'stopped resident claudes no record knows about'); })
+      .catch((error: unknown) => logger.warn({ error }, 'resident claude reconcile failed'));
+    const idleMs = residentIdleMinutes() * 60_000;
+    this.residentReapTimer = setInterval(() => {
+      const activeRunIds = new Set([...this.activeSessions.values()].flatMap((session) => (session.runId ? [session.runId] : [])));
+      resident.reap(idleMs, activeRunIds)
+        .then((stopped) => { if (stopped.length > 0) logger.info({ stopped }, 'stopped idle resident claudes'); })
+        .catch((error: unknown) => logger.warn({ error }, 'resident claude reap failed'));
+    }, 60_000);
+    this.residentReapTimer.unref?.();
+    logger.info({ socket: resident.paths.socket, tmux: tmuxBin }, 'claude conversations stay running in tmux');
+    return resident;
   }
 
   private get botId(): string {
@@ -885,6 +928,10 @@ export class EventHandler {
     if (this.staleRunSweepTimer) {
       clearInterval(this.staleRunSweepTimer);
       this.staleRunSweepTimer = null;
+    }
+    if (this.residentReapTimer) {
+      clearInterval(this.residentReapTimer);
+      this.residentReapTimer = null;
     }
     for (const timer of this.idleCompactTimers.values()) clearTimeout(timer);
     this.idleCompactTimers.clear();
@@ -1468,6 +1515,7 @@ export class EventHandler {
       // 起跑中 (卡片还在创建、session 还没注册) 和等待接续排队消息的 scope 同样算忙, 否则会并发起两轮.
       if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey) || this.followUps.has(scopeKey)
         || this.cwdHolder(scopeKey, this.runLock(event.userOpenId, event.threadId, agent.id, cwd))) {
+        if (await this.typeIntoRunningClaude(scopeKey, agent.id, { ...event, ...inputExtras, text: promptText })) return;
         await this.enqueueFollowUp(scopeKey, {
           event: { ...event, ...inputExtras, text: promptText },
           agent,
@@ -1604,6 +1652,30 @@ export class EventHandler {
       // 排队消息的下一轮可能已经在本调用返回前起跑, 只清自己设的标记.
       if (this.startingScopes.get(scopeKey) === startToken) this.startingScopes.delete(scopeKey);
     }
+  }
+
+  /**
+   * A message for a conversation whose claude (kept running in tmux) is in the middle of a turn:
+   * typed straight into it, so claude reads it after its current step and the running card shows
+   * the answer. False when it has to queue instead (not a resident turn, others already queued).
+   */
+  private async typeIntoRunningClaude(scopeKey: string, agentId: string, event: MessageEvent): Promise<boolean> {
+    if (!this.residentClaudes || agentId !== 'claude-code' || this.heldForRestart) return false;
+    const session = this.activeSessions.get(scopeKey);
+    if (!session || this.followUps.has(scopeKey) || this.sideQuestions.has(session.sourceMessageId)) return false;
+    const key = this.residentClaudes.keyFor(event.userOpenId, event.threadId, this.botId);
+    if (!this.residentClaudes.turnRunning(key)) return false;
+    try {
+      await this.residentClaudes.typeAhead(key, this.agentPrompt(event.userOpenId, event.text));
+    } catch (error) {
+      logger.warn({ scopeKey, error }, 'typing into the running claude failed; queueing the message');
+      return false;
+    }
+    this.ackReactions.add(event.messageId);
+    await this.replySystemCard(event.messageId, '✉️ 已送进正在跑的会话: claude 做完手上这一步就会看到, 回复接在上面那张卡里').catch((error: unknown) => {
+      logger.warn({ messageId: event.messageId, error }, 'type-ahead notice failed');
+    });
+    return true;
   }
 
   /** 注册运行中的 session, 并接上起跑窗口里已经排进来的消息 (排队数 + 排队提示卡). */
@@ -1884,7 +1956,7 @@ export class EventHandler {
     }
     const consentLevel = this.sideQuestions.has(event.messageId) ? 'plan-only' : this.consentLevelFor(event.userOpenId, event.threadId, agent.id);
 
-    const invocation = this.agentInvocation(agent, event, cwd, continuationToken, consentLevel);
+    const invocation = this.agentInvocation(agent, event, cwd, continuationToken, consentLevel, { runId, replyMessageId });
     let agentEnv = invocation.env;
     const { command: agentCommand, args: agentArgs, stdinInput, codexModel } = invocation;
 
@@ -2311,6 +2383,7 @@ export class EventHandler {
     cwd: string,
     continuationToken: string | undefined,
     consentLevel: string | undefined,
+    run?: { runId: string; replyMessageId: string },
   ): { command: string; args: string[]; env: FilteredEnv<'agent-cli'>; stdinInput?: string; codexModel?: string } {
     const sideQuestion = this.sideQuestions.has(sourceEvent.messageId);
     const text = sideQuestion ? sideQuestionPrompt(sourceEvent.text) : sourceEvent.text;
@@ -2370,6 +2443,36 @@ export class EventHandler {
     const effectivePrepend = consentLevel === 'plan-only' ? withoutLooseningFlags(chosenPrepend) : chosenPrepend;
 
     const fork = agent.id === 'claude-code' ? (sideQuestion ? 'tip' : threadOptions?.forkAt) : undefined;
+    // A /btw answer forks the session for one question; it stays a `claude -p` run.
+    if (agent.id === 'claude-code' && this.residentClaudes && run && !sideQuestion) {
+      const claudeSettingsArgs = this.approvalHookFiles ? claudeApprovalArgs(this.approvalHookFiles) : [];
+      const launch = claudeLaunchArgs(consentLevel, claudeModel, {
+        ...(claudeEffort ? { effort: claudeEffort } : {}),
+        ...(this.owners.isOwner(event.userOpenId) ? { systemNote: agentSendNote() } : {}),
+      });
+      const paths = this.residentClaudes.paths;
+      const bridge = nodeEntryCommand(residentTurnMainPath());
+      agentEnv['WB_TMUX_BIN'] = paths.tmuxBin;
+      return {
+        command: bridge.command,
+        args: [...bridge.args, ...residentTurnArgs({
+          dir: paths.dir,
+          key: this.residentClaudes.keyFor(event.userOpenId, event.threadId, this.botId),
+          socket: paths.socket,
+          tmuxConfig: paths.tmuxConfig,
+          runId: run.runId,
+          replyId: run.replyMessageId,
+          sourceId: sourceEvent.messageId,
+          ...(continuationToken ? { token: continuationToken } : {}),
+          ...(fork ? { fork } : {}),
+          max: residentMax(),
+          ...(agentEnv['ANTHROPIC_MODEL'] ? { model: agentEnv['ANTHROPIC_MODEL'] } : {}),
+          command: [claudeHead!, ...effectivePrepend, ...claudeSettingsArgs, ...launch],
+        })],
+        env: agentEnv,
+        stdinInput: `${event.text}\n`,
+      };
+    }
     const builtArgs = this.buildAgentArgs(agent.id, event.text, cwd, continuationToken, consentLevel, codexModel ?? claudeModel, event.images, {
       ...(claudeEffort ? { effort: claudeEffort } : {}),
       ...(fork ? { fork } : {}),
@@ -3533,6 +3636,13 @@ export class EventHandler {
     if (this.activeSessionsForThread(userOpenId, threadId).length > 0) return;
     if ([...this.followUps.keys()].some((key) => key.startsWith(`${userOpenId}:${threadId}:`))) return;
     if (!this.store.getContinuation(this.botId, userOpenId, threadId, 'claude-code')) return;
+    // A claude kept running has the session open: compact it there, not in a second claude.
+    const residentKey = this.residentClaudes?.keyFor(userOpenId, threadId, this.botId);
+    if (residentKey && this.residentClaudes?.record(residentKey)) {
+      const typed = await this.residentClaudes.typeWhenIdle(residentKey, '/compact');
+      logger.info({ userOpenId, threadId, typed }, typed ? 'compacting an idle resident claude' : 'resident claude busy; idle compact skipped');
+      return;
+    }
     const result = await this.runHeadless({ userOpenId, threadId, prompt: '/compact' });
     if (result.error) logger.warn({ userOpenId, threadId, error: result.error }, 'idle compact did not finish');
     else logger.info({ userOpenId, threadId }, 'compacted an idle claude session');

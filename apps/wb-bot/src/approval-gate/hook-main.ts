@@ -7,6 +7,7 @@ import { writeApprovalAudit } from './audit.js';
 import { loadApprovalCodeOwnerConfig, resolveConfiguredCodeOwners } from '../config/approval-code-owners.js';
 import { isEntryModule } from '../../../../packages/core/src/util/entry-module.js';
 import { ASK_TOOL_NAME, answerAskUserQuestion } from '../agent-ask/hook.js';
+import { withResidentTurn } from '../../../../packages/core/src/resident/registry.js';
 
 type HookPayload = {
   cwd?: string;
@@ -174,5 +175,6 @@ export function runApprovalHook(
 }
 
 if (isEntryModule(import.meta.url)) {
-  runApprovalHook();
+  // Inside a claude kept running across turns, act for the turn running now.
+  runApprovalHook(withResidentTurn(process.env));
 }
