@@ -71,6 +71,7 @@ import { addedLine, createTask, describeTask, removeTask, scheduleLabel } from '
 import { isMissingClaudeSession, restoreLegacyClaudeSession } from './claude-session-files.js';
 import { residentTurnArgs, residentTurnMainPath } from '../../../../packages/core/src/resident/resident-turn-main.js';
 import { claudeBackendSetting, residentIdleMinutes, residentMax, resolveTmux, ResidentClaudes } from '../resident/manager.js';
+import { loadTerminalSecret, TerminalServer, terminalSecretPath, terminalSettings } from '../terminal/server.js';
 import { ADOPT_SESSION_ACTION, adoptListing, adoptLocalSession, renderAdoptCard } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
@@ -770,6 +771,8 @@ export class EventHandler {
   /** Claudes kept running in tmux (WB_CLAUDE_BACKEND, default); absent when claude runs as `claude -p`. */
   private readonly residentClaudes?: ResidentClaudes;
   private residentReapTimer: ReturnType<typeof setInterval> | null = null;
+  /** Read-only web view of the resident claudes (WB_TERMINAL_*). */
+  private terminal: TerminalServer | null = null;
   private staleRunSweepInFlight = false;
   /** Posting a card can take longer than the sweep interval; without this the next sweep posts it again. */
   private requestSweepInFlight = false;
@@ -856,6 +859,11 @@ export class EventHandler {
     }, 60_000);
     this.residentReapTimer.unref?.();
     logger.info({ socket: resident.paths.socket, tmux: tmuxBin }, 'claude conversations stay running in tmux');
+    const settings = terminalSettings();
+    if (settings.enabled) {
+      this.terminal = new TerminalServer(settings, loadTerminalSecret(terminalSecretPath(this.alertDataDir)), (key) => resident.screen(key), logger);
+      void this.terminal.start();
+    }
     return resident;
   }
 
@@ -936,6 +944,8 @@ export class EventHandler {
       clearInterval(this.residentReapTimer);
       this.residentReapTimer = null;
     }
+    void this.terminal?.stop();
+    this.terminal = null;
     for (const timer of this.idleCompactTimers.values()) clearTimeout(timer);
     this.idleCompactTimers.clear();
   }
@@ -2072,6 +2082,7 @@ export class EventHandler {
       adminCancelEnabled: captainEnabled,
       hasContext: continuationToken !== undefined,
       ...this.runNotices(event, agent.id),
+      ...this.terminalLink(event, agent.id),
     };
     const eventsReader = new EventsFileReader(join(runDir, 'events.ndjson'), 0, runnerEventMapper(agent.id, { cwd, model: codexModel }));
     const activeSession: ActiveSession = {
@@ -2552,6 +2563,15 @@ export class EventHandler {
       stdinInput: `${event.text}\n`,
       ...(model ? { codexModel: model } : {}),
     };
+  }
+
+  /** The run card's link to the claude it types into, for the owner's runs on a resident claude. */
+  private terminalLink(event: MessageEvent, agentId: string): { terminalUrl?: string } {
+    if (!this.terminal || !this.residentClaudes || !this.owners.isOwner(event.userOpenId)) return {};
+    // Same test as agentInvocation: a /btw answer is a `claude -p` run.
+    if (agentId !== 'claude-code' || this.sideQuestions.has(event.messageId)) return {};
+    const url = this.terminal.link(this.residentClaudes.keyFor(event.userOpenId, event.threadId, this.botId));
+    return url ? { terminalUrl: url } : {};
   }
 
   /** What the agent is given: the message, with the read-only note in front for a guest. */

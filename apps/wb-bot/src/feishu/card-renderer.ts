@@ -222,6 +222,10 @@ export function callbackButton(
   return { tag: 'button', text: { tag: 'plain_text', content: label }, type, behaviors: [{ type: 'callback', value }] };
 }
 
+export function linkButton(label: string, url: string): Record<string, unknown> {
+  return { tag: 'button', text: { tag: 'plain_text', content: label }, type: 'default', behaviors: [{ type: 'open_url', default_url: url }] };
+}
+
 /** 结束卡的后续操作; 回调里校验发起人, 见 EventHandler.handleRunFollowUpAction. */
 export const RUN_FOLLOW_UP_ACTIONS = { retry: 'run_retry', continue: 'run_continue', reset: 'run_reset' } as const;
 export const SEND_ARTIFACT_ACTION = 'send_artifact';
@@ -286,6 +290,7 @@ function buildActionElements(state: StreamState): Array<Record<string, unknown>>
   if (state.adminCancelEnabled && state.sessionShortId) {
     buttons.push(callbackButton('叫停', { action: 'admin_cancel', shortId: state.sessionShortId }));
   }
+  if (state.terminalUrl) buttons.push(linkButton('看终端', state.terminalUrl));
 
   return [buttonRow(buttons)];
 }
