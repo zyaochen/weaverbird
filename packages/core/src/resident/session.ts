@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { findClaudeUnder, transcriptPath, type ClaudeProcessState } from './claude-files.js';
 import {
   listResidentRecords,
@@ -10,7 +11,7 @@ import {
   writeResidentRecord,
   type ResidentRecord,
 } from './registry.js';
-import type { Tmux } from './tmux.js';
+import { shellQuote, type Tmux } from './tmux.js';
 
 /** The pane of a session, matched exactly (no prefix matching of session names). */
 export function paneTarget(name: string): string {
@@ -89,6 +90,21 @@ function sessionArgs(options: Pick<EnsureOptions, 'token' | 'fork'>): { args: st
   return { args, newId: null };
 }
 
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Writes the script a new pane runs: it deletes itself, exports the env and execs claude. tmux
+ * takes at most about 16 KB per command, which a full env and claude's arguments (a system
+ * prompt among them) can pass; the script keeps both out of the tmux command. Mode 600: the env
+ * holds credentials.
+ */
+export function writeLaunchScript(path: string, command: readonly string[], env: Record<string, string>): string {
+  mkdirSync(dirname(path), { recursive: true });
+  const exports = Object.entries(env).filter(([key]) => ENV_NAME.test(key)).map(([key, value]) => `export ${key}=${shellQuote(value)}`);
+  writeFileSync(path, ['rm -f "$0"', ...exports, `exec ${command.map(shellQuote).join(' ')}`, ''].join('\n'), { mode: 0o600 });
+  return path;
+}
+
 /** Stops the least recently used claudes with no turn running until there is room for one more. */
 async function makeRoom(options: EnsureOptions): Promise<void> {
   const max = options.max ?? 0;
@@ -138,7 +154,8 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
   await makeRoom(options);
 
   const { args } = sessionArgs(options);
-  await tmux.newSession({ name, cwd: options.cwd, command: [...options.command, ...args], env: options.env });
+  const script = writeLaunchScript(join(dir, `${key}.launch.sh`), [...options.command, ...args], options.env);
+  await tmux.newSession({ name, cwd: options.cwd, command: ['/bin/sh', script] });
   const startedAt = clock.now();
   const timeout = options.startupTimeoutMs ?? 60_000;
   let answered = null as { dialog: StartupDialog; at: number } | null;
