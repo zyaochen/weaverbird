@@ -16,7 +16,8 @@ function isHookTableHeader(trimmed: string): boolean {
   return /^\[\[?hooks(?:\.|\])/.test(trimmed);
 }
 
-function buildNodeInvocation(scriptPath: string): string {
+/** A shell command line that runs a script of this package with the node running now (.ts through tsx). */
+export function buildNodeInvocation(scriptPath: string): string {
   const absScriptPath = resolve(scriptPath);
   if (absScriptPath.endsWith('.js')) {
     return `${JSON.stringify(process.execPath)} ${JSON.stringify(absScriptPath)}`;

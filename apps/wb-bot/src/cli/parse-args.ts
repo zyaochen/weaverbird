@@ -1,4 +1,4 @@
-export type CliCommand = 'init' | 'doctor' | 'service' | 'send' | 'upgrade' | 'cron';
+export type CliCommand = 'init' | 'doctor' | 'service' | 'send' | 'upgrade' | 'cron' | 'hooks';
 export type ServiceAction = 'install' | 'uninstall' | 'status' | 'restart';
 
 export type CliArgs = {
@@ -22,9 +22,11 @@ export type CliArgs = {
   sendArgs?: string[];
   /** cron: everything after `cron`, as given. */
   cronArgs?: string[];
+  /** hooks: everything after `hooks`, as given. */
+  hookArgs?: string[];
 };
 
-const COMMANDS: readonly string[] = ['init', 'doctor', 'service', 'send', 'upgrade', 'cron'];
+const COMMANDS: readonly string[] = ['init', 'doctor', 'service', 'send', 'upgrade', 'cron', 'hooks'];
 const SERVICE_ACTIONS: readonly string[] = ['install', 'uninstall', 'status', 'restart'];
 
 export const USAGE = [
@@ -41,6 +43,7 @@ export const USAGE = [
   '                                          --check 只看有没有新版本, --yes 不再确认, --bot 只重启这个 bot 的服务',
   '  wb-bot send [文字] [--file <路径>]...     任务进行中往发起它的飞书对话发一条消息、图片或文件 (agent 在任务里用)',
   '  wb-bot cron add|once|list|remove ...    任务进行中给发起它的飞书对话加、看、删定时任务 (agent 在任务里用)',
+  '  wb-bot hooks install|uninstall|status   往 ~/.claude/settings.json 加 / 删 hook, 让 /adopt 接管的 claude 也能弹权限卡和提问卡',
 ].join('\n');
 
 export function parseArgs(argv: string[]): CliArgs {
@@ -49,6 +52,7 @@ export function parseArgs(argv: string[]): CliArgs {
   // The message may itself contain --help or --bot; it is not ours to parse.
   if (out.command === 'send') return { command: 'send', sendArgs: argv.slice(1) };
   if (out.command === 'cron') return { command: 'cron', cronArgs: argv.slice(1) };
+  if (out.command === 'hooks') return { command: 'hooks', hookArgs: argv.slice(1) };
   let start = out.command ? 1 : 0;
   if (out.command === 'service') {
     const action = argv[1];

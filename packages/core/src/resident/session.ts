@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { findClaudeUnder, transcriptPath, type ClaudeProcessState } from './claude-files.js';
 import {
   listResidentRecords,
+  residentPaneTarget,
   readResidentRecord,
   removeResidentRecord,
   residentRecordPath,
@@ -13,7 +14,7 @@ import type { Tmux } from './tmux.js';
 
 /** The pane of a session, matched exactly (no prefix matching of session names). */
 export function paneTarget(name: string): string {
-  return `=${name}:`;
+  return residentPaneTarget({ name });
 }
 
 /** Env that changes what claude does; part of the launch hash next to the command line. */
@@ -181,4 +182,26 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
     }
     await clock.sleep(300);
   }
+}
+
+/**
+ * The claude of an adopted pane, ready to type into; null when the pane or its claude is gone
+ * (the caller then runs the session in a claude of its own). Never starts or stops anything.
+ */
+export async function attachAdoptedPane(options: {
+  tmux: Tmux;
+  dir: string;
+  record: ResidentRecord;
+  clock?: ResidentClock;
+  findClaude?: (panePid: number) => ClaudeProcessState | null;
+}): Promise<{ record: ResidentRecord; state: ClaudeProcessState } | null> {
+  const { tmux, dir, record } = options;
+  if (!record.adopted) return null;
+  const findClaude = options.findClaude ?? ((pid: number) => findClaudeUnder(pid));
+  const pane = await tmux.paneInfo(record.adopted.pane);
+  const state = pane && !pane.dead ? findClaude(pane.pid) : null;
+  if (!state) return null;
+  const next = { ...record, sessionId: state.sessionId, claudePid: state.pid, cwd: state.cwd, lastUsedAt: (options.clock ?? realClock).now() };
+  writeResidentRecord(dir, next);
+  return { record: next, state };
 }

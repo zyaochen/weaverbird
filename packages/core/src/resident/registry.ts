@@ -15,6 +15,8 @@ export type ResidentTurn = {
   startedAt: number;
   /** Set when the turn is over; the record keeps the last turn for what claude does on its own after it. */
   endedAt?: number;
+  /** Where the turn stopped reading the transcript; what claude writes after it is not the turn's. */
+  transcriptEnd?: { path: string; offset: number };
 };
 
 export type ResidentRecord = {
@@ -32,7 +34,31 @@ export type ResidentRecord = {
   turn: ResidentTurn | null;
   /** Esc may have put an unanswered prompt back into claude's input box. */
   dirty?: boolean;
+  /**
+   * A claude the user runs in their own tmux, taken over with /adopt: `pane` is its tmux pane id
+   * on the server at `socket`. The bot types into it and never stops or restarts it.
+   */
+  adopted?: { pane: string; socket: string };
+  /** Where cards about this conversation go when no turn of the bot has one (a reply target). */
+  replyTo?: string;
+  /** Who the conversation is, for hooks that run without the bot's env (an adopted claude). */
+  owner?: ResidentOwner;
 };
+
+/** The approval context of a conversation, as buildApprovalHookEnv sets it for a run. */
+export type ResidentOwner = {
+  dataDir: string;
+  botId: string;
+  sessionId: string;
+  userOpenId: string;
+  threadId: string;
+  agentId: string;
+};
+
+/** The tmux pane a record types into: the adopted pane, or the bot's own session. */
+export function residentPaneTarget(record: Pick<ResidentRecord, 'name' | 'adopted'>): string {
+  return record.adopted?.pane ?? `=${record.name}:`;
+}
 
 export function residentKey(botId: string, userOpenId: string, threadId: string): string {
   return createHash('sha256').update(`${botId}\0${userOpenId}\0${threadId}`).digest('hex').slice(0, 12);

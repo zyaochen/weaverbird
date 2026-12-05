@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import type { AgentEvent } from '../agent/types.js';
 import { readClaudeProcessState, transcriptPath, type ClaudeProcessState } from './claude-files.js';
-import { residentAheadPath, updateResidentRecord, type ResidentRecord, type ResidentTurn } from './registry.js';
-import { paneTarget, realClock, type ResidentClock } from './session.js';
+import { residentAheadPath, residentPaneTarget, updateResidentRecord, type ResidentRecord, type ResidentTurn } from './registry.js';
+import { realClock, type ResidentClock } from './session.js';
 import { TranscriptReader, TurnTracker } from './transcript.js';
 import type { Tmux } from './tmux.js';
 
@@ -58,7 +58,7 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
   const { tmux, dir, record, emit } = options;
   const clock = options.clock ?? realClock;
   const readState = options.readState ?? ((pid: number) => readClaudeProcessState(pid, options.env));
-  const target = paneTarget(record.name);
+  const target = residentPaneTarget(record);
   const pid = options.state.pid;
   let sessionId = options.state.sessionId;
   const cwd = options.state.cwd;
@@ -77,7 +77,7 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
   const finish = (result: TurnResult): TurnResult => {
     const now = clock.now();
     const latest = updateResidentRecord(dir, record.key, { lastUsedAt: now, sessionId });
-    if (latest?.turn) updateResidentRecord(dir, record.key, { turn: { ...latest.turn, endedAt: now } });
+    if (latest?.turn) updateResidentRecord(dir, record.key, { turn: { ...latest.turn, endedAt: now, transcriptEnd: { path: reader.path, offset: reader.consumed } } });
     return result;
   };
 
@@ -100,7 +100,7 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
   }
   // claude busy with something of its own (a /compact, a background task's report): the prompt
   // queues behind it, and that turn's end is not ours.
-  if (readState(pid)?.status === 'busy') tracker.expect(options.prompt);
+  if (readState(pid)?.status === 'busy') tracker.expectBehind(options.prompt);
   await tmux.paste(target, options.prompt);
   await clock.sleep(pasteSettleMs(options.prompt));
   await tmux.sendKeys(target, 'Enter');

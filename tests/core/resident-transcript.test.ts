@@ -127,6 +127,21 @@ describe('TurnTracker', () => {
     expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 14, outputTokens: 6 });
   });
 
+  it('takes nothing of the turn our prompt queued behind', () => {
+    const tracker = new TurnTracker();
+    tracker.expectBehind('Which word?');
+    tracker.push({ type: 'queue-operation', operation: 'enqueue', content: 'Which word?' });
+    expect(tracker.submitted).toBe(true);
+    expect(tracker.push(assistant('m0', [{ type: 'text', text: 'OK' }]))).toEqual([]);
+    tracker.push(turnDuration);
+    expect(tracker.ended).toBe(false);
+    tracker.push(user('Which word?'));
+    expect(tracker.push(assistant('m1', [{ type: 'text', text: 'KIWI' }]))).toEqual([{ type: 'text', delta: 'KIWI' }]);
+    tracker.push(turnDuration);
+    expect(tracker.ended).toBe(true);
+    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 7, outputTokens: 3 });
+  });
+
   it('counts a prompt claude takes in the middle of the turn', () => {
     const tracker = new TurnTracker();
     tracker.push(user('Run three commands'));

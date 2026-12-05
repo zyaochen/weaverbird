@@ -15,9 +15,10 @@ export function tmuxBinary(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** Runs `tmux [-L socket] [-f config] <args>`; never rejects. */
-export function tmuxRunner(options: { socket?: string; config?: string; bin?: string } = {}): TmuxRunner {
+/** `socket` is a server name (`-L`), `socketPath` a socket file (`-S`); neither is the default server. */
+export function tmuxRunner(options: { socket?: string; socketPath?: string; config?: string; bin?: string } = {}): TmuxRunner {
   const prefix = [
-    ...(options.socket ? ['-L', options.socket] : []),
+    ...(options.socketPath ? ['-S', options.socketPath] : options.socket ? ['-L', options.socket] : []),
     ...(options.config ? ['-f', options.config] : []),
   ];
   const bin = options.bin ?? tmuxBinary();
@@ -107,6 +108,22 @@ export class Tmux {
   }
 
   /** The pane's process id (0 once it has exited) and whether it has exited (kept by remain-on-exit). */
+  /** The server's socket file, so another process can reach the same server; null when none runs. */
+  async socketPath(): Promise<string | null> {
+    const result = await this.run(['display-message', '-p', '#{socket_path}']);
+    return result.code === 0 && result.stdout.trim() ? result.stdout.trim() : null;
+  }
+
+  /** Every live pane of the server, with where it is (`session:window.pane`). */
+  async listPanes(): Promise<Array<{ pane: string; pid: number; where: string }>> {
+    const result = await this.run(['list-panes', '-a', '-F', '#{pane_id}|#{pane_pid}|#{pane_dead}|#{session_name}:#{window_index}.#{pane_index}']);
+    if (result.code !== 0) return [];
+    return result.stdout.split('\n').flatMap((line) => {
+      const [pane = '', pid = '', dead = '', ...where] = line.split('|');
+      return pane.startsWith('%') && dead !== '1' && Number(pid) > 0 ? [{ pane, pid: Number(pid), where: where.join('|') }] : [];
+    });
+  }
+
   async paneInfo(target: string): Promise<{ pid: number; dead: boolean; deadStatus: number | null } | null> {
     const result = await this.run(['display-message', '-p', '-t', target, '#{pane_pid}|#{pane_dead}|#{pane_dead_status}']);
     if (result.code !== 0) return null;
@@ -117,8 +134,10 @@ export class Tmux {
     return { pid: parsedPid, dead: isDead, deadStatus: status === '' ? null : Number(status) };
   }
 
-  /** The visible screen, or with `history` that many lines of scrollback too. */
-  /** The pane's text; `asShown` keeps long lines wrapped the way the screen shows them. */
+  /**
+   * The pane's text: the visible screen, or with `history` that many lines of scrollback too;
+   * `asShown` keeps long lines wrapped the way the screen shows them.
+   */
   async capture(target: string, options: { escapes?: boolean; history?: number; asShown?: boolean } = {}): Promise<string> {
     return this.ok([
       'capture-pane', '-p', ...(options.asShown ? [] : ['-J']), '-t', target,

@@ -30,6 +30,11 @@ export class TranscriptReader {
     }
   }
 
+  /** Bytes read as complete records; a line still being written is not counted. */
+  get consumed(): number {
+    return this.offset - this.carry.length;
+  }
+
   /** The complete records appended since the last read; a line still being written waits. */
   read(): TranscriptRecord[] {
     if (!existsSync(this.path)) return [];
@@ -116,9 +121,18 @@ export class TurnTracker {
   private sawAssistant = false;
   private readonly openTools = new Set<string>();
 
+  /** Our prompt queued behind a turn that is not ours; nothing is the turn's until claude takes it. */
+  private behind: string | null = null;
+
   /** A prompt typed ahead while the turn runs: the turn waits for claude to take it. */
   expect(text: string): void {
     this.pending.push(text);
+  }
+
+  /** Our prompt, typed while claude was busy with something else (a turn typed in the terminal, a /compact). */
+  expectBehind(text: string): void {
+    this.pending.push(text);
+    this.behind = text;
   }
 
   get pendingCount(): number {
@@ -138,6 +152,7 @@ export class TurnTracker {
   private take(text: string): void {
     const index = this.pending.findIndex((item) => sameText(item, text));
     if (index >= 0) this.pending.splice(index, 1);
+    if (this.behind !== null && sameText(this.behind, text)) this.behind = null;
   }
 
   push(record: TranscriptRecord): AgentEvent[] {
@@ -177,13 +192,13 @@ export class TurnTracker {
         }
         return [];
       }
-      if (!this.submitted) return [];
+      if (!this.submitted || this.behind !== null) return [];
       const events = mapClaudeStreamEvent(record);
       for (const event of events) if (event.type === 'tool_result') this.openTools.delete(event.id);
       return events;
     }
     if (type === 'assistant') {
-      if (!this.submitted) return [];
+      if (!this.submitted || this.behind !== null) return [];
       this.sawAssistant = true;
       const message = record['message'] as { id?: unknown; usage?: Record<string, unknown>; content?: unknown } | undefined;
       const id = typeof message?.id === 'string' ? message.id : null;
