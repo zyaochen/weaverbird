@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -202,6 +202,19 @@ describe.skipIf(!hasTmux())('resident claude in tmux (fake claude)', () => {
     writeResidentRecord(dir, { ...record, turn: { runId: 'r', replyMessageId: 'm', sourceMessageId: 's', startedAt: 1 } });
     await turn('b', { key: 'k2', max: 1 });
     expect((await tmux.listSessions()).sort()).toEqual(['wb-k1', 'wb-k2']);
+  }, 30_000);
+
+  it('starts claude with an env and arguments larger than one tmux command takes, and leaves no script behind', async () => {
+    const quoted = "it's \"quoted\" $HOME `x`\nline two";
+    const big: Record<string, string> = { QUOTED: quoted, FAKE_LOG_ENV: 'QUOTED' };
+    for (let i = 0; i < 400; i++) big[`WB_TEST_BIG_${i}`] = 'x'.repeat(100);
+    const note = 'n'.repeat(20_000);
+    const { result, events } = await turn('big env', { extraEnv: big, command: [process.execPath, FAKE, '--append-system-prompt', note] });
+    expect(result).toBe('done');
+    expect(texts(events)).toEqual(['echo: big env']);
+    expect(launches().at(-1)).toContain(note);
+    expect(readFileSync(join(config, 'env.log'), 'utf8')).toBe(`${JSON.stringify(quoted)}\n`);
+    expect(existsSync(join(dir, 'k1.launch.sh'))).toBe(false);
   }, 30_000);
 
   it('pastes control characters as nothing', async () => {

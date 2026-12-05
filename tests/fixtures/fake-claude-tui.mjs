@@ -30,6 +30,8 @@ const transcript = () => join(projectDir, `${sessionId}.jsonl`);
 const write = (record) => appendFileSync(transcript(), `${JSON.stringify({ sessionId, cwd, ...record })}\n`);
 const setStatus = (status) => writeFileSync(statePath, JSON.stringify({ pid: process.pid, sessionId, cwd, status, kind: 'interactive' }));
 appendFileSync(join(config, 'launches.log'), `${JSON.stringify(args)}\n`);
+// FAKE_LOG_ENV=NAME: record what that variable arrived as.
+if (process.env.FAKE_LOG_ENV) appendFileSync(join(config, 'env.log'), `${JSON.stringify(process.env[process.env.FAKE_LOG_ENV])}\n`);
 
 let trusted = process.env.FAKE_TRUST_PROMPT !== '1';
 if (trusted) setStatus('idle');
