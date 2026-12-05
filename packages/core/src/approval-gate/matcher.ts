@@ -135,6 +135,21 @@ function resource(toolName: string, input: unknown): string {
   return `${toolName}:${JSON.stringify(input).slice(0, 400)}`;
 }
 
+/** A permission prompt of claude's own: every one is asked, whatever the tool. */
+export function matchToolPermission(toolName: string, input: unknown): ApprovalGateMatch {
+  // ExitPlanMode asks to start on a plan; the plan is what there is to approve.
+  const plan = toolName === 'ExitPlanMode' ? readString(asRecord(input)?.['plan']) : undefined;
+  return {
+    anchor: APPROVAL_GATE_ANCHORS.TOOL_PERMISSION,
+    approverPolicy: APPROVAL_GATE_APPROVER_POLICY.OWNER,
+    timeoutMs: APPROVAL_GATE_TIMEOUT_MS.toolPermission,
+    toolName,
+    toolInput: input,
+    summary: plan ? plan.trim().slice(0, 3000) : summarize(toolName, input),
+    resource: resource(toolName, input),
+  };
+}
+
 export function matchApprovalGate(
   toolName: string,
   input: unknown,

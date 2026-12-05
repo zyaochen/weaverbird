@@ -6,7 +6,7 @@ import { DefaultAgentRegistry } from '../../packages/core/src/agent/registry.js'
 import { ClaudeCodeAgent } from '../../packages/core/src/agent/claude-code.js';
 import { APPROVAL_REQUEST_STATUS } from '../../packages/core/src/approval-gate/contracts.js';
 import { ApprovalRequestStore } from '../../apps/wb-bot/src/approval-gate/store.js';
-import { RUN_ENDED_REASON, renderApprovalResolvedCard } from '../../apps/wb-bot/src/approval-gate/cards.js';
+import { HOOK_GONE_REASON, RUN_ENDED_REASON, renderApprovalResolvedCard } from '../../apps/wb-bot/src/approval-gate/cards.js';
 import { BindingStore } from '../../apps/wb-bot/src/binding/store.js';
 import { EventHandler, runEndReason } from '../../apps/wb-bot/src/feishu/event-handler.js';
 import { renderCard } from '../../apps/wb-bot/src/feishu/card-renderer.js';
@@ -20,11 +20,12 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function pendingRequest(dataDir: string, runId: string): string {
+function pendingRequest(dataDir: string, runId: string, extra: { anchor?: 'envVarChange' | 'toolPermission'; hookPid?: number } = {}): string {
   const store = new ApprovalRequestStore(dataDir);
   const request = store.create({
     runId, botId: 'default', sessionId: 'sid', userOpenId: 'u1', threadId: 't1', sourceMessageId: 'm1', replyMessageId: 'reply-1', agentId: 'claude-code', cwd: '/repo',
-    match: { anchor: 'envVarChange', approverPolicy: 'owner', timeoutMs: 30 * 60 * 1000, toolName: 'Write', toolInput: { file_path: '/repo/.env' }, summary: '/repo/.env', resource: '/repo/.env' },
+    match: { anchor: extra.anchor ?? 'envVarChange', approverPolicy: 'owner', timeoutMs: 30 * 60 * 1000, toolName: 'Write', toolInput: { file_path: '/repo/.env' }, summary: '/repo/.env', resource: '/repo/.env' },
+    ...(extra.hookPid ? { hookPid: extra.hookPid } : {}),
   });
   store.markDispatched(request.requestId, 'group_card', `card-of-${runId}`);
   return request.requestId;
@@ -110,6 +111,61 @@ describe('denying an approval', () => {
       const finalCard = JSON.stringify(renderCard(ended));
       expect(finalCard).toContain('审批被拒绝, 任务已停止');
       expect(finalCard).not.toContain('任务已被停止');
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  });
+});
+
+describe('a claude permission prompt', () => {
+  function setup(prefix: string) {
+    const dataDir = mkdtempSync(join(tmpdir(), prefix));
+    roots.push(dataDir);
+    mkdirSync(join(dataDir, 'runs', 'default', 'run-1'), { recursive: true });
+    const updates: Array<{ id: string; card: string }> = [];
+    const store = new BindingStore(join(dataDir, 'wb-bot.db'));
+    const handler = new EventHandler(new DefaultAgentRegistry([{ agent: new ClaudeCodeAgent(), command: 'claude' }]), store, {
+      async replyCard() { return 'reply-1'; },
+      async updateCard(id, card) { updates.push({ id, card: JSON.stringify(card) }); },
+      async replyText() { return 'msg-1'; },
+    }, '/tmp', undefined, { dataDir, wbRunnerMainPath: '/dev/null', botId: 'default' });
+    return { dataDir, updates, store, handler };
+  }
+
+  it('refused on its card skips the step and leaves the run going', async () => {
+    const { dataDir, store, handler } = setup('wb-perm-deny-');
+    const requestId = pendingRequest(dataDir, 'run-1', { anchor: 'toolPermission' });
+    (handler as any).denyStopDelayMs = 0;
+    const session = {
+      scopeKey: 'u1:t1:claude-code', sourceMessageId: 'm1', replyMessageId: 'reply-1', run: null, runId: 'run-1', pipeline: { force: async () => {} },
+      state: createInitialState('claude-code', 'Claude Code', 'Claude Code'), extraMessageIds: [], eventsReader: { stop() {} }, startedAt: Date.now(), agentId: 'claude-code', sessionId: 'sid',
+    };
+    (handler as any).activeSessions.set(session.scopeKey, session);
+    try {
+      await handler.handleCardAction({ eventId: 'e-deny', userOpenId: 'u1', threadId: 't1', messageId: 'card-of-run-1', action: 'approval_gate_deny', requestId });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(session.state.terminalState).toBe('running');
+      expect(existsSync(runStopSignalPath(dataDir, 'run-1', 'default'))).toBe(false);
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  });
+
+  it('answered in the terminal closes its card', async () => {
+    const { dataDir, updates, store, handler } = setup('wb-perm-gone-');
+    // A pid that is not running: the hook claude dropped.
+    const gone = pendingRequest(dataDir, 'run-1', { anchor: 'toolPermission', hookPid: 2 ** 22 + 7 });
+    const waiting = pendingRequest(dataDir, 'run-2', { anchor: 'toolPermission', hookPid: process.pid });
+    try {
+      await (handler as any).sweepApprovalRequests();
+      const after = new ApprovalRequestStore(dataDir);
+      expect(after.get(gone)).toMatchObject({ status: APPROVAL_REQUEST_STATUS.EXPIRED, resolutionReason: HOOK_GONE_REASON });
+      expect(after.get(waiting)?.status).toBe(APPROVAL_REQUEST_STATUS.PENDING_APPROVAL);
+      const closed = updates.find((update) => update.id === 'card-of-run-1');
+      expect(closed?.card).toContain('已经在电脑上处理或取消了');
+      expect(closed?.card).not.toContain('approval_gate_approve');
     } finally {
       handler.dispose();
       store.close();
