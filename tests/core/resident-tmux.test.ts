@@ -46,6 +46,8 @@ afterEach(() => {
   } catch {
     // no server
   }
+  // tmux leaves the socket file behind.
+  rmSync(join(process.env['TMUX_TMPDIR'] || '/tmp', `tmux-${process.getuid?.() ?? 0}`, socket), { force: true });
   if (savedConfigDir === undefined) delete process.env['CLAUDE_CONFIG_DIR'];
   else process.env['CLAUDE_CONFIG_DIR'] = savedConfigDir;
   rmSync(root, { recursive: true, force: true });
