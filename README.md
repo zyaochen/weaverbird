@@ -16,7 +16,8 @@ Weaverbird 用来在飞书里 @ 一个机器人，让你自己电脑上的 Claud
 
 - Node 22 或更高版本；
 - 已经装好并登录的 `claude` 或 `codex`，在终端里能直接运行；
-- 一个飞书自建应用的 App ID 和 App Secret，创建方法见下一节。
+- 一个飞书自建应用的 App ID 和 App Secret，创建方法见下一节；
+- 建议装上 tmux（`brew install tmux` 或 `apt install tmux`）。有 tmux 时每个对话的 `claude` 常驻在 tmux 里，没有时每条消息单独跑一次 `claude -p`，见下面「`claude` 常驻在 tmux 里」。
 
 ```bash
 npm i -g @zyaochen/weaverbird
@@ -105,6 +106,14 @@ wb-bot service status --bot default
 
 *群里一个问题对应一个话题，话题就是会话的边界。*
 
+**`claude` 常驻在 tmux 里。** 装了 tmux 时，每个对话有一个一直开着的 `claude`，跑在 bot 自己的 tmux 服务器 `wb-<bot id>` 里。消息被打进它的输入框，回复从它写的会话文件里读出来，所以上下文、加载过的文件和后台任务都留在同一个进程里，不用每条消息重启一次。运行中再发的消息直接打进正在跑的 `claude`，回执是「✉️ 已送进正在跑的会话」，`claude` 做完手上这一步就会看到，回复接在原来那张卡里。`claude` 的后台任务跑完来汇报时，对话里会多一张「📬 后台任务有结果了」。`/stop` 只发 Esc 打断这一轮，`claude` 本身不退出。空闲 120 分钟的 `claude` 会被关掉，最多同时开 8 个，再多就关最久没用的；下一条消息用 `--resume` 接回原来的会话。出问题时在配置里设 `WB_CLAUDE_BACKEND=print`，就回到每条消息跑一次 `claude -p`。
+
+**在网页上看终端。** 常驻的 `claude` 在跑时，主人的运行卡上多一个「看终端」按钮，打开是这个 `claude` 此刻的终端画面，带颜色，画面一变就更新（每 0.4 秒查一次）。页面只读，打不了字。链接 12 小时内有效，只能看这一个对话。默认只在本机 `127.0.0.1:7690` 上开，手机要看的话设 `WB_TERMINAL_HOST=0.0.0.0` 让局域网能访问；`WB_TERMINAL=0` 关掉。
+
+![运行卡上的看终端按钮打开一个只读网页，显示 claude 的终端画面：用户消息、一次 Bash 调用和它的输出、正在思考的状态行](docs/images/web-terminal.svg)
+
+*示意图：网页显示的就是 tmux 里那块屏幕，和电脑上 `tmux attach` 看到的一样。*
+
 **接着聊或重来。** 同一个会话默认带上下文。结束卡上的「继续」等于发一句「继续」，「重试」重发原消息，「新会话」把当前会话存档后开一个新的。这三个按钮只有发起人能点，bot 重启后旧卡上的按钮照样能用。
 
 **在一个对话里留几个会话。** `/new 重构` 把当前会话存档，开一个叫「重构」的新会话；`/sessions` 列出存档；`/switch 1` 或 `/switch <名字>` 切回去，上下文和当时的工作目录一起回来。每个对话最多存 20 个，再存会删掉最旧的；任务在跑时不能新开或切换。
@@ -132,9 +141,11 @@ wb-bot service status --bot default
 
 **空闲时压缩上下文。** `/idlecompact 30` 之后，这个对话里 `claude` 的任务结束、又空闲 30 分钟，bot 就替你发一次 `/compact`，不出卡片；`/idlecompact off` 关掉。只有主人能设。
 
+**接管电脑上 tmux 里正在跑的 `claude`。** 你在自己的 tmux 里开着 `claude`，发 `/adopt`，列表最上面是这些正在跑的 `claude`（标题、tmux 位置、目录），点「接管」后，在飞书里发的消息直接打进那个窗格，回复照常出运行卡；你在电脑上直接打的一轮，做完后也会作为「💻 电脑上的一轮」同步到这个对话。两边可以交替着打。发 `/detach` 断开，电脑上的 `claude` 继续跑。被接管的 `claude` 不是 bot 启动的，它的权限确认和提问要弹卡，得在电脑上运行一次 `wb-bot hooks install`：这条命令先备份 `~/.claude/settings.json`，再加进两个 hook；hook 对没被接管的 `claude` 什么都不做。`wb-bot hooks uninstall` 删掉它们，`wb-bot hooks status` 看装没装。
+
 **接上电脑上的会话。** 在电脑上用 Claude Code 聊到一半，出门后发 `/adopt`：bot 列出当前工作目录下最近 8 个你在终端里开的 Claude Code 会话（bot 自己、ACP agent 和脚本跑的不列；当前目录没有时改列所有目录的），点「接上」，对话切到那个会话的目录，下一条消息就接着它聊，原来的会话像 `/new` 一样存档。卡片上也给出这个对话当前会话的 `claude --resume <id>`，回到电脑后在那个目录里运行，就能接着在终端里用。`/adopt all` 直接列所有目录的会话；知道会话 id 时，`/adopt <id 的前几位>` 一步接上。
 
-**先出方案再动手。** 在对话里发 `/mode plan`，之后这个对话里 agent 只读代码、出方案，不改文件；`/mode default` 恢复。`/mode` 只能比配置里的 `WB_CLAUDE_CONSENT_LEVEL` 更谨慎，不能放宽；对 `claude` 和 ACP agent 生效，`codex` 不受影响。
+**先出方案再动手，或者每步都问。** 在对话里发 `/mode plan`，之后这个对话里 agent 只读代码、出方案，不改文件；`/mode default` 恢复。`claude` 常驻在 tmux 里时还有两档：`/mode ask` 让 `claude` 每次改文件、执行命令前都先问，`/mode edits` 直接改文件、其他操作先问。问的方式是在运行卡下面弹一张权限卡，写着它想用的工具和命令，点「批准」这一步就做，点「拒绝」这一步跳过、`claude` 接着想别的办法，15 分钟没人点按拒绝处理。`claude` 写完方案请求开始动手时，权限卡上显示的是方案本身。电脑上的终端里同时也显示这个确认框，在终端里先回答了，飞书里的卡会自动作废。`/mode` 只能比配置里的 `WB_CLAUDE_CONSENT_LEVEL` 更谨慎，不能放宽；对 `claude` 和 ACP agent 生效，`codex` 不受影响。
 
 **换模型和思考力度。** `/model sonnet` 只改这个对话用的模型，从下一条消息开始，上下文保留；`/model default` 回到配置里的模型。`claude` 认 `opus`、`sonnet`、`haiku` 或完整模型名，`codex` 写它认的模型名。`/effort high` 设置 `claude` 的思考力度（`low`、`medium`、`high`、`xhigh`、`max`）。两者只有主人能改，`/now` 里能看到当前值。
 
@@ -195,7 +206,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 /summary
 ```
 
-**停下来，或打断。** 卡片上点「停止」，或发 `/stop`。运行中再发的消息会排队，本轮结束后合并成下一轮；排队的消息存在本地数据库里，bot 中途重启也不会丢，重启后接着处理（排了超过一天的不再处理）。想让它别做完当前这轮、先处理新消息，在排队提示卡上点「停下当前, 先处理这条」；点「全部停止」则连排队的消息一起丢掉。
+**停下来，或打断。** 卡片上点「停止」，或发 `/stop`。运行中再发的消息会排队（常驻的 `claude` 例外，见上面），本轮结束后合并成下一轮；排队的消息存在本地数据库里，bot 中途重启也不会丢，重启后接着处理（排了超过一天的不再处理）。想让它别做完当前这轮、先处理新消息，在排队提示卡上点「停下当前, 先处理这条」；点「全部停止」则连排队的消息一起丢掉。
 
 **两个对话不会同时改一个仓库。** 一个对话的任务正在某个 git 仓库里跑（不在 git 里时按目录算），另一个对话发来的消息也要在这个仓库里跑，就先排队，提示卡写明在等谁，前一个结束后自动开始；不想等就点「不等了, 直接跑」。`/mode plan` 的对话只读不写，不排这个队；同一个对话里同时跑的几个 agent 也不互相等。设 `WB_CWD_LOCK=off` 关掉这条规则。
 
@@ -228,7 +239,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `/cwd <路径或别名>` | 切换工作目录 |
 | `/stop` | 停止当前会话正在跑的任务 |
 | `/reset-context` | 清掉当前会话的上下文（不存档） |
-| `/mode [plan\|auto\|default]` | 这个对话里 agent 只出方案还是直接动手（`claude` 和 ACP agent） |
+| `/mode [plan\|ask\|edits\|auto\|default]` | 这个对话里 agent 只出方案、每步先问还是直接动手（`ask` / `edits` 要 `claude` 常驻在 tmux 里） |
 | `/new [名字]` | 存档当前会话，开一个新的 |
 | `/new --carry [名字]` | 同上，新会话带着旧会话的交接摘要 |
 | `/sessions` | 列出存档的会话，`/sessions rm <名字>` 删除 |
@@ -242,7 +253,8 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `/worktree [new\|list\|remove]` | 这个对话用自己的 git worktree 和分支 |
 | `/quote [N] [要求]` / `/summary` | 把话题最近的消息交给 agent / 让它总结 |
 | `/upgrade [now]` | 查看或安装新版本 |
-| `/adopt [all\|会话 id]` | 接上电脑上的 Claude Code 会话（`all` 列所有目录的），也给出回电脑接着用的命令 |
+| `/adopt [all\|会话 id]` | 接管电脑上 tmux 里正在跑的 `claude`，或接上电脑上的 Claude Code 会话（`all` 列所有目录的），也给出回电脑接着用的命令 |
+| `/detach` | 断开 `/adopt` 接管的 `claude`，它在电脑上继续跑 |
 | `/cron add <时间> <内容>` | 登记定时任务；`/cron once` 只跑一次，`--if '<命令>'` 先检查；`/cron list`、`run`、`pause`、`resume`、`rm <编号>` 管理 |
 | `/status` | 正在跑的任务 |
 | `/tasks [N]` | 最近的任务记录 |
@@ -268,6 +280,12 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `WB_ASR_BASE_URL` | 无（不转写） | 语音转写接口的地址，OpenAI 兼容，比如 `https://api.openai.com/v1` |
 | `WB_ASR_API_KEY` / `WB_ASR_MODEL` / `WB_ASR_LANGUAGE` | 无 / `whisper-1` / 无 | 转写接口的密钥、模型和语言 |
 | `WB_UPDATE_CHECK` | 开 | 设为 `0` 时不查新版本 |
+| `WB_CLAUDE_BACKEND` | 无（常驻在 tmux 里） | 设为 `print` 时每条消息跑一次 `claude -p`；没装 tmux 时也是这样 |
+| `WB_RESIDENT_MAX` / `WB_RESIDENT_IDLE_MINUTES` | `8` / `120` | 最多同时常驻几个 `claude`，空闲多少分钟后关掉 |
+| `WB_TMUX_BIN` | `tmux` | tmux 命令，不在 PATH 上时写绝对路径 |
+| `WB_TERMINAL` | 开 | 设为 `0` 时不开网页终端，运行卡上没有「看终端」 |
+| `WB_TERMINAL_HOST` / `WB_TERMINAL_PORT` | `127.0.0.1` / `7690` | 网页终端监听的地址和端口；`0.0.0.0` 让局域网能访问 |
+| `WB_TERMINAL_URL` | 无 | 链接里用的地址，比如经过反向代理时写 `https://mac.example:8443` |
 | `WB_CODEX_TRANSPORT` | 无（`codex exec`） | 设为 `app-server` 时 `codex` 改走 `codex app-server`，能提问，`/mode` 生效（实验） |
 
 ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础变量，加上 `ANTHROPIC_*`、`OPENAI_*`、`GEMINI_API_KEY`、`GOOGLE_*` 等常见的模型凭证，再加 `WB_ACP_ENV` 里列的名字。`WB_`、`LARK_`、`FEISHU_` 开头的变量写进 `WB_ACP_ENV` 也不会传。
@@ -282,10 +300,13 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 
 - **不设 `WB_ALLOWED_OPEN_IDS` 时，谁能发消息，谁就能用你的电脑。** 设了以后，名单外的人发消息、点按钮、在评论里 @ 机器人都不会被处理；没设时，只要能私聊机器人或在群里 @ 它，就能让 agent 在你的电脑上执行命令。另外也请把飞书应用的「可用范围」限制在你自己或可信的人。
 - **访客只读，但读得到 agent 读得到的东西。** 设了 `WB_OWNER_OPEN_IDS` 后，使用名单里不是主人的人是访客：他们发起的任务里，`claude` 和 ACP agent 按 plan 模式跑，`codex` 在它的只读沙箱里跑，`WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND` 里放宽权限的参数对访客不生效，卡片上会写「你不是这个机器人的主人, agent 只读不改」。`/cwd`、`/mode`、`/cron`、`/adopt`、`/status`、`/stop-all`、`/logs` 这类会碰到别人的对话或这台电脑设置的命令，访客发了只收到「这个命令只有机器人的主人能用」。只读拦的是写，不拦读：访客能问到工作目录里的代码，也可能让 agent 读出这台电脑上它读得到的其他文件。所以名单里只放可信的人。名单里不止一个人又没设 `WB_OWNER_OPEN_IDS` 时，启动日志和 `wb-bot doctor` 会提醒。
-- **agent 默认不逐步确认。** `WB_CLAUDE_CONSENT_LEVEL` 默认是 `auto`，`claude` 以 `bypassPermissions` 运行，读写文件、执行命令都不会停下来问。只有上面说的四类操作会弹审批卡，而且是按命令文本判断的：删除只认直接写出来的 `rm`，`find -delete` 或脚本里的删除拦不住。想让它只出方案不动手，设为 `plan-only`，或者只在某个对话里发 `/mode plan`。`codex` 通过 `codex exec` 调用，沙箱和审批按 `codex` 自己的配置。
+- **agent 默认不逐步确认。** `WB_CLAUDE_CONSENT_LEVEL` 默认是 `auto`，`claude` 以 `bypassPermissions` 运行，读写文件、执行命令都不会停下来问。只有上面说的四类操作会弹审批卡，而且是按命令文本判断的：删除只认直接写出来的 `rm`，`find -delete` 或脚本里的删除拦不住。想让它每步先问，在对话里发 `/mode ask`（要 `claude` 常驻在 tmux 里）；想让它只出方案不动手，设为 `plan-only`，或者只在某个对话里发 `/mode plan`。`codex` 通过 `codex exec` 调用，沙箱和审批按 `codex` 自己的配置。
 - **bot 里的 `claude` 用你自己的配置。** 它读你的 `~/.claude`：CLAUDE.md、rules、skills、hooks 和 `permissions` 里的规则都生效，审批卡用的 hook 通过 `--settings` 叠加在上面。不想让 bot 读这些，在配置文件里设 `CLAUDE_CONFIG_DIR` 指向另一个目录。
 - **ACP agent 的审批靠它自己来问。** bot 只有在 agent 发来权限请求时才能拦，所以每一轮开始时会把 agent 切到它的「先问再做」模式（模式 id 是 `default`、`ask` 或 `manual` 的那个），请求再交给审批卡同一套规则判断。没有这种模式、或者自己不发权限请求的 agent，审批卡拦不住它。bot 不向 ACP agent 提供文件读写、终端和 MCP 服务，agent 用自己的工具；图片附件只把本地路径写进消息。实测过 `claude-agent-acp`（续接、`/mode plan`、审批拒绝和放行）；Gemini CLI、OpenCode 只按协议对接，没有实机跑过。`codex-acp` 0.16 在我的电脑上读不了 `~/.codex` 的配置，没跑起来。卡片页脚的费用是 agent 自己报的（只显示美元），通过网关换了模型时可能不准。
 - **提问卡对 `claude` 有效，`codex` 要开 `WB_CODEX_TRANSPORT=app-server`。** `codex exec` 会替用户回一个空答案；ACP agent 的提问不会弹卡。app-server 通道是 `codex` 自己标的实验功能，提问工具还在开发中（按 codex-cli 0.142.5 核对），只在本机用模拟的模型接口实测过，没在飞书里跑过；以后 `codex` 改了协议，这条通道可能失效，去掉这个配置就回到 `codex exec`。只有发起这一轮的人能回答；直接回复文字时，同一句话会作为每个问题的答案。
+- **常驻的 `claude` 靠读它的会话文件工作。** 一轮何时结束、回复是什么，都从 `~/.claude/projects` 下的会话文件里读；这个格式 Claude Code 没有公开说明，我按 2.1.162 核对过，以后的版本改了格式，常驻模式可能读不出回复或判断不了结束，那时设 `WB_CLAUDE_BACKEND=print` 回到 `claude -p`。消息用 tmux 的粘贴打进输入框，多行、`@`、`;` 都按原文进去。tmux 3.7 起 bot 能看出 `claude` 的输入框什么时候就绪；更早的版本（比如 Ubuntu 24.04 的 3.4）看不出来，改成等 `claude` 空闲 2 秒再打字，3.4 和 3.8 都实测过；`claude` 刚启动时的「信任这个目录」和 bypass 模式确认框由 bot 代为回答，和 `claude -p` 的行为一致。云文档评论和 `/btw` 仍然跑 `claude -p`。bot 重启时常驻的 `claude` 不受影响，下一条消息接着用；电脑重启后它们没了，下一条消息用 `--resume` 重新起。以上在本机用真实的 `claude` 跑过（续接、运行中追加消息、权限卡的批准 / 拒绝 / 在终端里回答、网页终端、接管和 `/detach`），飞书里还没有真机测过。
+- **网页终端的链接拿到就能看。** 链接本身就是凭证，12 小时内谁拿到谁能看这个对话的终端画面，别转发。开到局域网时走的是明文 HTTP，同一网络里的人能截获链接和画面；要在外网看，自己放到带 HTTPS 的反向代理后面，并设 `WB_TERMINAL_URL`。
+- **接管的 `claude` 是你自己开的那个。** bot 不会关它、重启它，也不改它的启动参数，所以 `/model`、`/effort`、`/mode` 对它不起作用，`wb-bot send` 和 `wb-bot cron` 在它里面也用不了。没运行 `wb-bot hooks install` 时，它的权限确认只在电脑上的终端里出现，飞书这边会一直等。窗格关掉后，下一条消息改由 bot 自己的 `claude` 接着这个会话；会话里一条消息都还没有时接不上，会报找不到会话。
 - **`/adopt` 接上后，对话的工作目录跟着换。** Claude Code 按目录找会话，所以接上别的目录的会话时，这个对话的 `/cwd` 会切到那个目录，`/etc`、`~/.ssh` 这类受保护的目录除外。接上之后两边是同一个会话，不要同时在电脑和飞书里用；会话刚写过（2 分钟内）时卡片上会提醒它可能还开着。
 - **定时任务只在 bot 运行时触发。** 电脑休眠或 bot 停着时错过的时间点不补跑；上一次还没跑完时，这一次跳过，`/cron list` 里记为「上一轮没跑完, 跳过」。每人最多 20 个任务，内容不超过 2000 字，不能以 `/` 开头。设了 `WB_ALLOWED_OPEN_IDS` 后，登记人不在名单里的任务会被停用。一次性任务是例外：bot 停着时错过的，启动后补跑一次。`--if` 的命令用 `/bin/sh -c` 跑，超时后整组进程会被杀掉，个别情况下 shell 本身会多跑完几行；超时一律按「不满足」处理。
 - **分叉、回退、`/btw` 和空闲压缩都只对 `claude` 有效。** `/rewind` 读的是本机 `~/.claude/projects` 里的会话文件，找不到就不能回退。`/btw` 的回答和空闲压缩的计时都不跨 bot 重启：重启时还没答完的 `/btw` 卡片不会恢复，还没到点的压缩不再执行。
@@ -308,6 +329,8 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 | ACP agent 的卡片报「agent closed its output」，后面跟着一行报错 | agent 进程启动后就退出了，后面那行是它 stderr 的最后一行 | 按那行报错处理；在终端里直接运行 `WB_ACP_AGENTS` 里的命令也能看到 |
 | 机器人回「你不在这个机器人的使用名单里」 | 设了 `WB_ALLOWED_OPEN_IDS`，发消息的人不在里面 | 把回复里的 open_id 加进配置文件，然后重启 bot；装成服务的话用 `wb-bot service restart` |
 | 装成服务后机器人没反应 | 服务启动失败 | 看 `wb-bot service status` 和 `~/.weaverbird/logs/<bot id>/service.err.log` |
+| 卡片报「claude 现在不在等输入」或「claude 没有收下这条消息」，后面跟着几行终端画面 | 常驻的 `claude` 停在某个确认框或报错画面上 | 点「看终端」或在电脑上运行 `tmux -L wb-<bot id> attach` 看它停在哪；处理不了就发 `/reset-context` 或在配置里设 `WB_CLAUDE_BACKEND=print` |
+| 运行卡上没有「看终端」 | 没装 tmux、设了 `WB_CLAUDE_BACKEND=print` 或 `WB_TERMINAL=0`，或者端口被占用 | `wb-bot doctor` 会写 tmux 的情况；端口被占时启动日志有一条 `web terminal could not listen`，换个 `WB_TERMINAL_PORT` |
 
 `wb-bot doctor --bot <id>` 能查出大部分配置问题；运行中的状态用飞书里的 `/health` 看。
 

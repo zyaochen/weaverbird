@@ -47,6 +47,8 @@ export type StreamState = {
   cwdWaitNotice?: boolean;
   /** 结束后在 cwd 里找到的产物 (artifacts.ts), 结束卡上给发送按钮. */
   artifacts?: Array<{ path: string; label: string }>;
+  /** Read-only web view of the claude this run types into (a claude kept running in tmux). */
+  terminalUrl?: string;
   startedAt: number;
 };
 

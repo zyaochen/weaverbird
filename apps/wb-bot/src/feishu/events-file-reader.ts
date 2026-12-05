@@ -23,8 +23,10 @@ export function runnerEventMapper(agentId: string | undefined, req: Pick<RunRequ
     const type = typeof raw['type'] === 'string' ? raw['type'] : '';
     if (AGENT_EVENT_TYPES.has(type)) return [raw as unknown as AgentEvent];
     if (agentId === 'claude-code') {
-      // claude 原始流没有顶层 error, 这里的 error 只可能是 wb-runner 补的.
-      return type === 'error' ? [raw as unknown as AgentEvent] : mapClaude(raw);
+      // claude 原始流没有顶层 error, 这里的 error 只可能是 wb-runner 或常驻桥补的.
+      // claude 的 system 行都带 subtype; 常驻 claude 的桥 (resident-turn-main) 写的是 AgentEvent, 没有.
+      if (type === 'error' || (type === 'system' && raw['subtype'] === undefined)) return [raw as unknown as AgentEvent];
+      return mapClaude(raw);
     }
     if (agentId === 'codex') {
       // The codex app-server bridge (WB_CODEX_TRANSPORT=app-server) already writes AgentEvents.

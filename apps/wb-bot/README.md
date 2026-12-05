@@ -36,7 +36,7 @@ npm run wb-bot:dev -- --bot mybot          # 用这份配置启动
 `WB_OWNER_OPEN_IDS` 填主人的 open_id（逗号分隔，格式同上，填错启动即报错）。设了以后，bot 响应的人里不是主人的是访客：
 
 - 访客的 run 一律 `plan-only`：claude-code 和 ACP agent 走 plan 模式；codex 加 `-c sandbox_mode="read-only"`（新会话插在 `exec` 后，续接插在 `exec resume` 后）。`WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND` 里的 `--dangerously-skip-permissions`、`--dangerously-bypass-approvals-and-sandbox`、`--full-auto`、`--yolo`、`--permission-mode`、`--sandbox` / `-s` 对访客的 run 去掉。运行卡顶部提示「你不是这个机器人的主人, agent 只读不改」。
-- 访客发 `/status`、`/stop-all`、`/logs`、`/health`、`/tasks`、`/queue-metrics`、`/wb`、`/list-bots`、`/cwd`、`/cwd-add`、`/cwd-list`、`/cwd-rm`、`/mode`、`/cron`、`/adopt`（含卡片上的「接上」）只回「这个命令只有机器人的主人能用」。`/new`、`/switch`、`/use`、`/stop` 这类只动自己对话的命令照常。
+- 访客发 `/status`、`/stop-all`、`/logs`、`/health`、`/tasks`、`/queue-metrics`、`/wb`、`/list-bots`、`/cwd`、`/cwd-add`、`/cwd-list`、`/cwd-rm`、`/mode`、`/cron`、`/adopt`（含卡片上的「接上」「接管」）、`/detach` 只回「这个命令只有机器人的主人能用」。`/new`、`/switch`、`/use`、`/stop` 这类只动自己对话的命令照常。
 - 只读拦写不拦读：plan 模式和只读沙箱下 agent 仍能读它读得到的文件。
 - 不设时 bot 响应的人都是主人，行为和以前一样；`WB_ALLOWED_OPEN_IDS` 里不止一个人又没设它时，启动日志和 `doctor` 提醒。`doctor` 也会指出主人都不在使用名单里的情况。
 
@@ -129,7 +129,7 @@ WB_CLAUDE_COMMAND=claude-w WB_CODEX_COMMAND=codex-w npm run wb-bot:dev
 - `/now`
 - `/whoami` — 显示你的 open_id，填 `WB_ALLOWED_OPEN_IDS` 用
 - `/reset-context`
-- `/mode [plan|auto|default]` — 对 claude-code 和 ACP agent 生效（codex 不受影响）：`plan` 只出方案不动手，`auto` 直接读写文件和执行命令，`default` 回到 `WB_CLAUDE_CONSENT_LEVEL`。只影响当前对话，从下一条消息开始；只能比配置更严，不能放宽（配置是 `plan-only` 时 `/mode auto` 会被拒绝）。plan 模式下运行卡顶部会提示
+- `/mode [plan|ask|edits|auto|default]` — 对 claude-code 和 ACP agent 生效（codex 不受影响）：`plan` 只出方案不动手，`ask`（`normal`）每次改文件、执行命令前弹权限卡，`edits`（`relaxed`）直接改文件、其他操作弹权限卡，`auto` 直接读写文件和执行命令，`default` 回到 `WB_CLAUDE_CONSENT_LEVEL`。`ask` / `edits` 只在 claude 常驻 tmux 时提供。只影响当前对话，从下一条消息开始；只能比配置更严，不能放宽（配置是 `plan-only` 时 `/mode auto` 会被拒绝）。plan 模式下运行卡顶部会提示
 - `/new [名字]` — 把当前会话存档（有名字用名字，没有就用时间），开一个新会话；结束卡上的「新会话」按钮也是存档而不是丢弃
 - `/new --carry [名字]` — 带摘要换会话：先在当前会话里多跑一轮，让 agent 写交接摘要（需求和约定、做过的改动、没做完的事，限 1500 字），这一轮的运行卡就是摘要；这一轮正常结束后当前会话按 `/new` 存档，再以摘要（截到 8000 字）开一个新会话，第一轮只让 agent 回「已记住」，卡片上写明旧会话的存档名。摘要那一轮失败、被停止或 bot 要重启时不开新会话。对话里有任务在跑或在排队、当前会话还没有上下文时直接回绝
 - `/sessions` — 列出当前对话存档的会话（每个对话最多留 20 个，超出删最早的）；`/sessions rm <名字>` 删除
@@ -153,6 +153,34 @@ WB_CLAUDE_COMMAND=claude-w WB_CODEX_COMMAND=codex-w npm run wb-bot:dev
 - `/help`
 
 说明：`/help` 会按模式收紧展示面。single-bot 默认不主动暴露 Captain 分组，但命令路由本身仍有 single-bot degrade 行为。
+
+## claude 常驻 tmux（WB_CLAUDE_BACKEND）
+
+默认每个对话一个常驻的 claude，跑在 bot 自己的 tmux 服务器 `tmux -L wb-<botId>`（配置文件 `<数据目录>/resident/<botId>/tmux.conf`）里，会话名 `wb-<对话 key>`，key 是 `sha256(botId, open_id, thread)` 的前 12 位。每一轮仍由 wb-runner 启动，子进程换成 `packages/core/src/resident/resident-turn-main.ts`：
+
+1. 找这个对话的 claude：登记文件 `<数据目录>/resident/<botId>/<key>.json` 里有、进程还在、启动参数（命令行和 `ANTHROPIC_MODEL` / `ANTHROPIC_BASE_URL` / `CLAUDE_CONFIG_DIR` 的哈希）没变、会话 id 等于续接 token 就复用；否则关掉重起（`--session-id <新 uuid>`，或 `--resume <token>`，`/fork` `/rewind` 再加 `--fork-session [--resume-session-at]`）。启动时的信任目录和 bypass 确认框按键回答；`~/.claude/sessions/<pid>.json` 写出来、tmux 的 `bracket_paste_flag` 打开后才算就绪。
+2. 记下会话文件 `~/.claude/projects/<目录>/<会话 id>.jsonl` 的长度，用 bracketed paste 打进消息，再按 Enter；会话文件里出现这条 `user` 记录（或 claude 忙时的 `enqueue`）算收下，3 秒没收下补按 Enter，最多 3 次，20 秒仍没收下报错。
+3. 从那个长度往后读，assistant 的 text / thinking / tool_use 和 user 的 tool_result 转成卡片事件；非 sidechain 的 `turn_duration` 之后再读 1 秒（claude 偶尔把最后一段文字写在它后面）就结束。`[Request interrupted by user]` 是被打断，`isApiErrorMessage` 是出错；没有 `turn_duration` 的本地命令按「claude 空闲 3 秒」结束。
+4. 运行中再来的消息先写进 `<key>.ahead.ndjson` 再打进 claude，这一轮读到 claude 把它们都处理完才结束。claude 在忙别的（终端里打的一轮、`/compact`）时打进去的消息，在 claude 真正开始处理它之前的内容都不算这一轮的。
+5. `/stop`（SIGTERM）发 Esc，并标记输入框可能留着没发出的消息，下一轮先按 Ctrl+C 清掉。
+
+hook 和 `wb-bot send` 拿到的是 claude 启动那一轮的环境变量；它们读 `WB_RESIDENT_FILE` 指向的登记文件，换成正在跑的那一轮的 run id 和卡片。没有 run 在跑时（后台任务汇报、终端里打的一轮），bot 每 2 秒从上一轮读到的位置接着读会话文件，一轮结束就发一张卡到这个对话。
+
+**权限卡**：`--settings` 注入的 hook 也挂在 `PermissionRequest` 上。claude 在常驻的 `normal` / `relaxed` 下不带 `--dangerously-skip-permissions`，要确认时 hook 建一条 `toolPermission` 审批（超时 15 分钟），卡片批准就回 `allow`，拒绝或超时回 `deny`，这一轮继续；plan 模式直接回 `deny`。hook 等待时每秒看会话文件，那次工具调用有了结果（在终端里答了）就退出，bot 发现 hook 进程没了就把卡作废。
+
+**网页终端**：`apps/wb-bot/src/terminal/server.ts`，Node http，`/t/<key>?e=<过期毫秒>&s=<HMAC>` 出页面，`/t/<key>/stream?…` 是 SSE，每 0.4 秒 `capture-pane -e`，画面变了才推。HMAC 密钥在 `<数据目录>/terminal/secret`（600）。
+
+**接管**：`/adopt` 用 `tmux list-panes -a`（用户默认的 tmux 服务器）找跑着 claude 的窗格，接管时登记窗格 id 和服务器的 socket 路径，之后这个对话的每一轮打进那个窗格，不起也不关 claude。窗格没了，或对话换到别的会话，下一轮回到 bot 自己的 claude。`wb-bot hooks install` 往 `~/.claude/settings.json` 加的 hook 是 `apps/wb-bot/src/cli/claude-hook-main.ts`：按 `session_id` 找登记里被接管的记录，有 run 在跑时走上面同一套逻辑，否则什么都不输出。
+
+`WB_CLAUDE_BACKEND=print` 或没装 tmux 时，每条消息照旧跑一次 `claude -p`。
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `WB_CLAUDE_BACKEND` | 常驻 | `print` 时每条消息一次 `claude -p` |
+| `WB_RESIDENT_MAX` | `8` | 最多同时常驻几个，满了关最久没用、没在跑的 |
+| `WB_RESIDENT_IDLE_MINUTES` | `120` | 空闲多久关掉（接管的不关） |
+| `WB_TMUX_BIN` | `tmux` | tmux 命令 |
+| `WB_TERMINAL` / `WB_TERMINAL_HOST` / `WB_TERMINAL_PORT` / `WB_TERMINAL_URL` | 开 / `127.0.0.1` / `7690` / 无 | 网页终端 |
 
 ## ACP agent（WB_ACP_AGENTS）
 

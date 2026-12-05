@@ -1,15 +1,20 @@
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { matchApprovalGate } from '../../../../packages/core/src/approval-gate/matcher.js';
-import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
+import { matchApprovalGate, matchToolPermission } from '../../../../packages/core/src/approval-gate/matcher.js';
+import { APPROVAL_REQUEST_STATUS, type ApprovalRequestRecord } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { ApprovalRequestStore, readApprovalResolution } from './store.js';
 import { writeApprovalAudit } from './audit.js';
 import { loadApprovalCodeOwnerConfig, resolveConfiguredCodeOwners } from '../config/approval-code-owners.js';
 import { isEntryModule } from '../../../../packages/core/src/util/entry-module.js';
 import { ASK_TOOL_NAME, answerAskUserQuestion } from '../agent-ask/hook.js';
+import { readResidentRecord, withResidentTurn } from '../../../../packages/core/src/resident/registry.js';
+import { PermissionPromptWatch } from '../../../../packages/core/src/resident/permission-watch.js';
 
 type HookPayload = {
+  hook_event_name?: string;
+  transcript_path?: string;
   cwd?: string;
+  permission_mode?: string;
   tool_name?: string;
   tool_input?: unknown;
 };
@@ -75,6 +80,14 @@ export function readPayload(raw = readFileSync(0, 'utf8')): HookPayload {
   return JSON.parse(raw) as HookPayload;
 }
 
+/** Lets the tool run without claude asking again: someone has just approved it on a card. */
+function allow(): never {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' },
+  }));
+  process.exit(0);
+}
+
 function deny(reason: string): never {
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
@@ -86,11 +99,22 @@ function deny(reason: string): never {
   process.exit(0);
 }
 
+type HookOptions = { skipWait?: boolean; gitRunner?: (args: string[], runnerCwd: string) => string };
+
+/** Hook entry for claude: PreToolUse (approval gate, question cards) and PermissionRequest. */
 export function runApprovalHook(
   env: NodeJS.ProcessEnv = process.env,
   payload = readPayload(),
-  options: { skipWait?: boolean; gitRunner?: (args: string[], runnerCwd: string) => string } = {},
+  options: HookOptions = {},
 ): void {
+  if (payload.hook_event_name === 'PermissionRequest') {
+    runPermissionRequestHook(env, payload, options);
+    return;
+  }
+  runPreToolUseHook(env, payload, options);
+}
+
+function runPreToolUseHook(env: NodeJS.ProcessEnv, payload: HookPayload, options: HookOptions): void {
   const dataDir = env['WB_DATA_DIR'];
   const runId = env['WB_APPROVAL_RUN_ID'];
   const botId = env['WB_APPROVAL_BOT_ID'];
@@ -144,6 +168,7 @@ export function runApprovalHook(
     cwd: payload.cwd ?? process.cwd(),
     match,
     allowedApproverOpenIds,
+    hookPid: process.pid,
   });
   // Left in pending_dispatch: the bot's sweep posts the card and marks it dispatched.
   writeApprovalAudit({ dataDir, request, phase: 'created' });
@@ -152,27 +177,97 @@ export function runApprovalHook(
     return;
   }
 
+  const outcome = waitForResolution(dataDir, store, request);
+  if (outcome.approved) allow();
+  deny(outcome.reason);
+}
+
+function waitForResolution(
+  dataDir: string,
+  store: ApprovalRequestStore,
+  request: ApprovalRequestRecord,
+  answeredElsewhere: () => boolean = () => false,
+): { approved: boolean; reason: string } {
   while (true) {
     const resolution = readApprovalResolution(dataDir, request.requestId);
     if (!resolution) {
+      // Nothing to hand back; the bot sees this process gone and closes the card.
+      if (answeredElsewhere()) process.exit(0);
       const expired = store.expireOverdue();
       const matching = expired.find((entry) => entry.requestId === request.requestId);
       if (matching) {
         writeApprovalAudit({ dataDir, request: matching, phase: 'resolved' });
-        deny(matching.resolutionReason ?? 'approval timeout');
+        return { approved: false, reason: matching.resolutionReason ?? 'approval timeout' };
       }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
       continue;
     }
     const resolved = store.get(request.requestId);
     if (resolved) writeApprovalAudit({ dataDir, request: resolved, phase: 'resolved', nowIso: resolution.resolvedAt });
-    if (resolution.status === APPROVAL_REQUEST_STATUS.APPROVED) {
-      process.exit(0);
-    }
-    deny(resolution.reason);
+    return { approved: resolution.status === APPROVAL_REQUEST_STATUS.APPROVED, reason: resolution.reason };
   }
 }
 
+/** Why a permission prompt was refused without asking: a plan-mode conversation only reads. */
+export const PLAN_MODE_REASON = 'This conversation is in plan mode and only reads. Do not run this; give the plan or the answer as your reply.';
+
+function decide(decision: { behavior: 'allow' } | { behavior: 'deny'; message: string }): never {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } }));
+  process.exit(0);
+}
+
+/** The turn of a claude the bot keeps running, when one is running now. */
+function residentTurnRunning(env: NodeJS.ProcessEnv): boolean {
+  const file = env['WB_RESIDENT_FILE'];
+  const turn = file ? readResidentRecord(file)?.turn : null;
+  return Boolean(turn && !turn.endedAt);
+}
+
+/**
+ * claude's own permission prompt. In plan mode it is refused, as `claude -p` would. Inside a
+ * claude the bot keeps running, with a turn running, it becomes a card the conversation's owner
+ * answers; claude shows its prompt in the terminal meanwhile, and when it is answered there the
+ * hook gives up. Anywhere else the hook says nothing and claude asks in its terminal.
+ */
+function runPermissionRequestHook(env: NodeJS.ProcessEnv, payload: HookPayload, options: HookOptions): void {
+  if (payload.permission_mode === 'plan') decide({ behavior: 'deny', message: PLAN_MODE_REASON });
+  if (!residentTurnRunning(env)) process.exit(0);
+  const dataDir = env['WB_DATA_DIR'];
+  const runId = env['WB_APPROVAL_RUN_ID'];
+  const botId = env['WB_APPROVAL_BOT_ID'];
+  const sessionId = env['WB_APPROVAL_SESSION_ID'];
+  const userOpenId = env['WB_APPROVAL_USER_OPEN_ID'];
+  const threadId = env['WB_APPROVAL_THREAD_ID'];
+  const sourceMessageId = env['WB_APPROVAL_SOURCE_MESSAGE_ID'];
+  const replyMessageId = env['WB_APPROVAL_REPLY_MESSAGE_ID'];
+  const agentId = env['WB_APPROVAL_AGENT_ID'];
+  if (!dataDir || !runId || !botId || !sessionId || !userOpenId || !threadId || !sourceMessageId || !replyMessageId || !agentId) {
+    process.exit(0);
+  }
+  const store = new ApprovalRequestStore(dataDir);
+  const request = store.create({
+    runId,
+    botId,
+    sessionId,
+    userOpenId,
+    threadId,
+    sourceMessageId,
+    replyMessageId,
+    agentId,
+    cwd: payload.cwd ?? process.cwd(),
+    match: matchToolPermission(payload.tool_name ?? '', payload.tool_input),
+    allowedApproverOpenIds: [userOpenId],
+    hookPid: process.pid,
+  });
+  writeApprovalAudit({ dataDir, request, phase: 'created' });
+  if (options.skipWait) return;
+  const watch = payload.transcript_path ? new PermissionPromptWatch(payload.transcript_path, payload.tool_name ?? '', payload.tool_input) : null;
+  const outcome = waitForResolution(dataDir, store, request, () => watch?.answered() ?? false);
+  if (outcome.approved) decide({ behavior: 'allow' });
+  decide({ behavior: 'deny', message: outcome.reason === 'approval timeout' ? 'Nobody answered in the chat in time; this was not run.' : 'Refused in the chat; this was not run.' });
+}
+
 if (isEntryModule(import.meta.url)) {
-  runApprovalHook();
+  // Inside a claude kept running across turns, act for the turn running now.
+  runApprovalHook(withResidentTurn(process.env));
 }

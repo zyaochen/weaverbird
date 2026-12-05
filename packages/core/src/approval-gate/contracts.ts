@@ -3,6 +3,8 @@ export const APPROVAL_GATE_ANCHORS = {
   ENV_VAR_CHANGE: 'envVarChange',
   EXTERNAL_DEP_UPGRADE: 'externalDepUpgrade',
   DELETE_OUTSIDE_CWD: 'deleteOutsideCwd',
+  /** claude's own permission prompt (a claude kept running in tmux), asked in the chat instead. */
+  TOOL_PERMISSION: 'toolPermission',
 } as const;
 
 export type ApprovalGateAnchor = typeof APPROVAL_GATE_ANCHORS[keyof typeof APPROVAL_GATE_ANCHORS];
@@ -19,6 +21,7 @@ export const APPROVAL_GATE_TIMEOUT_MS = {
   envVarChange: 30 * 60 * 1000,
   externalDepUpgrade: 60 * 60 * 1000,
   deleteOutsideCwd: 10 * 60 * 1000,
+  toolPermission: 15 * 60 * 1000,
 } as const;
 
 export type ApprovalGateMatch = {
@@ -73,6 +76,8 @@ export type ApprovalRequestRecord = {
   allowedApproverOpenIds: string[];
   carrier?: ApprovalCarrier;
   carrierMessageId?: string;
+  /** The hook process waiting on it; once it is gone nobody is waiting (answered in the terminal). */
+  hookPid?: number;
   resolutionReason?: string;
   resolvedAt?: string;
   resolvedBy?: string;

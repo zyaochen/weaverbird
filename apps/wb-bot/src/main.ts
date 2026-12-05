@@ -24,10 +24,12 @@ import { loadApprovalCodeOwnerConfig } from './config/approval-code-owners.js';
 import { startBotHeartbeat } from './heartbeat/bot-heartbeat.js';
 import { IdleRestartWatcher } from './service-restart.js';
 import { runUpgradeCommand } from './cli/upgrade.js';
+import { runHooksCommand } from './cli/hooks.js';
 import { UpdateNotifier, noticeRecipients } from './upgrade/update-notice.js';
 import { npmResolveVersion } from './upgrade/upgrade.js';
 import { runningVersion } from './upgrade/version.js';
 import { COMMAND_CATALOG, captainStoreConfigured, validateCatalog } from '../../../packages/core/src/captain/index.js';
+import { withResidentTurn } from '../../../packages/core/src/resident/registry.js';
 
 const TASK_INDEX_SCAN_INTERVAL_MS = 5 * 60 * 1000;
 const SHUTDOWN_GRACE_MS = 15_000;
@@ -40,10 +42,13 @@ async function main(): Promise<void> {
     process.exit(0);
   }
   if (cliArgs.command === 'send') {
-    process.exit(runSendCommand(cliArgs.sendArgs ?? [], process.env, process.cwd()));
+    process.exit(runSendCommand(cliArgs.sendArgs ?? [], withResidentTurn(process.env), process.cwd()));
   }
   if (cliArgs.command === 'cron') {
-    process.exit(runCronCommand(cliArgs.cronArgs ?? [], process.env));
+    process.exit(runCronCommand(cliArgs.cronArgs ?? [], withResidentTurn(process.env)));
+  }
+  if (cliArgs.command === 'hooks') {
+    process.exit(runHooksCommand(cliArgs.hookArgs?.[0]));
   }
   if (cliArgs.command === 'init') {
     process.exit(await runInitCommand({ ...(cliArgs.botId ? { botId: cliArgs.botId } : {}), force: cliArgs.force === true }, resolveConfigDir()));

@@ -2,6 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { approvalGateDir } from '../../../../packages/core/src/paths.js';
+import { APPROVAL_GATE_TIMEOUT_MS } from '../../../../packages/core/src/approval-gate/contracts.js';
 
 const DEFAULT_CODEX_HOME = join(homedir(), '.codex');
 const DEPRECATED_CODEX_HOOKS_PATTERN = /^\s*codex_hooks\s*=.*$/m;
@@ -15,7 +16,8 @@ function isHookTableHeader(trimmed: string): boolean {
   return /^\[\[?hooks(?:\.|\])/.test(trimmed);
 }
 
-function buildNodeInvocation(scriptPath: string): string {
+/** A shell command line that runs a script of this package with the node running now (.ts through tsx). */
+export function buildNodeInvocation(scriptPath: string): string {
   const absScriptPath = resolve(scriptPath);
   if (absScriptPath.endsWith('.js')) {
     return `${JSON.stringify(process.execPath)} ${JSON.stringify(absScriptPath)}`;
@@ -311,6 +313,9 @@ function buildCodexConfig(wrapperScriptPath: string, sourceConfigRaw: string): s
   return `${base}\n\n[[hooks.PreToolUse]]\nmatcher = "*"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(wrapperScriptPath)}\ntimeout = 3605\nstatusMessage = "Checking approval gate"\n`;
 }
 
+/** A permission card waits 15 minutes; the hook gets a minute more to hand the answer back. */
+const PERMISSION_HOOK_TIMEOUT_S = APPROVAL_GATE_TIMEOUT_MS.toolPermission / 1000 + 60;
+
 /**
  * Claude CLI args that load the approval hook. Never add `--bare`: it makes Claude Code skip
  * hooks, which silently turns the whole approval gate off.
@@ -348,6 +353,20 @@ export function prepareApprovalHookFiles(options: {
               command: wrapperScriptPath,
               timeout: 3605,
               statusMessage: 'Checking approval gate',
+            },
+          ],
+        },
+      ],
+      // claude's own permission prompts, asked on a card (a claude kept running in tmux).
+      PermissionRequest: [
+        {
+          matcher: '*',
+          hooks: [
+            {
+              type: 'command',
+              command: wrapperScriptPath,
+              timeout: PERMISSION_HOOK_TIMEOUT_S,
+              statusMessage: 'Asking in the chat',
             },
           ],
         },

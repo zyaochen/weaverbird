@@ -26,6 +26,7 @@ export type ApprovalRequestCreateInput = {
   match: ApprovalGateMatch;
   allowedApproverOpenIds?: string[];
   carrier?: ApprovalCarrier;
+  hookPid?: number;
   nowIso?: string;
 };
 
@@ -65,6 +66,7 @@ export class ApprovalRequestStore {
       summary: input.match.summary,
       allowedApproverOpenIds: [...new Set(input.allowedApproverOpenIds ?? [input.userOpenId])].sort(),
       carrier: input.carrier,
+      ...(input.hookPid ? { hookPid: input.hookPid } : {}),
     };
     this.requests.set(request.requestId, request);
     this.writeMirror({ ts: createdAt, op: 'request_created', request });

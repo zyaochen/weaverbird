@@ -1,0 +1,171 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { DefaultAgentRegistry } from '../../packages/core/src/agent/registry.js';
+import { ClaudeCodeAgent } from '../../packages/core/src/agent/claude-code.js';
+import { nodeEntryCommand } from '../../packages/core/src/agent/acp-bridge-main.js';
+import { parseResidentTurnArgs, residentTurnMainPath } from '../../packages/core/src/resident/resident-turn-main.js';
+import { residentSocket } from '../../packages/core/src/resident/registry.js';
+import { BindingStore } from '../../apps/wb-bot/src/binding/store.js';
+import { EventHandler } from '../../apps/wb-bot/src/feishu/event-handler.js';
+import { claudeBackendSetting, residentIdleMinutes, residentMax } from '../../apps/wb-bot/src/resident/manager.js';
+
+function hasTmux(): boolean {
+  try {
+    execFileSync('tmux', ['-V'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const roots: string[] = [];
+const savedEnv = { ...process.env };
+let botId = '';
+let counter = 0;
+
+beforeEach(() => {
+  botId = `rt${process.pid}x${counter++}`;
+  delete process.env['WB_CLAUDE_COMMAND'];
+  delete process.env['ANTHROPIC_MODEL'];
+});
+
+afterEach(() => {
+  try {
+    execFileSync('tmux', ['-L', residentSocket(botId), 'kill-server'], { stdio: 'ignore' });
+  } catch {
+    // no server
+  }
+  // tmux leaves the socket file behind.
+  rmSync(join(process.env['TMUX_TMPDIR'] || '/tmp', `tmux-${process.getuid?.() ?? 0}`, residentSocket(botId)), { force: true });
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+  Object.assign(process.env, savedEnv);
+});
+
+function tempDir(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  roots.push(dir);
+  return dir;
+}
+
+const WB_RUNNER_MAIN = fileURLToPath(new URL('../../packages/core/src/runner/wb-runner-main.ts', import.meta.url));
+const FAKE_TUI = fileURLToPath(new URL('../fixtures/fake-claude-tui.mjs', import.meta.url));
+
+class InstalledClaude extends ClaudeCodeAgent {
+  override async isAvailable(): Promise<boolean> { return true; }
+}
+
+function makeHandler(dataDir: string) {
+  const agent = new InstalledClaude();
+  const store = new BindingStore(join(dataDir, 'wb-bot.db'));
+  const cards: Array<{ id: string; card: string }> = [];
+  let replies = 0;
+  const handler = new EventHandler(new DefaultAgentRegistry([{ agent, command: 'claude' }]), store, {
+    async replyCard(id, card) { replies += 1; cards.push({ id: `card-${replies}`, card: JSON.stringify(card) }); return `card-${replies}`; },
+    async updateCard(id, card) { cards.push({ id, card: JSON.stringify(card) }); },
+    async replyText() { return 'text-1'; },
+  }, dataDir, 'auto', { dataDir, wbRunnerMainPath: WB_RUNNER_MAIN, botId });
+  return { agent, store, handler, cards };
+}
+
+type Invocation = { command: string; args: string[]; stdinInput?: string; env: Record<string, string | undefined> };
+
+describe('WB_CLAUDE_BACKEND', () => {
+  it('keeps claude running unless set to print, and reads the limits', () => {
+    expect(claudeBackendSetting({})).toBe('resident');
+    expect(claudeBackendSetting({ WB_CLAUDE_BACKEND: ' Print ' })).toBe('print');
+    expect(residentMax({})).toBe(8);
+    expect(residentMax({ WB_RESIDENT_MAX: '3' })).toBe(3);
+    expect(residentMax({ WB_RESIDENT_MAX: '0' })).toBe(8);
+    expect(residentIdleMinutes({ WB_RESIDENT_IDLE_MINUTES: '15' })).toBe(15);
+  });
+
+  it('runs claude -p when set to print', () => {
+    process.env['WB_CLAUDE_BACKEND'] = 'print';
+    const dataDir = tempDir('wb-res-print-');
+    const { agent, store, handler } = makeHandler(dataDir);
+    try {
+      const event = { eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: 'hi' };
+      const inv = (handler as unknown as { agentInvocation(...args: unknown[]): Invocation }).agentInvocation(agent, event, dataDir, undefined, 'auto', { runId: 'r1', replyMessageId: 'card-1' });
+      expect(inv.command).toBe('claude');
+      expect(inv.args).toContain('--print');
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  });
+});
+
+describe.skipIf(!hasTmux())('resident claude through the bot', () => {
+  beforeEach(() => {
+    process.env['WB_CLAUDE_BACKEND'] = 'resident';
+  });
+
+  it('starts the turn bridge with the claude command and the run it belongs to', () => {
+    process.env['WB_CLAUDE_COMMAND'] = 'claude-w --model opus';
+    const dataDir = tempDir('wb-res-inv-');
+    const { agent, store, handler } = makeHandler(dataDir);
+    try {
+      store.setThreadOption(botId, 'u1', 't1', 'effort', 'high');
+      const event = { eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: 'hi' };
+      const inv = (handler as unknown as { agentInvocation(...args: unknown[]): Invocation }).agentInvocation(agent, event, dataDir, 'sess-1', 'auto', { runId: 'r1', replyMessageId: 'card-1' });
+      const bridge = nodeEntryCommand(residentTurnMainPath());
+      expect(inv.command).toBe(bridge.command);
+      const parsed = parseResidentTurnArgs(inv.args.slice(bridge.args.length));
+      expect(parsed).toMatchObject({ runId: 'r1', replyId: 'card-1', sourceId: 'm1', token: 'sess-1', socket: residentSocket(botId), max: 8, model: 'opus' });
+      expect(parsed.command.slice(0, 5)).toEqual(['claude-w', '--model', 'opus', '--settings', expect.stringMatching(/settings\.json$/)]);
+      expect(parsed.command).toEqual(expect.arrayContaining(['--effort', 'high', '--permission-mode', 'bypassPermissions']));
+      expect(parsed.command).not.toContain('--print');
+      expect(parsed.command).not.toContain('hi');
+      expect(inv.stdinInput).toBe('hi\n');
+      expect(inv.env['WB_TMUX_BIN']).toMatch(/tmux$/);
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  });
+
+  it('answers through the claude it keeps running, continues it, and types a message into a running turn', async () => {
+    const dataDir = tempDir('wb-res-run-');
+    const claudeDir = join(dataDir, 'claude-config');
+    process.env['CLAUDE_CONFIG_DIR'] = claudeDir;
+    process.env['WB_CLAUDE_COMMAND'] = `${process.execPath} ${FAKE_TUI}`;
+    const { store, handler, cards } = makeHandler(dataDir);
+    const text = () => cards.map((entry) => entry.card).join('\n');
+    const idle = () => !(handler as unknown as { activeSessions: Map<string, unknown> }).activeSessions.size;
+    try {
+      await handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: 'hello' });
+      await waitFor(() => text().includes('echo: hello') && idle());
+      const token = store.getContinuation(botId, 'u1', 't1', 'claude-code');
+      expect(token).toMatch(/^[0-9a-f-]{36}$/);
+
+      // handleMessage returns when the run is over; the third message comes while the second runs.
+      const second = handler.handleMessage({ eventId: 'e2', userOpenId: 'u1', threadId: 't1', messageId: 'm2', text: 'SLOW second' });
+      await waitFor(() => !idle());
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await handler.handleMessage({ eventId: 'e3', userOpenId: 'u1', threadId: 't1', messageId: 'm3', text: 'typed ahead' });
+      expect(text()).toContain('已送进正在跑的会话');
+      await second;
+      await waitFor(() => text().includes('echo: typed ahead') && idle());
+      expect(text()).toContain('echo: SLOW second');
+      expect(store.getContinuation(botId, 'u1', 't1', 'claude-code')).toBe(token);
+      // One claude for the whole conversation.
+      expect(readFileSync(join(claudeDir, 'launches.log'), 'utf8').trim().split('\n')).toHaveLength(1);
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  }, 60_000);
+});
+
+async function waitFor(check: () => boolean, ms = 30_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('timed out');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}

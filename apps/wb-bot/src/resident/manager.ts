@@ -1,0 +1,290 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { delimiter, isAbsolute, join } from 'node:path';
+import {
+  appendAhead,
+  listResidentRecords,
+  readResidentRecord,
+  removeResidentRecord,
+  residentDir,
+  residentKey,
+  residentPaneTarget,
+  residentRecordPath,
+  residentSessionName,
+  residentSocket,
+  writeResidentRecord,
+  type ResidentOwner,
+  type ResidentRecord,
+} from '../../../../packages/core/src/resident/registry.js';
+import { Tmux, tmuxBinary, tmuxRunner, writeTmuxConfig } from '../../../../packages/core/src/resident/tmux.js';
+import { findClaudeUnder, readClaudeProcessState, readProcessTable, transcriptPath, type ClaudeProcessState } from '../../../../packages/core/src/resident/claude-files.js';
+import { TranscriptReader } from '../../../../packages/core/src/resident/transcript.js';
+import { SideTurnCollector, type SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
+
+/**
+ * WB_CLAUDE_BACKEND: `resident` (default) keeps each conversation's claude running in tmux and
+ * types the messages into it; `print` runs `claude -p` per message as before. Without tmux the
+ * bot falls back to `print`.
+ */
+export function claudeBackendSetting(env: NodeJS.ProcessEnv = process.env): 'resident' | 'print' {
+  return (env['WB_CLAUDE_BACKEND'] ?? '').trim().toLowerCase() === 'print' ? 'print' : 'resident';
+}
+
+function positiveInt(raw: string | undefined, fallback: number): number {
+  const value = Number.parseInt(raw ?? '', 10);
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+/** Most claudes kept running at once (WB_RESIDENT_MAX, default 8). */
+export function residentMax(env: NodeJS.ProcessEnv = process.env): number {
+  return positiveInt(env['WB_RESIDENT_MAX'], 8);
+}
+
+/** Minutes a claude may sit idle before it is stopped (WB_RESIDENT_IDLE_MINUTES, default 120). */
+export function residentIdleMinutes(env: NodeJS.ProcessEnv = process.env): number {
+  return positiveInt(env['WB_RESIDENT_IDLE_MINUTES'], 120);
+}
+
+/** The tmux binary as an absolute path when it can be found on PATH, so runs started by a service find it too. */
+export function resolveTmux(env: NodeJS.ProcessEnv = process.env): string | null {
+  const bin = tmuxBinary(env);
+  const candidates = isAbsolute(bin) ? [bin] : (env['PATH'] ?? '').split(delimiter).filter(Boolean).map((dir) => join(dir, bin));
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      execFileSync(candidate, ['-V'], { stdio: 'ignore' });
+      return candidate;
+    } catch {
+      // not runnable
+    }
+  }
+  return null;
+}
+
+export type ResidentPaths = { dir: string; socket: string; tmuxConfig: string; tmuxBin: string };
+
+/** A claude running in one of the user's own tmux panes, that /adopt can take over. */
+export type LivePane = { pane: string; where: string; state: ClaudeProcessState };
+
+/** The bot side of resident claudes: where they are kept, and what the bot does to them between turns. */
+export class ResidentClaudes {
+  readonly paths: ResidentPaths;
+  private readonly tmux: Tmux;
+  /** The user's own tmux server (default socket), where adopted claudes run. */
+  private readonly userTmux: Tmux;
+  private readonly tmuxBin: string;
+  private readonly watches = new Map<string, { path: string; reader: TranscriptReader; collector: SideTurnCollector; afterRun: string | null }>();
+
+  constructor(dataDir: string, botId: string, tmuxBin: string) {
+    const dir = residentDir(dataDir, botId);
+    const tmuxConfig = writeTmuxConfig(join(dir, 'tmux.conf'));
+    const socket = residentSocket(botId);
+    this.paths = { dir, socket, tmuxConfig, tmuxBin };
+    this.tmux = new Tmux(tmuxRunner({ socket, config: tmuxConfig, bin: tmuxBin }));
+    this.userTmux = new Tmux(tmuxRunner({ bin: tmuxBin }));
+    this.tmuxBin = tmuxBin;
+  }
+
+  /** The server of an adopted pane, as recorded when it was adopted. */
+  private adoptedTmux(record: ResidentRecord): Tmux {
+    return new Tmux(tmuxRunner({ socketPath: record.adopted!.socket, bin: this.tmuxBin }));
+  }
+
+  keyFor(userOpenId: string, threadId: string, botId: string): string {
+    return residentKey(botId, userOpenId, threadId);
+  }
+
+  record(key: string): ResidentRecord | null {
+    return readResidentRecord(residentRecordPath(this.paths.dir, key));
+  }
+
+  /** A turn of this conversation's claude is running now. */
+  turnRunning(key: string): boolean {
+    const turn = this.record(key)?.turn;
+    return Boolean(turn && !turn.endedAt);
+  }
+
+  /** The tmux server and pane a record's claude runs in. */
+  private paneOf(record: ResidentRecord): { tmux: Tmux; target: string } {
+    return { tmux: record.adopted ? this.adoptedTmux(record) : this.tmux, target: residentPaneTarget(record) };
+  }
+
+  /** The record's pane is there and its process has not exited. */
+  private async alive(record: ResidentRecord): Promise<boolean> {
+    if (!record.adopted) return this.tmux.hasSession(record.name);
+    const pane = await this.adoptedTmux(record).paneInfo(record.adopted.pane);
+    return Boolean(pane && !pane.dead);
+  }
+
+  /**
+   * Types a message into the running turn's claude, which takes it after its current step. The
+   * bridge of that turn is told first, so the card stays open until claude has answered it.
+   */
+  async typeAhead(key: string, text: string): Promise<void> {
+    const record = this.record(key);
+    if (!record || !(await this.alive(record))) throw new Error('claude is not running');
+    const { tmux, target } = this.paneOf(record);
+    if (await tmux.bracketedPaste(target) === false) throw new Error('claude is not reading input');
+    appendAhead(this.paths.dir, key, text);
+    await tmux.paste(target, text);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await tmux.sendKeys(target, 'Enter');
+  }
+
+  /**
+   * Types a slash command into the conversation's claude when it is running and idle, with no
+   * card (/idlecompact). False when there is no such claude, and for an adopted one: the user's
+   * own claude is theirs to compact.
+   */
+  async typeWhenIdle(key: string, text: string): Promise<boolean> {
+    const record = this.record(key);
+    if (!record || record.adopted || (record.turn && !record.turn.endedAt) || !record.claudePid) return false;
+    if (!(await this.alive(record))) return false;
+    const { tmux, target } = this.paneOf(record);
+    const state = readClaudeProcessState(record.claudePid);
+    if (!state || state.status === 'busy' || await tmux.bracketedPaste(target) === false) return false;
+    await tmux.paste(target, text);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await tmux.sendKeys(target, 'Enter');
+    return true;
+  }
+
+  /**
+   * Stops claudes idle longer than `idleMs`, and forgets records whose pane is gone. A turn the
+   * bot is not running (its bridge died) is marked over. Adopted claudes are never stopped.
+   */
+  async reap(idleMs: number, activeRunIds: ReadonlySet<string>, now = Date.now()): Promise<string[]> {
+    const live = new Set(await this.tmux.listSessions());
+    const stopped: string[] = [];
+    for (const record of listResidentRecords(this.paths.dir)) {
+      if (record.adopted ? !(await this.alive(record)) : !live.has(record.name)) {
+        removeResidentRecord(this.paths.dir, record.key);
+        continue;
+      }
+      if (record.turn && !record.turn.endedAt && !activeRunIds.has(record.turn.runId)) {
+        record.turn = { ...record.turn, endedAt: now };
+        writeResidentRecord(this.paths.dir, record);
+      }
+      const running = record.turn && !record.turn.endedAt;
+      if (record.adopted || running || now - record.lastUsedAt < idleMs) continue;
+      await this.tmux.killSession(record.name);
+      removeResidentRecord(this.paths.dir, record.key);
+      stopped.push(record.name);
+    }
+    return stopped;
+  }
+
+  /** At startup: stops claudes on the bot's tmux server that no record knows about. */
+  async reconcile(): Promise<string[]> {
+    const known = new Set(listResidentRecords(this.paths.dir).map((record) => record.name));
+    const orphans = (await this.tmux.listSessions()).filter((name) => name.startsWith('wb-') && !known.has(name));
+    for (const name of orphans) await this.tmux.killSession(name);
+    return orphans;
+  }
+
+  /** The conversation's screen as tmux shows it, with colours; null when its claude is not running. */
+  async screen(key: string): Promise<{ text: string; width: number; height: number } | null> {
+    const record = this.record(key);
+    if (!record || !(await this.alive(record))) return null;
+    const { tmux, target } = this.paneOf(record);
+    try {
+      const [text, size] = await Promise.all([tmux.capture(target, { escapes: true, asShown: true }), tmux.paneSize(target)]);
+      return { text, width: size?.width ?? 0, height: size?.height ?? 0 };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Stops the conversation's claude now (it restarts with --resume on the next message). An
+   * adopted claude is only let go: it runs on in the user's tmux.
+   */
+  async stop(key: string): Promise<void> {
+    if (!this.record(key)?.adopted) await this.tmux.killSession(residentSessionName(key));
+    removeResidentRecord(this.paths.dir, key);
+  }
+
+  /** The claudes running in the user's own tmux panes, other than ones already adopted by this bot. */
+  async livePanes(): Promise<LivePane[]> {
+    const taken = new Set(listResidentRecords(this.paths.dir).flatMap((record) => (record.adopted ? [record.adopted.pane] : [])));
+    const panes = (await this.userTmux.listPanes()).filter((pane) => !taken.has(pane.pane));
+    if (panes.length === 0) return [];
+    const table = readProcessTable();
+    return panes.flatMap((pane) => {
+      const state = findClaudeUnder(pane.pid, process.env, table);
+      return state ? [{ pane: pane.pane, where: pane.where, state }] : [];
+    });
+  }
+
+  /**
+   * Hands the conversation to the claude in a pane of the user's tmux: its own claude, if any,
+   * is stopped, and from now on turns type into that pane. Null when the pane has no claude now.
+   */
+  async adopt(key: string, pane: string, owner: ResidentOwner, replyTo: string, now = Date.now()): Promise<ClaudeProcessState | null> {
+    const info = await this.userTmux.paneInfo(pane);
+    const state = info && !info.dead ? findClaudeUnder(info.pid) : null;
+    const socket = state ? await this.userTmux.socketPath() : null;
+    if (!state || !socket) return null;
+    await this.stop(key);
+    writeResidentRecord(this.paths.dir, {
+      key,
+      name: `adopted-${key}`,
+      cwd: state.cwd,
+      launchHash: 'adopted',
+      sessionId: state.sessionId,
+      claudePid: state.pid,
+      createdAt: now,
+      lastUsedAt: now,
+      turn: null,
+      adopted: { pane, socket },
+      replyTo,
+      owner,
+    });
+    return state;
+  }
+
+  /** Lets go of an adopted claude; false when the conversation has none. */
+  detach(key: string): boolean {
+    if (!this.record(key)?.adopted) return false;
+    removeResidentRecord(this.paths.dir, key);
+    return true;
+  }
+
+  /**
+   * Turns of resident claudes that no run of the bot started (typed in the terminal, or a
+   * background task reporting back), each once it is over. Call it every few seconds.
+   */
+  sideTurns(now = Date.now()): Array<{ record: ResidentRecord; turn: SideTurn }> {
+    const found: Array<{ record: ResidentRecord; turn: SideTurn }> = [];
+    const keys = new Set<string>();
+    for (const record of listResidentRecords(this.paths.dir)) {
+      keys.add(record.key);
+      const state = record.claudePid ? readClaudeProcessState(record.claudePid) : null;
+      if (!state) continue;
+      const path = transcriptPath(state.cwd, state.sessionId);
+      const turn = record.turn;
+      let watch = this.watches.get(record.key);
+      if (!watch || watch.path !== path) {
+        // From what is written from now on; what was there before is not news.
+        watch = { path, reader: new TranscriptReader(path, TranscriptReader.sizeOf(path)), collector: new SideTurnCollector(), afterRun: turn?.runId ?? null };
+        this.watches.set(record.key, watch);
+      }
+      if (turn && !turn.endedAt) {
+        watch.collector.reset();
+        watch.afterRun = null;
+        continue;
+      }
+      if (turn && watch.afterRun !== turn.runId) {
+        // A run of the bot just ended: go on from where it stopped reading.
+        const end = turn.transcriptEnd?.path === path ? turn.transcriptEnd.offset : TranscriptReader.sizeOf(path);
+        watch.reader = new TranscriptReader(path, end);
+        watch.collector.reset();
+        watch.afterRun = turn.runId;
+      }
+      for (const entry of watch.reader.read()) watch.collector.push(entry, now);
+      for (const turn of watch.collector.take(now)) found.push({ record, turn });
+    }
+    for (const key of this.watches.keys()) if (!keys.has(key)) this.watches.delete(key);
+    return found;
+  }
+}

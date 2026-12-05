@@ -45,6 +45,8 @@ export type CommandContext = {
   muteRegistry?: MuteRegistry;
   /** WB_CLAUDE_CONSENT_LEVEL; the ceiling for /mode. */
   defaultConsentLevel?: string;
+  /** claude runs kept in tmux, so /mode ask and /mode edits can ask on cards. */
+  claudeAsksInChat?: boolean;
   /** The Feishu chat the command came from; /cron posts its runs there. */
   chatId?: string;
   chatType?: string;
