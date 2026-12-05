@@ -90,7 +90,8 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
 
   // Without bracketed paste the newlines of the prompt would go in as Enter presses.
   const pasteWaitStart = clock.now();
-  while (!await tmux.bracketedPaste(target)) {
+  // null: tmux too old to tell; claude was ready when the session was.
+  while (await tmux.bracketedPaste(target) === false) {
     if (clock.now() - pasteWaitStart > PASTE_READY_MS) {
       const screen = await tmux.capture(target).catch(() => '');
       emit({ type: 'error', message: `claude 现在不在等输入, 没有发出这条消息${screen ? `\n${screenTail(screen)}` : ''}`, code: 'crashed', recoverable: true });

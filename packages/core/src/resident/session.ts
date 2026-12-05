@@ -28,6 +28,8 @@ export function launchHash(command: readonly string[], cwd: string, env: NodeJS.
 
 export type StartupDialog = 'trust' | 'bypass';
 const DIALOG_RETRY_MS = 3000;
+/** tmux before 3.7 cannot tell when the input box is up; claude idle this long stands in for it. */
+const READY_SETTLE_MS = 2000;
 
 /**
  * Screens claude shows before it takes input. The trust prompt and the bypass-permissions warning
@@ -159,6 +161,7 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
   const startedAt = clock.now();
   const timeout = options.startupTimeoutMs ?? 60_000;
   let answered = null as { dialog: StartupDialog; at: number } | null;
+  let idleSince: number | null = null;
   while (true) {
     const pane = await tmux.paneInfo(target);
     // A dead pane's last output is in the scrollback.
@@ -178,7 +181,10 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
     } else {
       const state = findClaude(pane.pid);
       // The state file is written before the input box is up; bracketed paste comes on with it.
-      if (state && state.status !== 'busy' && await tmux.bracketedPaste(target)) {
+      const paste = state && state.status !== 'busy' ? await tmux.bracketedPaste(target) : false;
+      if (paste === null) idleSince ??= clock.now();
+      else idleSince = null;
+      if (state && (paste === true || (paste === null && clock.now() - idleSince! >= READY_SETTLE_MS))) {
         const record: ResidentRecord = {
           key,
           name,
