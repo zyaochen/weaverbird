@@ -14,6 +14,7 @@ import { archiveCurrentSession } from './sessions.js';
  */
 
 export const ADOPT_SESSION_ACTION = 'adopt_session';
+export const ADOPT_PANE_ACTION = 'adopt_pane';
 const LIST_LIMIT = 8;
 const TITLE_MAX = 40;
 /** A session written to this recently may still be open in a terminal. */
@@ -175,6 +176,17 @@ function findByPrefix(cwd: string, prefix: string, env?: NodeJS.ProcessEnv): Loc
   return newestSessions(files, Number.MAX_SAFE_INTEGER, true);
 }
 
+/** A claude running now in a pane of the user's tmux. */
+export type LiveSession = { pane: string; where: string; sessionId: string; cwd: string; title: string; busy: boolean };
+
+/** The title /adopt shows for a session: its own title, or the first thing typed into it. */
+export function sessionTitle(cwd: string, sessionId: string, env?: NodeJS.ProcessEnv): string {
+  const path = join(claudeProjectDir(cwd, env), `${sessionId}.jsonl`);
+  if (!existsSync(path)) return '(新会话)';
+  const size = statSync(path).size;
+  return size > 0 ? readSession({ path, id: sessionId, mtimeMs: 0, size, projectCwd: cwd })?.title ?? '(没有标题)' : '(新会话)';
+}
+
 function pad(n: number): string {
   return String(n).padStart(2, '0');
 }
@@ -215,9 +227,21 @@ function introText(listing: AdoptListing, fellBack: boolean): string {
   return `${why}接上后这个对话切到会话所在目录, 下一条消息接着它聊:`;
 }
 
-export function renderAdoptCard(listing: AdoptListing, nowMs = Date.now(), wantAll = false): Record<string, unknown> {
+export function renderAdoptCard(listing: AdoptListing, nowMs = Date.now(), wantAll = false, live: LiveSession[] = []): Record<string, unknown> {
   const { cwd, currentId } = listing;
   const elements: Array<Record<string, unknown>> = [];
+  if (live.length > 0) {
+    elements.push({ tag: 'markdown', content: '电脑上 tmux 里正在跑的 claude, 接管后在这里发的消息直接打进那个窗格, 电脑上打的也会同步过来:', text_size: 'notation' });
+    for (const session of live) {
+      elements.push({
+        tag: 'column_set',
+        columns: [
+          { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', content: `**${session.title}**\n\`${session.where}\` · ${shortCwd(session.cwd)}${session.busy ? ' · 正在干活' : ''}` }] },
+          { tag: 'column', width: 'auto', vertical_align: 'center', elements: [buttonRow([callbackButton('接管', { action: ADOPT_PANE_ACTION, requestId: session.pane })])] },
+        ],
+      });
+    }
+  }
   if (currentId) {
     elements.push({ tag: 'markdown', content: `这个对话现在的会话, 回电脑接着用:\n\`${resumeCommand(cwd, currentId)}\`` });
   }
@@ -281,4 +305,30 @@ export function adoptLocalSession(scope: AdoptScope, cwd: string, key: string, o
     ...(archived ? [`刚才的会话存为「${archived}」, /switch ${archived} 可以切回去`] : []),
     `回电脑接着用: \`${resumeCommand(dir.path, target.id)}\``,
   ].join('\n');
+}
+
+/**
+ * Binds the thread to the session of a claude running in a pane: the current claude-code session
+ * is saved like /new does, the thread's cwd becomes the pane's, and the session is continued from
+ * there. The caller then hands the pane to the conversation. Returns the reply, or an error.
+ */
+export function adoptLiveSession(scope: AdoptScope, cwd: string, live: Pick<LiveSession, 'sessionId' | 'cwd' | 'title' | 'where'>, options: { nowMs?: number } = {}): { ok: boolean; text: string } {
+  const dir = validateCwd(live.cwd, [live.cwd], CWD_DENYLIST);
+  if (!dir.ok) return { ok: false, text: `「${live.title}」所在的目录 ${live.cwd} 现在不能用 (${dir.reason}), 接不上` };
+  const { store, botId, userOpenId, threadId } = scope;
+  const current = store.getContinuation(botId, userOpenId, threadId, 'claude-code');
+  const archived = current === live.sessionId ? null : archiveCurrentSession(scope, 'claude-code', options.nowMs);
+  store.setCurrentAgent(botId, userOpenId, threadId, 'claude-code');
+  store.setCurrentCwd(botId, userOpenId, threadId, dir.path);
+  store.upsertContinuation(botId, userOpenId, threadId, 'claude-code', live.sessionId);
+  return {
+    ok: true,
+    text: [
+      `已接管电脑上的「${live.title}」(tmux ${live.where}), 在这里发的消息会打进那个窗格`,
+      '电脑上直接打的回合, 做完后会同步到这个对话; 两边都能接着打',
+      ...(dir.path !== cwd ? [`工作目录切到了 ${shortCwd(dir.path)}`] : []),
+      ...(archived ? [`刚才的会话存为「${archived}」, /switch ${archived} 可以切回去`] : []),
+      '断开: /detach (电脑上的 claude 继续跑)',
+    ].join('\n'),
+  };
 }

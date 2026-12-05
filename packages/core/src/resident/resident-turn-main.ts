@@ -2,8 +2,8 @@
 import { fileURLToPath } from 'node:url';
 import { isEntryModule } from '../util/entry-module.js';
 import type { AgentEvent } from '../agent/types.js';
-import { residentRecordPath } from './registry.js';
-import { ensureResidentSession, ResidentStartError } from './session.js';
+import { readResidentRecord, removeResidentRecord, residentRecordPath } from './registry.js';
+import { attachAdoptedPane, ensureResidentSession, ResidentStartError } from './session.js';
 import { Tmux, tmuxRunner } from './tmux.js';
 import { runResidentTurn } from './turn.js';
 
@@ -115,7 +115,25 @@ export async function runResidentTurnMain(args: ResidentTurnArgs, prompt: string
   const log = (line: string) => process.stderr.write(`[resident] ${line}\n`);
   const tmux = new Tmux(tmuxRunner({ socket: args.socket, config: args.tmuxConfig }));
   const name = `wb-${args.key}`;
+  const turn = { runId: args.runId, replyMessageId: args.replyId, sourceMessageId: args.sourceId };
   try {
+    // A claude the user runs in their own tmux, taken over with /adopt.
+    const existing = readResidentRecord(residentRecordPath(args.dir, args.key));
+    // /new, /switch and the like moved the conversation to another session: let the pane go.
+    if (existing?.adopted && (args.token ?? null) !== existing.sessionId) {
+      log('the conversation left the adopted session; letting the pane go');
+      removeResidentRecord(args.dir, args.key);
+    } else if (existing?.adopted) {
+      const userTmux = new Tmux(tmuxRunner({ socketPath: existing.adopted.socket }));
+      const attached = args.fork ? null : await attachAdoptedPane({ tmux: userTmux, dir: args.dir, record: existing });
+      if (attached) {
+        const result = await runResidentTurn({ tmux: userTmux, dir: args.dir, record: attached.record, state: attached.state, prompt, turn, emit, stopped, log });
+        return result === 'done' || result === 'stopped' ? 0 : 1;
+      }
+      // Gone from the computer (or a /fork, which needs a claude of its own): go on with the session here.
+      log(args.fork ? 'forking an adopted session in a claude of the bot' : 'the adopted claude is gone; resuming its session in a claude of the bot');
+      removeResidentRecord(args.dir, args.key);
+    }
     const { record, state } = await ensureResidentSession({
       tmux,
       dir: args.dir,
@@ -135,7 +153,7 @@ export async function runResidentTurnMain(args: ResidentTurnArgs, prompt: string
       record,
       state,
       prompt,
-      turn: { runId: args.runId, replyMessageId: args.replyId, sourceMessageId: args.sourceId },
+      turn,
       ...(args.model ? { model: args.model } : {}),
       emit,
       stopped,

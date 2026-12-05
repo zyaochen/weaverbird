@@ -24,6 +24,7 @@ import { loadApprovalCodeOwnerConfig } from './config/approval-code-owners.js';
 import { startBotHeartbeat } from './heartbeat/bot-heartbeat.js';
 import { IdleRestartWatcher } from './service-restart.js';
 import { runUpgradeCommand } from './cli/upgrade.js';
+import { runHooksCommand } from './cli/hooks.js';
 import { UpdateNotifier, noticeRecipients } from './upgrade/update-notice.js';
 import { npmResolveVersion } from './upgrade/upgrade.js';
 import { runningVersion } from './upgrade/version.js';
@@ -45,6 +46,9 @@ async function main(): Promise<void> {
   }
   if (cliArgs.command === 'cron') {
     process.exit(runCronCommand(cliArgs.cronArgs ?? [], withResidentTurn(process.env)));
+  }
+  if (cliArgs.command === 'hooks') {
+    process.exit(runHooksCommand(cliArgs.hookArgs?.[0]));
   }
   if (cliArgs.command === 'init') {
     process.exit(await runInitCommand({ ...(cliArgs.botId ? { botId: cliArgs.botId } : {}), force: cliArgs.force === true }, resolveConfigDir()));

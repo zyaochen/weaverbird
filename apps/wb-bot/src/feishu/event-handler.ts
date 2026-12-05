@@ -72,7 +72,10 @@ import { isMissingClaudeSession, restoreLegacyClaudeSession } from './claude-ses
 import { residentTurnArgs, residentTurnMainPath } from '../../../../packages/core/src/resident/resident-turn-main.js';
 import { claudeBackendSetting, residentIdleMinutes, residentMax, resolveTmux, ResidentClaudes } from '../resident/manager.js';
 import { loadTerminalSecret, TerminalServer, terminalSecretPath, terminalSettings } from '../terminal/server.js';
-import { ADOPT_SESSION_ACTION, adoptListing, adoptLocalSession, renderAdoptCard } from '../commands/adopt.js';
+import type { ResidentRecord } from '../../../../packages/core/src/resident/registry.js';
+import type { SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
+import { claudeHooksInstalled } from '../cli/hooks.js';
+import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, adoptListing, adoptLiveSession, adoptLocalSession, renderAdoptCard, sessionTitle, type LiveSession } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
 import type { ApiMessageItem } from '@larksuiteoapi/node-sdk';
@@ -771,6 +774,7 @@ export class EventHandler {
   /** Claudes kept running in tmux (WB_CLAUDE_BACKEND, default); absent when claude runs as `claude -p`. */
   private readonly residentClaudes?: ResidentClaudes;
   private residentReapTimer: ReturnType<typeof setInterval> | null = null;
+  private sideTurnTimer: ReturnType<typeof setInterval> | null = null;
   /** Read-only web view of the resident claudes (WB_TERMINAL_*). */
   private terminal: TerminalServer | null = null;
   private staleRunSweepInFlight = false;
@@ -858,6 +862,18 @@ export class EventHandler {
         .catch((error: unknown) => logger.warn({ error }, 'resident claude reap failed'));
     }, 60_000);
     this.residentReapTimer.unref?.();
+    this.sideTurnTimer = setInterval(() => {
+      let found: ReturnType<ResidentClaudes['sideTurns']> = [];
+      try {
+        found = resident.sideTurns();
+      } catch (error) {
+        logger.warn({ error }, 'reading resident claude transcripts failed');
+      }
+      for (const { record, turn } of found) {
+        this.postSideTurn(record, turn).catch((error: unknown) => logger.warn({ key: record.key, error }, 'posting a turn from the computer failed'));
+      }
+    }, 2000);
+    this.sideTurnTimer.unref?.();
     logger.info({ socket: resident.paths.socket, tmux: tmuxBin }, 'claude conversations stay running in tmux');
     const settings = terminalSettings();
     if (settings.enabled) {
@@ -943,6 +959,10 @@ export class EventHandler {
     if (this.residentReapTimer) {
       clearInterval(this.residentReapTimer);
       this.residentReapTimer = null;
+    }
+    if (this.sideTurnTimer) {
+      clearInterval(this.sideTurnTimer);
+      this.sideTurnTimer = null;
     }
     void this.terminal?.stop();
     this.terminal = null;
@@ -1276,6 +1296,11 @@ export class EventHandler {
     const carryMatch = trimmedText.match(/^\/new\s+--carry(?:\s+([\s\S]+))?$/);
     if (carryMatch) {
       await this.handleCarry(event, carryMatch[1]?.trim());
+      return;
+    }
+
+    if (/^\/detach\s*$/.test(trimmedText)) {
+      await this.handleDetach(event);
       return;
     }
 
@@ -3715,8 +3740,76 @@ export class EventHandler {
     }
     const currentId = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, 'claude-code');
     const wantAll = subcommand === 'all';
-    const cardId = await this.feishu.replyCard(event.messageId, renderAdoptCard(adoptListing(cwd, currentId, wantAll), Date.now(), wantAll));
+    const live = await this.liveSessions();
+    const cardId = await this.feishu.replyCard(event.messageId, renderAdoptCard(adoptListing(cwd, currentId, wantAll), Date.now(), wantAll, live));
     rememberBounded(this.adoptCards, cardId, { userOpenId: event.userOpenId, threadId: event.threadId, cwd });
+  }
+
+  /** claudes running in the owner's own tmux panes, for /adopt to take over. */
+  private async liveSessions(): Promise<LiveSession[]> {
+    if (!this.residentClaudes) return [];
+    try {
+      return (await this.residentClaudes.livePanes()).map(({ pane, where, state }) => ({
+        pane,
+        where,
+        sessionId: state.sessionId,
+        cwd: state.cwd,
+        title: sessionTitle(state.cwd, state.sessionId),
+        busy: state.status === 'busy',
+      }));
+    } catch (error) {
+      logger.warn({ error }, 'listing claudes in tmux failed');
+      return [];
+    }
+  }
+
+  private async handleAdoptPaneAction(event: CardActionEvent, origin: { userOpenId: string; threadId: string; cwd: string }): Promise<Record<string, unknown>> {
+    const resident = this.residentClaudes;
+    const pane = event.requestId!;
+    const live = (await this.liveSessions()).find((session) => session.pane === pane);
+    if (!resident || !live) return { toast: { type: 'info', content: '那个窗格里的 claude 已经不在了, 重新发 /adopt' } };
+    const scope = this.adoptScope(origin.userOpenId, origin.threadId);
+    const bound = adoptLiveSession(scope, origin.cwd, live);
+    if (!bound.ok) return { toast: { type: 'error', content: bound.text } };
+    const key = resident.keyFor(origin.userOpenId, origin.threadId, this.botId);
+    const owner = {
+      dataDir: this.runnerConfig?.dataDir ?? this.alertDataDir,
+      botId: this.botId,
+      sessionId: this.sessionIdFor(origin.userOpenId, origin.threadId),
+      userOpenId: origin.userOpenId,
+      threadId: origin.threadId,
+      agentId: 'claude-code',
+    };
+    if (!(await resident.adopt(key, pane, owner, event.messageId))) return { toast: { type: 'info', content: '那个窗格里的 claude 已经不在了, 重新发 /adopt' } };
+    this.adoptCards.delete(event.messageId);
+    const hooks = claudeHooksInstalled() ? [] : ['那边的权限确认要弹卡的话, 在电脑上运行一次 `wb-bot hooks install`'];
+    const text = [bound.text, ...hooks].join('\n');
+    const card = renderCard({ ...createInitialState('system', 'Weaverbird', 'bot'), text, includeMeta: false, terminalState: 'done' });
+    return { toast: { type: 'success', content: '已接管' }, card: { type: 'raw', data: card } };
+  }
+
+  private async handleDetach(event: MessageEvent): Promise<void> {
+    if (!this.owners.isOwner(event.userOpenId)) {
+      await this.replySystemCard(event.messageId, GUEST_REFUSAL);
+      return;
+    }
+    const resident = this.residentClaudes;
+    const detached = resident?.detach(resident.keyFor(event.userOpenId, event.threadId, this.botId)) ?? false;
+    await this.replySystemCard(event.messageId, detached
+      ? '已断开, 电脑上的 claude 继续跑。这个对话的下一条消息由机器人自己的 claude 接着这个会话, 两边不要同时用'
+      : '这个对话没有接管电脑上的 claude');
+  }
+
+  /** A turn of a resident claude that no run started (typed on the computer, a background task's report), posted to its conversation. */
+  private async postSideTurn(record: ResidentRecord, turn: SideTurn): Promise<void> {
+    const target = record.turn?.replyMessageId ?? record.replyTo;
+    if (!target) return;
+    const clip = (text: string, max: number) => ([...text].length <= max ? text : `${[...text].slice(0, max).join('')}…`);
+    const reply = clip(turn.text.trim(), 4000) || '(没有文字回复)';
+    const text = turn.kind === 'task'
+      ? `📬 后台任务有结果了\n\n${reply}`
+      : `💻 电脑上的一轮\n${clip(turn.prompt, 300).split('\n').map((line) => `> ${line}`).join('\n')}\n\n${reply}`;
+    await this.feishu.replyCard(target, renderCard({ ...createInitialState('system', 'Weaverbird', 'bot'), text, includeMeta: false, terminalState: 'done' }));
   }
 
   private adoptScope(userOpenId: string, threadId: string) {
@@ -3729,6 +3822,7 @@ export class EventHandler {
     if (origin.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发 /adopt 的人能接' } };
     if (!this.owners.isOwner(event.userOpenId)) return { toast: { type: 'error', content: GUEST_REFUSAL } };
     if (this.activeSessionsForThread(origin.userOpenId, origin.threadId).length > 0) return { toast: { type: 'info', content: ADOPT_BUSY } };
+    if (event.action === ADOPT_PANE_ACTION) return this.handleAdoptPaneAction(event, origin);
     const text = adoptLocalSession(this.adoptScope(origin.userOpenId, origin.threadId), origin.cwd, event.requestId);
     this.adoptCards.delete(event.messageId);
     const card = renderCard({ ...createInitialState('system', 'Weaverbird', 'bot'), text, includeMeta: false, terminalState: 'done' });
@@ -3818,7 +3912,7 @@ export class EventHandler {
       return { toast: { type: 'info', content: 'duplicate' } };
     }
     // M13-H: 未知 action 提前动手, 给用户真话不是 "duplicate".
-    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, CWD_WAIT_SKIP_ACTION, ADOPT_SESSION_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
+    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, CWD_WAIT_SKIP_ACTION, ADOPT_SESSION_ACTION, ADOPT_PANE_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
     if (!KNOWN_ACTIONS.has(event.action)) {
       logger.warn({ action: event.action, messageId: event.messageId }, 'unknown card action');
       return { toast: { type: 'error', content: `未知操作: ${event.action}, 请联系 owner` } };
@@ -3830,7 +3924,7 @@ export class EventHandler {
     if (event.action === AGENT_ASK_ANSWER_ACTION) return this.handleAskAnswer(event);
     if (event.action === FOLLOW_UP_INTERRUPT_ACTION) return this.handleFollowUpInterrupt(event);
     if (event.action === CWD_WAIT_SKIP_ACTION) return this.handleCwdWaitSkip(event);
-    if (event.action === ADOPT_SESSION_ACTION) return this.handleAdoptAction(event);
+    if (event.action === ADOPT_SESSION_ACTION || event.action === ADOPT_PANE_ACTION) return this.handleAdoptAction(event);
     const reverseAtThreadId = this.reverseAtThreadIdFor(event);
     const clickedSession = this.activeSessionsByMessageId.get(event.messageId);
     logger.info({
