@@ -44,7 +44,7 @@ const SERVER_CONFIG = [
   'set -g history-limit 50000',
   'set -g remain-on-exit on',
   'set -g status off',
-  'set -g window-size manual',
+  // window-size manual is set on each session instead: in the config it makes tmux 3.4 exit.
   'set -g default-size 200x50',
   'set -sg escape-time 10',
 ].join('\n');
@@ -101,6 +101,8 @@ export class Tmux {
       '--',
       ...options.command,
     ]);
+    // Someone attaching to look does not resize claude's screen.
+    await this.run(['set-option', '-t', `=${options.name}`, 'window-size', 'manual']);
   }
 
   async killSession(name: string): Promise<void> {
@@ -174,9 +176,15 @@ export class Tmux {
   }
 
   /** The program in the pane has turned bracketed paste on: it is reading its input box. */
-  async bracketedPaste(target: string): Promise<boolean> {
+  /**
+   * Whether the pane's program has bracketed paste on, which claude turns on with its input box.
+   * null when tmux cannot tell: the format came in tmux 3.7, and older ones print nothing for it.
+   */
+  async bracketedPaste(target: string): Promise<boolean | null> {
     const result = await this.run(['display-message', '-p', '-t', target, '#{bracket_paste_flag}']);
-    return result.code === 0 && result.stdout.trim() === '1';
+    if (result.code !== 0) return false;
+    const flag = result.stdout.trim();
+    return flag === '' ? null : flag === '1';
   }
 
   async paneSize(target: string): Promise<{ width: number; height: number } | null> {

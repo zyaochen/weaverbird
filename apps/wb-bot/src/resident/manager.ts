@@ -124,7 +124,7 @@ export class ResidentClaudes {
     const record = this.record(key);
     if (!record || !(await this.alive(record))) throw new Error('claude is not running');
     const { tmux, target } = this.paneOf(record);
-    if (!(await tmux.bracketedPaste(target))) throw new Error('claude is not reading input');
+    if (await tmux.bracketedPaste(target) === false) throw new Error('claude is not reading input');
     appendAhead(this.paths.dir, key, text);
     await tmux.paste(target, text);
     await new Promise((resolve) => setTimeout(resolve, 200));
@@ -142,7 +142,7 @@ export class ResidentClaudes {
     if (!(await this.alive(record))) return false;
     const { tmux, target } = this.paneOf(record);
     const state = readClaudeProcessState(record.claudePid);
-    if (!state || state.status === 'busy' || !(await tmux.bracketedPaste(target))) return false;
+    if (!state || state.status === 'busy' || await tmux.bracketedPaste(target) === false) return false;
     await tmux.paste(target, text);
     await new Promise((resolve) => setTimeout(resolve, 200));
     await tmux.sendKeys(target, 'Enter');
