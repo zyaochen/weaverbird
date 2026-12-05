@@ -1,0 +1,214 @@
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { mapClaudeStreamEvent } from '../agent/claude-code.js';
+import type { AgentEvent } from '../agent/types.js';
+
+/**
+ * Reads what an interactive claude appends to its transcript and follows one turn of it. The
+ * records this relies on (Claude Code 2.1):
+ * - `user`: a prompt (string or text blocks), a tool result (tool_result blocks), or
+ *   `[Request interrupted by user…]` after Esc.
+ * - `assistant`: one record per content block, all of a message sharing `message.id` and usage.
+ * - `queue-operation`: `enqueue` (with the text) when a prompt is typed while a turn runs;
+ *   `dequeue` / `remove` when claude takes it.
+ * - `attachment` of type `queued_command`: a queued prompt claude took in the middle of a turn.
+ * - `system` / `turn_duration`: written when a turn ends.
+ */
+
+export type TranscriptRecord = Record<string, unknown>;
+
+export class TranscriptReader {
+  private carry = Buffer.alloc(0);
+
+  constructor(readonly path: string, public offset = 0) {}
+
+  /** The byte size of a transcript, 0 when it does not exist yet. */
+  static sizeOf(path: string): number {
+    try {
+      return statSync(path).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** The complete records appended since the last read; a line still being written waits. */
+  read(): TranscriptRecord[] {
+    if (!existsSync(this.path)) return [];
+    const size = TranscriptReader.sizeOf(this.path);
+    if (size < this.offset) {
+      // Rewritten from the start; nothing claude does, but do not read past the end.
+      this.offset = 0;
+      this.carry = Buffer.alloc(0);
+    }
+    if (size === this.offset) return [];
+    const chunk = Buffer.alloc(size - this.offset);
+    const fd = openSync(this.path, 'r');
+    try {
+      readSync(fd, chunk, 0, chunk.length, this.offset);
+    } finally {
+      closeSync(fd);
+    }
+    this.offset = size;
+    const data = Buffer.concat([this.carry, chunk]);
+    const end = data.lastIndexOf(0x0a);
+    if (end < 0) {
+      this.carry = data;
+      return [];
+    }
+    this.carry = data.subarray(end + 1);
+    const records: TranscriptRecord[] = [];
+    for (const line of data.subarray(0, end).toString('utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (parsed !== null && typeof parsed === 'object') records.push(parsed as TranscriptRecord);
+      } catch {
+        // not a record
+      }
+    }
+    return records;
+  }
+}
+
+const INTERRUPTED = /^\[Request interrupted by user/;
+const TASK_NOTIFICATION = /^<task-notification>/;
+
+function contentText(content: unknown): string | null {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return null;
+  const blocks = content as Array<{ type?: unknown; text?: unknown }>;
+  if (blocks.some((block) => block?.type === 'tool_result')) return null;
+  return blocks.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text as string).join('\n');
+}
+
+/** A prompt record: what someone typed (or a slash command's echo), not a tool result. */
+export function promptOf(record: TranscriptRecord): string | null {
+  if (record['type'] !== 'user' || record['isMeta'] === true || record['isSidechain'] === true) return null;
+  return contentText((record['message'] as { content?: unknown } | undefined)?.content);
+}
+
+function sameText(a: string, b: string): boolean {
+  const norm = (value: string) => value.replace(/\s+/g, ' ').trim();
+  return norm(a) === norm(b);
+}
+
+export type TurnOutcome =
+  | { kind: 'done' }
+  | { kind: 'interrupted' }
+  | { kind: 'error'; message: string };
+
+/**
+ * Follows a turn from the records after the prompt was typed: maps them to AgentEvents, counts
+ * prompts typed ahead into it and tells when it is over. With prompts typed ahead, the turn runs
+ * on until claude has taken them all.
+ */
+export class TurnTracker {
+  /** Our prompt (or one typed ahead) has reached claude. */
+  submitted = false;
+  outcome: TurnOutcome | null = null;
+  private readonly pending: string[] = [];
+  private readonly usage = new Map<string, { input: number; output: number }>();
+  private apiError: string | null = null;
+  private sawAssistant = false;
+  private readonly openTools = new Set<string>();
+
+  /** A prompt typed ahead while the turn runs: the turn waits for claude to take it. */
+  expect(text: string): void {
+    this.pending.push(text);
+  }
+
+  get pendingCount(): number {
+    return this.pending.length;
+  }
+
+  /** A tool call has no result yet: claude may be waiting on a permission prompt or a hook. */
+  get toolRunning(): boolean {
+    return this.openTools.size > 0;
+  }
+
+  /** Something of the turn has been written after the prompt. */
+  get started(): boolean {
+    return this.sawAssistant;
+  }
+
+  private take(text: string): void {
+    const index = this.pending.findIndex((item) => sameText(item, text));
+    if (index >= 0) this.pending.splice(index, 1);
+  }
+
+  push(record: TranscriptRecord): AgentEvent[] {
+    if (this.outcome) return [];
+    const type = record['type'];
+    if (type === 'queue-operation') {
+      const content = typeof record['content'] === 'string' ? record['content'] : '';
+      if (record['operation'] === 'enqueue' && content && !TASK_NOTIFICATION.test(content)) this.submitted = true;
+      return [];
+    }
+    if (type === 'attachment') {
+      const attachment = record['attachment'] as { type?: unknown; prompt?: unknown } | undefined;
+      if (attachment?.type === 'queued_command' && typeof attachment.prompt === 'string') this.take(attachment.prompt);
+      return [];
+    }
+    if (type === 'system') {
+      if (record['subtype'] === 'turn_duration' && record['isSidechain'] !== true && this.submitted && this.pending.length === 0) {
+        this.finish();
+      }
+      return [];
+    }
+    if (type === 'user') {
+      const prompt = promptOf(record);
+      if (prompt !== null) {
+        if (INTERRUPTED.test(prompt.trim())) {
+          if (this.submitted) this.outcome = { kind: 'interrupted' };
+          return [];
+        }
+        if (!TASK_NOTIFICATION.test(prompt.trim())) {
+          this.submitted = true;
+          this.take(prompt);
+        }
+        return [];
+      }
+      if (!this.submitted) return [];
+      const events = mapClaudeStreamEvent(record);
+      for (const event of events) if (event.type === 'tool_result') this.openTools.delete(event.id);
+      return events;
+    }
+    if (type === 'assistant') {
+      if (!this.submitted) return [];
+      this.sawAssistant = true;
+      const message = record['message'] as { id?: unknown; usage?: Record<string, unknown>; content?: unknown } | undefined;
+      const id = typeof message?.id === 'string' ? message.id : null;
+      const usage = message?.usage;
+      if (id && usage) {
+        this.usage.set(id, {
+          input: typeof usage['input_tokens'] === 'number' ? usage['input_tokens'] : 0,
+          output: typeof usage['output_tokens'] === 'number' ? usage['output_tokens'] : 0,
+        });
+      }
+      if (record['isApiErrorMessage'] === true) {
+        this.apiError = contentText(message?.content) ?? 'claude API error';
+        return [];
+      }
+      const events = mapClaudeStreamEvent(record);
+      for (const event of events) if (event.type === 'tool_use' && !event.subagentId) this.openTools.add(event.id);
+      return events;
+    }
+    return [];
+  }
+
+  /** Ends the turn now: claude went back to waiting without writing turn_duration (a local slash command). */
+  finish(): void {
+    if (this.outcome) return;
+    this.outcome = this.apiError ? { kind: 'error', message: this.apiError } : { kind: 'done' };
+  }
+
+  usageEvent(): AgentEvent | null {
+    if (this.usage.size === 0) return null;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    for (const entry of this.usage.values()) {
+      inputTokens += entry.input;
+      outputTokens += entry.output;
+    }
+    return { type: 'usage', inputTokens, outputTokens };
+  }
+}
