@@ -1,0 +1,209 @@
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { TranscriptReader, TurnTracker, type TranscriptRecord } from '../../packages/core/src/resident/transcript.js';
+import { detectStartupDialog, launchHash } from '../../packages/core/src/resident/session.js';
+import { parseResidentTurnArgs, residentTurnArgs } from '../../packages/core/src/resident/resident-turn-main.js';
+import {
+  readResidentRecord,
+  residentKey,
+  residentRecordPath,
+  withResidentTurn,
+  writeResidentRecord,
+} from '../../packages/core/src/resident/registry.js';
+
+let dir = '';
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'wb-resident-'));
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const user = (content: unknown): TranscriptRecord => ({ type: 'user', message: { role: 'user', content } });
+const assistant = (id: string, content: unknown[], extra: TranscriptRecord = {}): TranscriptRecord => ({
+  type: 'assistant',
+  message: { id, role: 'assistant', content, usage: { input_tokens: 7, output_tokens: 3 } },
+  ...extra,
+});
+const turnDuration: TranscriptRecord = { type: 'system', subtype: 'turn_duration', durationMs: 100, isSidechain: false };
+
+describe('TranscriptReader', () => {
+  it('returns complete lines only and keeps a line being written for the next read', () => {
+    const path = join(dir, 's.jsonl');
+    writeFileSync(path, '{"type":"user","n":1}\n{"type":"assi');
+    const reader = new TranscriptReader(path);
+    expect(reader.read()).toEqual([{ type: 'user', n: 1 }]);
+    appendFileSync(path, 'stant","n":2}\n');
+    expect(reader.read()).toEqual([{ type: 'assistant', n: 2 }]);
+    expect(reader.read()).toEqual([]);
+  });
+
+  it('starts from an offset and reads nothing from a missing file', () => {
+    const path = join(dir, 's.jsonl');
+    const reader = new TranscriptReader(path);
+    expect(reader.read()).toEqual([]);
+    writeFileSync(path, '{"a":1}\n');
+    const later = new TranscriptReader(path, TranscriptReader.sizeOf(path));
+    appendFileSync(path, '{"b":2}\n');
+    expect(later.read()).toEqual([{ b: 2 }]);
+  });
+
+  it('keeps a multi-byte character split across reads intact', () => {
+    const path = join(dir, 's.jsonl');
+    const line = Buffer.from('{"t":"潮汐"}\n', 'utf8');
+    writeFileSync(path, line.subarray(0, 8));
+    const reader = new TranscriptReader(path);
+    expect(reader.read()).toEqual([]);
+    appendFileSync(path, line.subarray(8));
+    expect(reader.read()).toEqual([{ t: '潮汐' }]);
+  });
+});
+
+describe('TurnTracker', () => {
+  it('maps a plain turn and ends it at turn_duration', () => {
+    const tracker = new TurnTracker();
+    const events = [
+      user('Reply PONG'),
+      { type: 'attachment', attachment: { type: 'skill_listing' } },
+      assistant('m1', [{ type: 'thinking', thinking: 'hm' }]),
+      assistant('m1', [{ type: 'text', text: 'PONG' }]),
+      turnDuration,
+    ].flatMap((record) => tracker.push(record));
+    expect(events).toEqual([{ type: 'thinking', delta: 'hm' }, { type: 'text', delta: 'PONG' }]);
+    expect(tracker.outcome).toEqual({ kind: 'done' });
+    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 7, outputTokens: 3 });
+  });
+
+  it('ignores what was written before the prompt', () => {
+    const tracker = new TurnTracker();
+    expect(tracker.push(assistant('old', [{ type: 'text', text: 'old answer' }]))).toEqual([]);
+    tracker.push(turnDuration);
+    expect(tracker.outcome).toBeNull();
+    expect(tracker.submitted).toBe(false);
+  });
+
+  it('maps tool calls and their results and knows when one is still running', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('run it'));
+    expect(tracker.push(assistant('m1', [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }]))).toEqual([
+      { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } },
+    ]);
+    expect(tracker.toolRunning).toBe(true);
+    expect(tracker.push(user([{ type: 'tool_result', tool_use_id: 't1', content: 'a.txt' }]))).toEqual([
+      { type: 'tool_result', id: 't1', output: 'a.txt', isError: false },
+    ]);
+    expect(tracker.toolRunning).toBe(false);
+  });
+
+  it('runs on past turn_duration until a prompt typed ahead has been answered', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('Write a story'));
+    tracker.expect('Then say OK');
+    tracker.push({ type: 'queue-operation', operation: 'enqueue', content: 'Then say OK' });
+    tracker.push(assistant('m1', [{ type: 'text', text: 'story' }]));
+    tracker.push({ type: 'queue-operation', operation: 'dequeue' });
+    tracker.push(turnDuration);
+    expect(tracker.outcome).toBeNull();
+    tracker.push(user('Then say OK'));
+    tracker.push(assistant('m2', [{ type: 'text', text: 'OK' }]));
+    tracker.push(turnDuration);
+    expect(tracker.outcome).toEqual({ kind: 'done' });
+    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 14, outputTokens: 6 });
+  });
+
+  it('counts a prompt claude takes in the middle of the turn', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('Run three commands'));
+    tracker.expect('Add BANANA');
+    tracker.push({ type: 'queue-operation', operation: 'enqueue', content: 'Add BANANA' });
+    tracker.push({ type: 'queue-operation', operation: 'remove' });
+    tracker.push({ type: 'attachment', attachment: { type: 'queued_command', prompt: 'Add BANANA', commandMode: 'prompt' } });
+    tracker.push(assistant('m1', [{ type: 'text', text: 'done, BANANA' }]));
+    tracker.push(turnDuration);
+    expect(tracker.outcome).toEqual({ kind: 'done' });
+  });
+
+  it('confirms a prompt typed while claude was busy from its enqueue record', () => {
+    const tracker = new TurnTracker();
+    tracker.push({ type: 'queue-operation', operation: 'enqueue', content: '<task-notification>x</task-notification>' });
+    expect(tracker.submitted).toBe(false);
+    tracker.push({ type: 'queue-operation', operation: 'enqueue', content: 'hello' });
+    expect(tracker.submitted).toBe(true);
+  });
+
+  it('ends as interrupted on the Esc marker', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('Write an essay'));
+    expect(tracker.push(assistant('m1', [{ type: 'text', text: 'partial' }], { message: { id: 'm1', model: '<synthetic>', content: [{ type: 'text', text: 'partial' }] } }))).toEqual([
+      { type: 'text', delta: 'partial' },
+    ]);
+    tracker.push(user([{ type: 'text', text: '[Request interrupted by user]' }]));
+    expect(tracker.outcome).toEqual({ kind: 'interrupted' });
+  });
+
+  it('turns an API error record into an error outcome', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('hi'));
+    expect(tracker.push(assistant('m1', [{ type: 'text', text: 'API Error: 529 overloaded' }], { isApiErrorMessage: true }))).toEqual([]);
+    tracker.push(turnDuration);
+    expect(tracker.outcome).toEqual({ kind: 'error', message: 'API Error: 529 overloaded' });
+  });
+
+  it('does not take a background task notification for the prompt', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('<task-notification>\n<task-id>b1</task-id>'));
+    expect(tracker.submitted).toBe(false);
+  });
+});
+
+describe('startup dialogs', () => {
+  it('recognises the trust prompt and the bypass warning', () => {
+    expect(detectStartupDialog('Quick safety check: Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder')).toBe('trust');
+    expect(detectStartupDialog('WARNING: Claude Code running in Bypass Permissions mode\n❯ 1. No, exit\n  2. Yes, I accept')).toBe('bypass');
+    expect(detectStartupDialog('❯ \n  ? for shortcuts')).toBeNull();
+  });
+});
+
+describe('launch hash', () => {
+  it('changes with the command, the cwd and the model env, not with other env', () => {
+    const base = launchHash(['claude', '--model', 'opus'], '/a', { ANTHROPIC_MODEL: 'x', WB_RUN_ID: 'r1' });
+    expect(launchHash(['claude', '--model', 'opus'], '/a', { ANTHROPIC_MODEL: 'x', WB_RUN_ID: 'r2' })).toBe(base);
+    expect(launchHash(['claude', '--model', 'sonnet'], '/a', { ANTHROPIC_MODEL: 'x' })).not.toBe(base);
+    expect(launchHash(['claude', '--model', 'opus'], '/b', { ANTHROPIC_MODEL: 'x' })).not.toBe(base);
+    expect(launchHash(['claude', '--model', 'opus'], '/a', { ANTHROPIC_MODEL: 'y' })).not.toBe(base);
+  });
+});
+
+describe('resident-turn-main args', () => {
+  it('round-trips and requires the run fields', () => {
+    const args = {
+      dir: '/d', key: 'k1', socket: 'wb-x', tmuxConfig: '/d/tmux.conf', runId: 'r', replyId: 'om_r', sourceId: 'om_s',
+      token: 'tok', fork: 'tip', max: 4, model: 'opus', command: ['claude', '--settings', '/s.json'],
+    };
+    expect(parseResidentTurnArgs(residentTurnArgs(args))).toEqual(args);
+    expect(() => parseResidentTurnArgs(['--dir', '/d', '--', 'claude'])).toThrow(/--key is required/);
+    expect(() => parseResidentTurnArgs(['--bogus', 'x', '--', 'claude'])).toThrow(/unknown flag/);
+  });
+});
+
+describe('registry', () => {
+  it('derives a stable key per conversation', () => {
+    expect(residentKey('b', 'ou_1', 't1')).toBe(residentKey('b', 'ou_1', 't1'));
+    expect(residentKey('b', 'ou_1', 't1')).not.toBe(residentKey('b', 'ou_2', 't1'));
+    expect(residentKey('b', 'ou_1', 't1')).toMatch(/^[0-9a-f]{12}$/);
+  });
+
+  it('gives a process inside the claude the current turn', () => {
+    writeResidentRecord(dir, {
+      key: 'k1', name: 'wb-k1', cwd: '/x', launchHash: 'h', sessionId: 's', claudePid: 1, createdAt: 0, lastUsedAt: 0,
+      turn: { runId: 'run-2', replyMessageId: 'om_card2', sourceMessageId: 'om_msg2', startedAt: 5 },
+    });
+    const path = residentRecordPath(dir, 'k1');
+    expect(readResidentRecord(path)?.turn?.runId).toBe('run-2');
+    const env = withResidentTurn({ WB_RESIDENT_FILE: path, WB_RUN_ID: 'run-1', WB_APPROVAL_RUN_ID: 'run-1', WB_APPROVAL_REPLY_MESSAGE_ID: 'om_card1', OTHER: 'x' });
+    expect(env).toMatchObject({ WB_RUN_ID: 'run-2', WB_APPROVAL_RUN_ID: 'run-2', WB_APPROVAL_REPLY_MESSAGE_ID: 'om_card2', WB_APPROVAL_SOURCE_MESSAGE_ID: 'om_msg2', OTHER: 'x' });
+    expect(withResidentTurn({ WB_RUN_ID: 'run-1' })).toEqual({ WB_RUN_ID: 'run-1' });
+  });
+});
