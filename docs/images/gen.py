@@ -130,6 +130,7 @@ L = {
         'g_follow': '@my-bot 把超时调到 10s 再跑一遍',
         'thread_note1': '回复挂进话题', 'thread_note2': '群里不刷屏',
         'session_note1': '在话题里接着 @', 'session_note2': '是同一个会话，带上下文',
+        'wt_note': ['只读，打不了字', '链接 12 小时内有效', '默认只在本机打开'],
         'ap_note': ['只有四类操作会弹审批卡', '往 main 推代码 · 超时 10 分钟', '读写环境变量 · 超时 30 分钟', '升级外部依赖 · 超时 60 分钟', '删工作目录外的文件 · 超时 10 分钟', '超时默认拒绝'],
     },
     'en': {
@@ -142,6 +143,7 @@ L = {
         'g_follow': '@my-bot raise the timeout to 10s and rerun',
         'thread_note1': 'Replies go into a thread', 'thread_note2': 'the group stays readable',
         'session_note1': '@ the bot again in the thread', 'session_note2': 'same session, same context',
+        'wt_note': ['Read-only, no typing', 'The link works for 12 hours', 'Only on this computer by default'],
         'ap_note': ['Only four kinds of action ask', 'push to main · 10 min timeout', 'read/write env vars · 30 min', 'upgrade a dependency · 60 min', 'delete outside the cwd · 10 min', 'no answer means deny'],
     },
 }
@@ -283,7 +285,41 @@ def approval(t):
     return s.render()
 
 
-FIGURES = {'how-it-works': how_it_works, 'run-card': run_cards, 'group-thread': group_thread, 'approval': approval}
+def web_terminal(t):
+    s = Svg(820, 330)
+    # run card with the link button
+    s.rect(20, 20, 300, 200, fill=BG, rx=12)
+    s.card_header(20, 20, 300, 'blue', 'Claude Code', '🟢 运行中 · #8f0c2a1d · ~/code/demo', 13)
+    s.text(38, 104, '⏳', 12)
+    s.text(58, 104, 'Bash', 12, INK, 'bold')
+    s.code_pill(96, 104, 'grep -rn TODO src | wc -l', 11)
+    s.text(38, 134, '🧰 调用工具中 · 00:04', 12, GREY)
+    s.button(38, 166, 60, '停止', primary=True)
+    s.button(106, 166, 74, '看终端')
+    s.path('M184,181 L356,181', BLUE, 1.5)
+    # browser window with the terminal page
+    term, fg, dim, accent = '#1e1e1e', '#d4d4d4', '#8a8a8a', '#d7875f'
+    s.rect(360, 20, 440, 290, fill=term, stroke='#333333', rx=10)
+    s.text(376, 42, '只读 · 200×50 · 10:40:12', 11, dim)
+    s.line(360, 52, 800, 52, '#333333')
+    rows = [
+        (accent, '╭─ Claude Code ─────────────────────────╮'),
+        (fg, '❯ 统计一下 src 里有多少个 TODO'),
+        (fg, '⏺ Bash(grep -rn TODO src | wc -l)'),
+        (dim, '  ⎿  12'),
+        (accent, '✻ Thinking… (4s · esc to interrupt)'),
+        (dim, '────────────────────────────────────────'),
+        (fg, '❯ '),
+        (dim, '────────────────────────────────────────'),
+        (accent, '⏵⏵ bypass permissions on'),
+    ]
+    for i, (color, row) in enumerate(rows):
+        s.text(376, 78 + i * 24, row, 12, color, mono=True)
+    s.note(40, 260, t['wt_note'], BLUE, 12.5)
+    return s.render()
+
+
+FIGURES = {'how-it-works': how_it_works, 'run-card': run_cards, 'group-thread': group_thread, 'approval': approval, 'web-terminal': web_terminal}
 
 
 def main(out: str = str(Path(__file__).resolve().parent)) -> None:
