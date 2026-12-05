@@ -7,6 +7,7 @@ import { parseAcpAgents } from '../../../../packages/core/src/agent/acp-agent.js
 import { commandExists, splitCommand } from '../agent-registry.js';
 import { loadBotEnvFromFile, type BotConfig } from '../config/bot-env.js';
 import { botEnvPath } from '../config/config-paths.js';
+import { claudeBackendSetting } from '../resident/manager.js';
 import { createLarkBotIdentityFetcher, type BotIdentity } from '../feishu/bot-identity.js';
 import { CWD_DENYLIST, validateCwd } from '../security/cwd-guard.js';
 import { ownersFromEnv, parseAllowedOpenIds } from '../security/sender-allowlist.js';
@@ -86,6 +87,22 @@ function checkAgents(config: BotConfig, exists: (command: string) => boolean): C
     results.push({ name: 'agent', status: 'error', detail: '没有一个可用的 agent 命令, bot 收到消息只会回错误卡' });
   }
   return results;
+}
+
+/** claude conversations stay running in tmux unless WB_CLAUDE_BACKEND=print. */
+function checkClaudeBackend(config: BotConfig, exists: (command: string) => boolean): CheckResult {
+  const name = 'claude 常驻';
+  if (!config.agentAllowed.includes('claude-code')) return { name, status: 'ok', detail: '没有启用 claude-code' };
+  const setting = config.extraEnv['WB_CLAUDE_BACKEND'] ?? process.env['WB_CLAUDE_BACKEND'];
+  if (claudeBackendSetting({ WB_CLAUDE_BACKEND: setting }) === 'print') return { name, status: 'ok', detail: 'WB_CLAUDE_BACKEND=print, 每条消息跑一次 claude -p' };
+  const tmux = config.extraEnv['WB_TMUX_BIN']?.trim() || 'tmux';
+  if (exists(tmux)) return { name, status: 'ok', detail: `每个对话的 claude 常驻在 tmux 里 (\`${tmux}\`)` };
+  return {
+    name,
+    status: 'warn',
+    detail: '没装 tmux, claude 退回每条消息跑一次 claude -p',
+    notes: ['装上 tmux (macOS: brew install tmux) 后重启 bot; 不想常驻就设 WB_CLAUDE_BACKEND=print'],
+  };
 }
 
 /** Any one scope of a group is enough; Feishu has split the old im:message into finer scopes. */
@@ -199,6 +216,7 @@ export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<
       results.push({ name: '飞书凭证', status: 'error', detail: `取 bot 信息失败: ${errorMessage(error)}`, notes: ['检查 App ID / Secret, 以及是否开启了机器人能力'] });
     }
     results.push(...checkAgents(config, deps.commandExists));
+    results.push(checkClaudeBackend(config, deps.commandExists));
     results.push(checkAllowlist(config));
     if (config.defaultCwd) {
       const cwd = validateCwd(config.defaultCwd, [config.defaultCwd], CWD_DENYLIST);

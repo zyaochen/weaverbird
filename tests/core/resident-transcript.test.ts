@@ -72,8 +72,22 @@ describe('TurnTracker', () => {
       turnDuration,
     ].flatMap((record) => tracker.push(record));
     expect(events).toEqual([{ type: 'thinking', delta: 'hm' }, { type: 'text', delta: 'PONG' }]);
+    expect(tracker.ended).toBe(true);
+    tracker.finish();
     expect(tracker.outcome).toEqual({ kind: 'done' });
     expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 7, outputTokens: 3 });
+  });
+
+  it('takes the last assistant record claude writes after turn_duration, and stops at the next prompt', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('Say ONE'));
+    tracker.push(assistant('m1', [{ type: 'thinking', thinking: '' }]));
+    tracker.push(turnDuration);
+    expect(tracker.ended).toBe(true);
+    expect(tracker.outcome).toBeNull();
+    expect(tracker.push(assistant('m1', [{ type: 'text', text: 'ONE' }]))).toEqual([{ type: 'text', delta: 'ONE' }]);
+    expect(tracker.push(user('typed in the terminal'))).toEqual([]);
+    expect(tracker.outcome).toEqual({ kind: 'done' });
   });
 
   it('ignores what was written before the prompt', () => {
@@ -105,11 +119,11 @@ describe('TurnTracker', () => {
     tracker.push(assistant('m1', [{ type: 'text', text: 'story' }]));
     tracker.push({ type: 'queue-operation', operation: 'dequeue' });
     tracker.push(turnDuration);
-    expect(tracker.outcome).toBeNull();
+    expect(tracker.ended).toBe(false);
     tracker.push(user('Then say OK'));
     tracker.push(assistant('m2', [{ type: 'text', text: 'OK' }]));
     tracker.push(turnDuration);
-    expect(tracker.outcome).toEqual({ kind: 'done' });
+    expect(tracker.ended).toBe(true);
     expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 14, outputTokens: 6 });
   });
 
@@ -122,7 +136,7 @@ describe('TurnTracker', () => {
     tracker.push({ type: 'attachment', attachment: { type: 'queued_command', prompt: 'Add BANANA', commandMode: 'prompt' } });
     tracker.push(assistant('m1', [{ type: 'text', text: 'done, BANANA' }]));
     tracker.push(turnDuration);
-    expect(tracker.outcome).toEqual({ kind: 'done' });
+    expect(tracker.ended).toBe(true);
   });
 
   it('confirms a prompt typed while claude was busy from its enqueue record', () => {
@@ -148,6 +162,7 @@ describe('TurnTracker', () => {
     tracker.push(user('hi'));
     expect(tracker.push(assistant('m1', [{ type: 'text', text: 'API Error: 529 overloaded' }], { isApiErrorMessage: true }))).toEqual([]);
     tracker.push(turnDuration);
+    tracker.finish();
     expect(tracker.outcome).toEqual({ kind: 'error', message: 'API Error: 529 overloaded' });
   });
 

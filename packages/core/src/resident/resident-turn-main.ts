@@ -94,10 +94,13 @@ export function residentTurnMainPath(moduleUrl: string = import.meta.url): strin
   return fileURLToPath(new URL(`./resident-turn-main${ext}`, moduleUrl));
 }
 
+/** Set by tmux for the pane; a value from the bot's environment would only get in the way. */
+const PANE_OWN_ENV = new Set(['TERM', 'TMUX', 'TMUX_PANE', 'COLORTERM']);
+
 /** Env claude starts with: what wb-runner gave this process, plus where hooks find the current turn. */
 export function residentClaudeEnv(env: NodeJS.ProcessEnv, recordPath: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) if (value !== undefined) out[key] = value;
+  for (const [key, value] of Object.entries(env)) if (value !== undefined && !PANE_OWN_ENV.has(key)) out[key] = value;
   out['WB_RESIDENT_FILE'] = recordPath;
   return out;
 }

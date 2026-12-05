@@ -104,6 +104,11 @@ export type TurnOutcome =
 export class TurnTracker {
   /** Our prompt (or one typed ahead) has reached claude. */
   submitted = false;
+  /**
+   * turn_duration has been written. claude may write the turn's last assistant record just after
+   * it, so the caller reads on a moment before it calls finish().
+   */
+  ended = false;
   outcome: TurnOutcome | null = null;
   private readonly pending: string[] = [];
   private readonly usage = new Map<string, { input: number; output: number }>();
@@ -150,12 +155,17 @@ export class TurnTracker {
     }
     if (type === 'system') {
       if (record['subtype'] === 'turn_duration' && record['isSidechain'] !== true && this.submitted && this.pending.length === 0) {
-        this.finish();
+        this.ended = true;
       }
       return [];
     }
     if (type === 'user') {
       const prompt = promptOf(record);
+      // A prompt after the end belongs to the next turn (typed in the terminal).
+      if (prompt !== null && this.ended) {
+        this.finish();
+        return [];
+      }
       if (prompt !== null) {
         if (INTERRUPTED.test(prompt.trim())) {
           if (this.submitted) this.outcome = { kind: 'interrupted' };
