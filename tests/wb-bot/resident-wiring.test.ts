@@ -39,6 +39,8 @@ afterEach(() => {
   } catch {
     // no server
   }
+  // tmux leaves the socket file behind.
+  rmSync(join(process.env['TMUX_TMPDIR'] || '/tmp', `tmux-${process.getuid?.() ?? 0}`, residentSocket(botId)), { force: true });
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
   Object.assign(process.env, savedEnv);
