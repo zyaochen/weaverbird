@@ -152,6 +152,19 @@ export class ResidentClaudes {
     return orphans;
   }
 
+  /** The conversation's screen as tmux shows it, with colours; null when its claude is not running. */
+  async screen(key: string): Promise<{ text: string; width: number; height: number } | null> {
+    const record = this.record(key);
+    if (!record || !(await this.tmux.hasSession(record.name))) return null;
+    const target = paneTarget(record.name);
+    try {
+      const [text, size] = await Promise.all([this.tmux.capture(target, { escapes: true, asShown: true }), this.tmux.paneSize(target)]);
+      return { text, width: size?.width ?? 0, height: size?.height ?? 0 };
+    } catch {
+      return null;
+    }
+  }
+
   /** Stops the conversation's claude now (it restarts with --resume on the next message). */
   async stop(key: string): Promise<void> {
     await this.tmux.killSession(residentSessionName(key));

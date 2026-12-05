@@ -118,9 +118,10 @@ export class Tmux {
   }
 
   /** The visible screen, or with `history` that many lines of scrollback too. */
-  async capture(target: string, options: { escapes?: boolean; history?: number } = {}): Promise<string> {
+  /** The pane's text; `asShown` keeps long lines wrapped the way the screen shows them. */
+  async capture(target: string, options: { escapes?: boolean; history?: number; asShown?: boolean } = {}): Promise<string> {
     return this.ok([
-      'capture-pane', '-p', '-J', '-t', target,
+      'capture-pane', '-p', ...(options.asShown ? [] : ['-J']), '-t', target,
       ...(options.escapes ? ['-e'] : []),
       ...(options.history ? ['-S', `-${options.history}`] : []),
     ]);
