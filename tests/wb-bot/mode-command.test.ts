@@ -79,6 +79,18 @@ describe('/mode', () => {
     await expect(runCommand('/mode yolo', ctx('auto'))).resolves.toBe('Usage: /mode [plan|auto|default]');
   });
 
+  it('offers ask and edits only when claude can ask on cards', async () => {
+    await expect(runCommand('/mode ask', ctx('auto'))).resolves.toContain('WB_CLAUDE_BACKEND=print');
+    expect(store.getThreadBinding('default', 'u1', 't1')?.consentLevel).toBeUndefined();
+    const resident = { ...ctx('auto'), claudeAsksInChat: true };
+    await expect(runCommand('/mode ask', resident)).resolves.toContain('弹卡问你');
+    expect(store.getThreadBinding('default', 'u1', 't1')?.consentLevel).toBe('normal');
+    await expect(runCommand('/mode edits', resident)).resolves.toContain('直接改文件');
+    expect(store.getThreadBinding('default', 'u1', 't1')?.consentLevel).toBe('relaxed');
+    await expect(runCommand('/mode', resident)).resolves.toContain('/mode ask');
+    await expect(runCommand('/mode', ctx('auto'))).resolves.toContain('现在和 auto 一样');
+  });
+
   it('runs claude in plan mode for that thread only, with a reminder on the card', async () => {
     const requests: RunRequest[] = [];
     const planAgent = recordingAgent(requests);

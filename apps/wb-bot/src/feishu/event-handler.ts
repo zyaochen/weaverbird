@@ -59,10 +59,10 @@ import { wireRunObservability } from '../run-observability/orchestrator.js';
 import { closeCalendarBlock, openCalendarBlock } from '../../../../packages/core/src/calendar-hook/service.js';
 import type { CalendarHookConfig, CalendarTransport } from '../../../../packages/core/src/calendar-hook/contracts.js';
 import { ApprovalRequestStore } from '../approval-gate/store.js';
-import { RUN_ENDED_REASON, renderApprovalRequestCard, renderApprovalResolvedCard, renderApprovalCountdownText } from '../approval-gate/cards.js';
+import { HOOK_GONE_REASON, RUN_ENDED_REASON, renderApprovalRequestCard, renderApprovalResolvedCard, renderApprovalCountdownText } from '../approval-gate/cards.js';
 import { approverNotifyChatId, createCardApprovalNotifier, type ApprovalNotifier } from '../approval-gate/notifier.js';
 import { writeApprovalAudit } from '../approval-gate/audit.js';
-import { APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
+import { APPROVAL_GATE_ANCHORS, APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
 import { dropSendRequests, sendRequestProblem, SEND_MAX_PER_RUN, takeSendRequests, type SendRequest } from '../agent-send/outbox.js';
@@ -233,7 +233,7 @@ export function stripModelArgs(args: readonly string[]): string[] {
 export function claudeLaunchArgs(
   consentLevel?: string,
   model?: string,
-  extras: { effort?: string; systemNote?: string } = {},
+  extras: { effort?: string; systemNote?: string; asksInChat?: boolean } = {},
 ): string[] {
   const args: string[] = [];
   // A /model override comes after any --model in WB_CLAUDE_COMMAND, and the last one wins.
@@ -250,7 +250,10 @@ export function claudeLaunchArgs(
           ? 'plan'
           : 'default',
   );
-  if (consentLevel !== 'plan-only') {
+  // A claude kept running in tmux asks its permission prompts on cards, so `normal` and
+  // `relaxed` keep them; `claude -p` cannot ask, and skips them.
+  const asks = extras.asksInChat && (consentLevel === 'normal' || consentLevel === 'relaxed');
+  if (consentLevel !== 'plan-only' && !asks) {
     args.push('--dangerously-skip-permissions');
   }
   // Append optional system prompt from env (e.g. fail-fast guidance for
@@ -1345,6 +1348,7 @@ export class EventHandler {
           : undefined,
         muteRegistry: this.muteRegistry,
         defaultConsentLevel: this.claudeConsentLevel,
+        claudeAsksInChat: Boolean(this.residentClaudes),
         ...(event.chatId ? { chatId: event.chatId } : {}),
         ...(event.chatType ? { chatType: event.chatType } : {}),
         runScheduledTask: (task) => this.runScheduledTaskNow(task, event.chatId),
@@ -2447,6 +2451,7 @@ export class EventHandler {
     if (agent.id === 'claude-code' && this.residentClaudes && run && !sideQuestion) {
       const claudeSettingsArgs = this.approvalHookFiles ? claudeApprovalArgs(this.approvalHookFiles) : [];
       const launch = claudeLaunchArgs(consentLevel, claudeModel, {
+        asksInChat: true,
         ...(claudeEffort ? { effort: claudeEffort } : {}),
         ...(this.owners.isOwner(event.userOpenId) ? { systemNote: agentSendNote() } : {}),
       });
@@ -2467,7 +2472,8 @@ export class EventHandler {
           ...(fork ? { fork } : {}),
           max: residentMax(),
           ...(agentEnv['ANTHROPIC_MODEL'] ? { model: agentEnv['ANTHROPIC_MODEL'] } : {}),
-          command: [claudeHead!, ...effectivePrepend, ...claudeSettingsArgs, ...launch],
+          // A bypass flag in WB_CLAUDE_COMMAND would keep /mode ask from asking.
+          command: [claudeHead!, ...(consentLevel === 'normal' || consentLevel === 'relaxed' ? withoutLooseningFlags(chosenPrepend) : effectivePrepend), ...claudeSettingsArgs, ...launch],
         })],
         env: agentEnv,
         stdinInput: `${event.text}\n`,
@@ -3043,6 +3049,26 @@ export class EventHandler {
     }
   }
 
+  /**
+   * Requests whose hook is no longer waiting: it gave up because the prompt was answered in the
+   * terminal, or claude stopped it. Their cards are closed; the run goes on.
+   */
+  private async closeUnawaitedApprovals(): Promise<void> {
+    for (const pending of this.approvalRequests.listPending()) {
+      if (!pending.hookPid || !this.isRunnerProcessStopped(pending.hookPid)) continue;
+      const request = this.approvalRequests.resolve(pending.requestId, {
+        status: APPROVAL_REQUEST_STATUS.EXPIRED,
+        reason: HOOK_GONE_REASON,
+        resolvedAt: new Date().toISOString(),
+      });
+      writeApprovalAudit({ dataDir: this.alertDataDir, request, phase: 'resolved', nowIso: request.resolvedAt });
+      if (!request.carrierMessageId) continue;
+      await this.feishu.updateCard(request.carrierMessageId, renderApprovalResolvedCard(request)).catch((error: unknown) => {
+        logger.warn({ requestId: request.requestId, error }, 'unawaited approval card refresh failed');
+      });
+    }
+  }
+
   /** A question the scope's run asked and that is posted, waiting for an answer. */
   private questionWaitingOn(scopeKey: string): AskRequestRecord | undefined {
     const runId = this.activeSessions.get(scopeKey)?.runId;
@@ -3286,6 +3312,8 @@ export class EventHandler {
       }
     }
 
+    await this.closeUnawaitedApprovals();
+
     // F22 countdown self-update: 对所有还在 PENDING_APPROVAL 的卡，每一次 sweep
     // 都 patch 一次倒计时，让卡片始终显示剩余秒数，到点显示默认拒绝文案。失败不阻塞。
     for (const request of this.approvalRequests.listPending()) {
@@ -3309,7 +3337,7 @@ export class EventHandler {
           logger.warn({ requestId: request.requestId, patchError }, 'approval expiry card refresh failed');
         }
       }
-      if (!session) continue;
+      if (!session || request.anchor === APPROVAL_GATE_ANCHORS.TOOL_PERMISSION) continue;
       // Expire = fail-closed deny: the run must not linger as a zombie holding the scopeKey busy check.
       await this.endRunOnDeny(session, request.resolutionReason ?? 'approval timeout');
     }
@@ -3815,7 +3843,8 @@ export class EventHandler {
         resolvedBy: event.userOpenId,
       });
       writeApprovalAudit({ dataDir: this.alertDataDir, request: resolved, phase: 'resolved', nowIso: resolved.resolvedAt });
-      if (resolved.status === APPROVAL_REQUEST_STATUS.DENIED) {
+      // A refused permission prompt only skips that step; claude goes on without it.
+      if (resolved.status === APPROVAL_REQUEST_STATUS.DENIED && resolved.anchor !== APPROVAL_GATE_ANCHORS.TOOL_PERMISSION) {
         // Let the waiting hook hand the deny to the agent first (it polls every second), so the
         // refused tool shows as failed on the run card, then end the run.
         setTimeout(() => {

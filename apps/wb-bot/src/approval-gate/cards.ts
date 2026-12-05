@@ -25,11 +25,18 @@ const ANCHOR_HEADLINE: Record<string, { emoji: string; verb: string; explanation
 };
 
 function anchorCallout(request: ApprovalRequestRecord): { emoji: string; verb: string; explanation: string } {
+  if (request.anchor === 'toolPermission') {
+    return request.toolName === 'ExitPlanMode'
+      ? { emoji: '📋', verb: '方案写好了, 要开始动手吗', explanation: '批准 = 按这个方案动手 · 拒绝 = 先不动手, 可以接着提意见' }
+      : { emoji: '🔐', verb: `想用 ${request.toolName}`, explanation: '批准 = 放行这一步 · 拒绝 = 这一步不做, claude 接着想别的办法' };
+  }
   return ANCHOR_HEADLINE[request.anchor] ?? { emoji: '⚠️', verb: '准备动敏感操作', explanation: '批准或拒绝即可, 可以转派' };
 }
 
 /** The command or path being approved, as a code block. */
 function operationElement(request: ApprovalRequestRecord): Record<string, unknown> {
+  // A plan is markdown claude wrote for people to read.
+  if (request.anchor === 'toolPermission' && request.toolName === 'ExitPlanMode') return { tag: 'markdown', content: request.summary };
   return { tag: 'markdown', content: `\`\`\`\n${request.summary.replace(/```/g, "'''")}\n\`\`\`` };
 }
 
@@ -67,6 +74,9 @@ export function renderApprovalRequestCard(request: ApprovalRequestRecord): Recor
 /** resolutionReason of a request voided because its run ended (stopped, failed or done) first. */
 export const RUN_ENDED_REASON = 'run ended before approval';
 
+/** resolutionReason of a request whose hook stopped waiting: answered or cancelled in the terminal. */
+export const HOOK_GONE_REASON = 'no longer awaited';
+
 const RUN_ENDED_STATUS = { label: '⏹ 已作废', template: 'grey' };
 
 const RESOLVED_STATUS: Record<string, { label: string; template: string }> = {
@@ -79,6 +89,7 @@ const RESOLVED_STATUS: Record<string, { label: string; template: string }> = {
 /** Who resolved it, in words; the English resolutionReason goes back to the agent, not to people. */
 function resolutionText(request: ApprovalRequestRecord): string | null {
   if (request.resolutionReason === RUN_ENDED_REASON) return '任务已经结束, 这次审批不用再处理';
+  if (request.resolutionReason === HOOK_GONE_REASON) return '已经在电脑上处理或取消了, 这张卡不用再管';
   if (request.status === 'expired') return '没人在时限内处理, 已按拒绝处理';
   if (request.status === 'failed_closed') return '审批卡没发出去, 已按拒绝处理';
   if (!request.resolvedBy) return null;
@@ -86,7 +97,7 @@ function resolutionText(request: ApprovalRequestRecord): string | null {
 }
 
 export function renderApprovalResolvedCard(request: ApprovalRequestRecord): Record<string, unknown> {
-  const status = request.resolutionReason === RUN_ENDED_REASON
+  const status = request.resolutionReason === RUN_ENDED_REASON || request.resolutionReason === HOOK_GONE_REASON
     ? RUN_ENDED_STATUS
     : RESOLVED_STATUS[request.status] ?? { label: request.status, template: 'grey' };
   const resolution = resolutionText(request);
