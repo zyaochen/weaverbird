@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AgentEvent } from '../../packages/core/src/agent/types.js';
 import { Tmux, tmuxRunner, writeTmuxConfig } from '../../packages/core/src/resident/tmux.js';
-import { ensureResidentSession } from '../../packages/core/src/resident/session.js';
+import { ensureResidentSession, writeLaunchScript } from '../../packages/core/src/resident/session.js';
+import { readClaudeProcessState } from '../../packages/core/src/resident/claude-files.js';
+import { typeIntoClaude } from '../../packages/core/src/resident/typing.js';
 import { runResidentTurn } from '../../packages/core/src/resident/turn.js';
 import { appendAhead, readResidentRecord, residentRecordPath, writeResidentRecord } from '../../packages/core/src/resident/registry.js';
 
@@ -93,6 +95,17 @@ async function turn(prompt: string, options: { token?: string; command?: string[
   const result = await pending;
   return { result, events, record: readResidentRecord(residentRecordPath(dir, key))!, started, state };
 }
+
+async function waitFor(check: () => boolean, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('timed out');
+    await new Promise((done) => setTimeout(done, 50));
+  }
+}
+
+const approvals = () => (existsSync(join(config, 'approvals.log')) ? readFileSync(join(config, 'approvals.log'), 'utf8') : '');
+const transcriptOf = (sessionId: string) => join(config, 'projects', realpathSync(cwd).replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`);
 
 const texts = (events: AgentEvent[]) => events.flatMap((event) => (event.type === 'text' ? [event.delta] : []));
 
@@ -217,6 +230,84 @@ describe.skipIf(!hasTmux())('resident claude in tmux (fake claude)', () => {
     expect(launches().at(-1)).toContain(note);
     expect(readFileSync(join(config, 'env.log'), 'utf8')).toBe(`${JSON.stringify(quoted)}\n`);
     expect(existsSync(join(dir, 'k1.launch.sh'))).toBe(false);
+  }, 30_000);
+
+  it('does not type into a permission dialog: Enter would approve it', async () => {
+    const first = await turn('hi');
+    const target = '=wb-k1:';
+    const readState = () => readClaudeProcessState(first.state.pid);
+    // Someone at the terminal starts a turn that stops at a permission prompt.
+    await tmux.paste(target, 'ASK delete it');
+    await tmux.sendKeys(target, 'Enter');
+    await waitFor(() => readState()?.status === 'waiting');
+    expect(readState()?.waitingFor).toBe('permission prompt');
+    expect(await tmux.bracketedPaste(target)).not.toBe(false);
+
+    expect(await typeIntoClaude({ tmux, target, text: 'typed ahead', readState })).toEqual({ typed: false, reason: 'dialog', pasted: false });
+    const second = await turn('are you there', { token: first.record.sessionId! });
+    expect(second.result).toBe('error');
+    expect(second.events.at(-1)).toMatchObject({ type: 'error', recoverable: true, message: expect.stringMatching(/正在等一个确认[\s\S]*Do you want to proceed/) });
+    expect(readState()?.status).toBe('waiting');
+    expect(approvals()).toBe('');
+    expect(readFileSync(transcriptOf(first.record.sessionId!), 'utf8')).not.toContain('are you there');
+  }, 30_000);
+
+  it('follows a turn through a permission prompt answered elsewhere', async () => {
+    const { result, events } = await turn('ASK 1500 delete it');
+    expect(result).toBe('done');
+    expect(events.filter((event) => event.type === 'tool_use' || event.type === 'tool_result').map((event) => event.type)).toEqual(['tool_use', 'tool_result']);
+    expect(texts(events)).toEqual(['echo: ASK 1500 delete it']);
+    expect(approvals()).toBe('hook\n');
+  }, 30_000);
+
+  it('closes a panel its slash command opened, and shows what was on it', async () => {
+    const { result, events, state } = await turn('/panel');
+    expect(result).toBe('done');
+    expect(texts(events).join('')).toMatch(/已经关掉[\s\S]*Status panel/);
+    await waitFor(() => readClaudeProcessState(state.pid)?.status === 'idle');
+    expect(approvals()).toBe('');
+  }, 30_000);
+
+  it('stops waiting for a prompt typed ahead that claude never takes', async () => {
+    const { result, events, record } = await turn('SLOW first', {
+      // Announced to the turn, never typed.
+      beforeWait: () => void setTimeout(() => appendAhead(dir, 'k1', 'lost on the way'), 500),
+    });
+    expect(result).toBe('done');
+    expect(texts(events)).toEqual(['echo: SLOW first', expect.stringContaining('中途发来的 1 条消息')]);
+    expect(record.dirty).toBe(true);
+  }, 40_000);
+
+  it('leaves a background task report after the turn to whoever follows the transcript next', async () => {
+    const { result, events, record } = await turn('NOTIFY start');
+    expect(result).toBe('done');
+    expect(texts(events)).toEqual(['echo: NOTIFY start']);
+    const end = record.turn!.transcriptEnd!;
+    const rest = readFileSync(end.path).subarray(end.offset).toString('utf8');
+    expect(rest.startsWith('{')).toBe(true);
+    expect(JSON.parse(rest.split('\n')[0]!)).toMatchObject({ type: 'user', message: { content: expect.stringContaining('<task-notification>') } });
+  }, 30_000);
+
+  it('types nothing when the turn is stopped before the prompt goes out', async () => {
+    const first = await turn('hi');
+    const second = await turn('never typed', { token: first.record.sessionId!, stopAfterMs: 0 });
+    expect(second.result).toBe('stopped');
+    await new Promise((done) => setTimeout(done, 500));
+    expect(readFileSync(transcriptOf(first.record.sessionId!), 'utf8')).not.toContain('never typed');
+    expect(readClaudeProcessState(first.state.pid)?.status).toBe('idle');
+  }, 30_000);
+
+  it('keeps the launch script private and removes it when claude cannot be started', async () => {
+    const script = join(dir, 'k9.launch.sh');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(script, 'old', { mode: 0o644 });
+    writeLaunchScript(script, ['claude'], { TOKEN: 'secret' });
+    expect(statSync(script).mode & 0o777).toBe(0o600);
+    rmSync(script);
+
+    const gone = join(root, 'no-such-dir');
+    await expect(ensureResidentSession({ tmux, dir, key: 'k9', name: 'wb-k9', cwd: gone, command: [process.execPath, FAKE], env: env({ TOKEN: 'secret' }) })).rejects.toThrow(/cwd does not exist/);
+    expect(existsSync(script)).toBe(false);
   }, 30_000);
 
   it('pastes control characters as nothing', async () => {
