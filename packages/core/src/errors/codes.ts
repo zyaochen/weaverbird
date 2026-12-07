@@ -14,6 +14,7 @@ export const ERROR_CODES = {
     E_CATALOG_INCOMPLETE: 'captain.catalog.incomplete',
     E_CONFIG_MISSING: 'captain.config.missing',
     E_CONFIG_INCOMPLETE: 'captain.config.incomplete',
+    E_REVISION_MISMATCH: 'captain.session.revision_mismatch',
   },
   'run-observability': {
     E_STORE_WRITE: 'run-observability.store.write_failed',
