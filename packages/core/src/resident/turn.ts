@@ -5,6 +5,7 @@ import { residentAheadPath, residentPaneTarget, updateResidentRecord, type Resid
 import { realClock, type ResidentClock } from './session.js';
 import { TranscriptReader, TurnTracker } from './transcript.js';
 import type { Tmux } from './tmux.js';
+import { inputBlocked, typeIntoClaude, waitingOnDialog, type InputBlock } from './typing.js';
 
 /** How often the transcript and claude's state are read. */
 const POLL_MS = 250;
@@ -15,8 +16,14 @@ const ENTER_RETRIES = 3;
 const SUBMIT_TIMEOUT_MS = 20_000;
 /** Back to waiting for input this long with nothing pending: the turn is over (no turn_duration for local commands). */
 const IDLE_SETTLE_MS = 3000;
-/** How long to wait for claude's input box to take a paste. */
+/** How long to wait for claude to read prompts (its input box up, no dialog on it). */
 const PASTE_READY_MS = 5000;
+/** A prompt typed ahead that an idle claude has not taken: Enter again after this long, a few times, then stop waiting for it. */
+const AHEAD_ENTER_MS = 3000;
+const AHEAD_ENTERS = 2;
+const AHEAD_GIVE_UP_MS = 12_000;
+/** A panel our slash command opened is closed again after it has been up this long. */
+const OWN_DIALOG_MS = 1500;
 /** After turn_duration, read on this long for the turn's last records (claude may write them after it). */
 const END_GRACE_MS = 1000;
 /** Ctrl+C clears the input box once; a second one soon after would quit claude. */
@@ -45,11 +52,6 @@ function screenTail(screen: string, lines = 15): string {
   return screen.split('\n').map((line) => line.trimEnd()).filter(Boolean).slice(-lines).join('\n');
 }
 
-/** Paste settle time: claude collapses a long paste into a placeholder before it takes Enter. */
-function pasteSettleMs(text: string): number {
-  return Math.min(1500, 150 + Math.floor(text.length / 200));
-}
-
 /**
  * One turn on a running claude: types the prompt, follows the transcript until the turn ends and
  * emits what claude did as AgentEvents. On stop it sends Esc and leaves claude running.
@@ -69,6 +71,7 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
   let aheadOffset = existsSync(aheadPath) ? readFileSync(aheadPath).length : 0;
   let stopRequested = false;
   void options.stopped?.then(() => { stopRequested = true; });
+  let nextTurnAt: number | null = null;
 
   const startedAt = clock.now();
   updateResidentRecord(dir, record.key, { turn: { ...options.turn, startedAt }, lastUsedAt: startedAt });
@@ -77,9 +80,28 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
   const finish = (result: TurnResult): TurnResult => {
     const now = clock.now();
     const latest = updateResidentRecord(dir, record.key, { lastUsedAt: now, sessionId });
-    if (latest?.turn) updateResidentRecord(dir, record.key, { turn: { ...latest.turn, endedAt: now, transcriptEnd: { path: reader.path, offset: reader.consumed } } });
+    const offset = nextTurnAt ?? reader.consumed;
+    if (latest?.turn) updateResidentRecord(dir, record.key, { turn: { ...latest.turn, endedAt: now, transcriptEnd: { path: reader.path, offset } } });
     return result;
   };
+  const refuse = async (reason: InputBlock): Promise<TurnResult> => {
+    const screen = await tmux.capture(target).catch(() => '');
+    const what = reason === 'dialog'
+      ? 'claude 正在等一个确认 (权限或选择框), 没有发出这条消息; 先在卡片或终端里答复它, 再重发'
+      : 'claude 现在不在等输入, 没有发出这条消息';
+    emit({ type: 'error', message: `${what}${screen ? `\n${screenTail(screen)}` : ''}`, code: 'crashed', recoverable: true });
+    return finish('error');
+  };
+
+  // Enter on a dialog answers it, and without bracketed paste the newlines of the prompt would
+  // go in as Enter presses: wait until claude reads prompts.
+  const readyStart = clock.now();
+  for (let blocked = await inputBlocked(tmux, target, readState(pid)); blocked; blocked = await inputBlocked(tmux, target, readState(pid))) {
+    if (stopRequested) return finish('stopped');
+    if (clock.now() - readyStart > PASTE_READY_MS) return refuse(blocked);
+    await clock.sleep(POLL_MS);
+  }
+  if (stopRequested) return finish('stopped');
 
   // Our Esc of an earlier turn may have left that prompt in the input box.
   if (record.dirty && readState(pid)?.status !== 'busy') {
@@ -88,41 +110,35 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
     updateResidentRecord(dir, record.key, { dirty: false });
   }
 
-  // Without bracketed paste the newlines of the prompt would go in as Enter presses.
-  const pasteWaitStart = clock.now();
-  // null: tmux too old to tell; claude was ready when the session was.
-  while (await tmux.bracketedPaste(target) === false) {
-    if (clock.now() - pasteWaitStart > PASTE_READY_MS) {
-      const screen = await tmux.capture(target).catch(() => '');
-      emit({ type: 'error', message: `claude 现在不在等输入, 没有发出这条消息${screen ? `\n${screenTail(screen)}` : ''}`, code: 'crashed', recoverable: true });
-      return finish('error');
-    }
-    await clock.sleep(POLL_MS);
-  }
   // claude busy with something of its own (a /compact, a background task's report): the prompt
   // queues behind it, and that turn's end is not ours.
   if (readState(pid)?.status === 'busy') tracker.expectBehind(options.prompt);
-  await tmux.paste(target, options.prompt);
-  await clock.sleep(pasteSettleMs(options.prompt));
-  await tmux.sendKeys(target, 'Enter');
+  const typed = await typeIntoClaude({ tmux, target, text: options.prompt, readState: () => readState(pid), sleep: (ms) => clock.sleep(ms) });
+  if (!typed.typed) {
+    if (typed.pasted) updateResidentRecord(dir, record.key, { dirty: true });
+    return refuse(typed.reason);
+  }
+  const slash = options.prompt.trimStart().startsWith('/');
   let lastEnter = clock.now();
   let enters = 0;
+  let aheadEnters = 0;
   let idleSince: number | null = null;
   let endedAt: number | null = null;
+  let dialogSince: number | null = null;
   let escSent = false;
 
   while (true) {
-    for (const entry of reader.read()) {
-      for (const event of tracker.push(entry)) emit(event);
-    }
+    // Before the transcript: a prompt typed ahead is announced before it is typed, so its record
+    // never comes first.
     if (existsSync(aheadPath)) {
       const raw = readFileSync(aheadPath);
       if (raw.length > aheadOffset) {
         for (const line of raw.subarray(aheadOffset).toString('utf8').split('\n')) {
           if (!line.trim()) continue;
           try {
-            const text = (JSON.parse(line) as { text?: unknown }).text;
-            if (typeof text === 'string') tracker.expect(text);
+            const entry = JSON.parse(line) as { text?: unknown; drop?: unknown };
+            if (typeof entry.text === 'string') tracker.expect(entry.text);
+            else if (typeof entry.drop === 'string') tracker.unexpect(entry.drop);
           } catch {
             // a line being written
           }
@@ -130,7 +146,13 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
         aheadOffset = raw.length;
       }
     }
+    for (const { record: entry, offset } of reader.readEntries()) {
+      for (const event of tracker.push(entry)) emit(event);
+      // The prompt of the next turn: whoever follows the transcript after us starts at it.
+      if (tracker.handedOver) nextTurnAt ??= offset;
+    }
 
+    if (!tracker.ended) endedAt = null;
     if (tracker.ended && !tracker.outcome) {
       endedAt ??= clock.now();
       if (clock.now() - endedAt >= END_GRACE_MS) tracker.finish();
@@ -175,20 +197,45 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
 
     const now = clock.now();
     if (!tracker.submitted) {
+      const dialog = waitingOnDialog(state);
+      dialogSince = dialog ? dialogSince ?? now : null;
+      if (dialogSince !== null && now - dialogSince >= OWN_DIALOG_MS && slash && state?.waitingFor === 'dialog open') {
+        // A slash command that opens a panel or a picker: it cannot be used from here.
+        const screen = await tmux.capture(target).catch(() => '');
+        await tmux.sendKeys(target, 'Escape');
+        emit({ type: 'text', delta: `这条命令在终端里打开了一个面板或选择框, 这里操作不了, 已经关掉。当时的画面:\n\`\`\`\n${screenTail(screen, 30)}\n\`\`\`` });
+        emit({ type: 'done', continuationToken: sessionId });
+        return finish('done');
+      }
       if (now - startedAt > SUBMIT_TIMEOUT_MS) {
         const screen = await tmux.capture(target).catch(() => '');
         emit({ type: 'error', message: `claude 没有收下这条消息${screen ? `\n${screenTail(screen)}` : ''}`, code: 'crashed', recoverable: true });
         return finish('error');
       }
-      if (now - lastEnter > ENTER_RETRY_MS && enters < ENTER_RETRIES) {
+      // Not on a dialog: Enter would answer it.
+      if (now - lastEnter > ENTER_RETRY_MS && enters < ENTER_RETRIES && !dialog) {
         options.log?.('prompt not taken yet, pressing Enter again');
         await tmux.sendKeys(target, 'Enter');
         lastEnter = now;
         enters += 1;
       }
-    } else if (state && state.status !== 'busy' && tracker.pendingCount === 0 && !tracker.toolRunning) {
+    } else if (state && state.status !== 'busy' && !waitingOnDialog(state) && !tracker.toolRunning) {
       idleSince ??= now;
-      if (now - idleSince >= IDLE_SETTLE_MS) tracker.finish();
+      const idleFor = now - idleSince;
+      if (tracker.pendingCount === 0) {
+        if (idleFor >= IDLE_SETTLE_MS) tracker.finish();
+      } else if (idleFor >= AHEAD_GIVE_UP_MS) {
+        // claude sits idle with a prompt typed ahead it never took: do not wait for it forever.
+        const dropped = tracker.dropPending();
+        options.log?.(`${dropped} prompt(s) typed ahead were not taken; ending the turn`);
+        updateResidentRecord(dir, record.key, { dirty: true });
+        emit({ type: 'text', delta: `\n\n(中途发来的 ${dropped} 条消息没有等到 claude 的答复; 上面没有答到的话, 请重发)` });
+        tracker.finish();
+      } else if (aheadEnters < AHEAD_ENTERS && idleFor >= AHEAD_ENTER_MS * (aheadEnters + 1)) {
+        options.log?.('prompt typed ahead not taken yet, pressing Enter again');
+        await tmux.sendKeys(target, 'Enter');
+        aheadEnters += 1;
+      }
     } else {
       idleSince = null;
     }

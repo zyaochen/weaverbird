@@ -3,6 +3,8 @@ import { existsSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 import {
   appendAhead,
+  retractAhead,
+  updateResidentRecord,
   listResidentRecords,
   readResidentRecord,
   removeResidentRecord,
@@ -20,6 +22,7 @@ import { Tmux, tmuxBinary, tmuxRunner, writeTmuxConfig } from '../../../../packa
 import { findClaudeUnder, readClaudeProcessState, readProcessTable, transcriptPath, type ClaudeProcessState } from '../../../../packages/core/src/resident/claude-files.js';
 import { TranscriptReader } from '../../../../packages/core/src/resident/transcript.js';
 import { SideTurnCollector, type SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
+import { typeIntoClaude } from '../../../../packages/core/src/resident/typing.js';
 
 /**
  * WB_CLAUDE_BACKEND: `resident` (default) keeps each conversation's claude running in tmux and
@@ -119,16 +122,36 @@ export class ResidentClaudes {
   /**
    * Types a message into the running turn's claude, which takes it after its current step. The
    * bridge of that turn is told first, so the card stays open until claude has answered it.
+   * Throws without typing when claude is on a dialog (a permission prompt): Enter would answer it.
    */
   async typeAhead(key: string, text: string): Promise<void> {
     const record = this.record(key);
     if (!record || !(await this.alive(record))) throw new Error('claude is not running');
     const { tmux, target } = this.paneOf(record);
-    if (await tmux.bracketedPaste(target) === false) throw new Error('claude is not reading input');
-    appendAhead(this.paths.dir, key, text);
-    await tmux.paste(target, text);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    await tmux.sendKeys(target, 'Enter');
+    const pid = record.claudePid;
+    let announced = false;
+    // Announced but not submitted: the turn does not wait for it, and the next one clears the input box.
+    const takeBack = () => {
+      if (!announced) return;
+      retractAhead(this.paths.dir, key, text);
+      updateResidentRecord(this.paths.dir, key, { dirty: true });
+    };
+    const outcome = await typeIntoClaude({
+      tmux,
+      target,
+      text,
+      readState: () => (pid ? readClaudeProcessState(pid) : null),
+      beforePaste: () => {
+        appendAhead(this.paths.dir, key, text);
+        announced = true;
+      },
+    }).catch((error: unknown) => {
+      takeBack();
+      throw error;
+    });
+    if (outcome.typed) return;
+    takeBack();
+    throw new Error(outcome.reason === 'dialog' ? 'claude is waiting on a dialog' : 'claude is not reading input');
   }
 
   /**
@@ -141,12 +164,10 @@ export class ResidentClaudes {
     if (!record || record.adopted || (record.turn && !record.turn.endedAt) || !record.claudePid) return false;
     if (!(await this.alive(record))) return false;
     const { tmux, target } = this.paneOf(record);
-    const state = readClaudeProcessState(record.claudePid);
-    if (!state || state.status === 'busy' || await tmux.bracketedPaste(target) === false) return false;
-    await tmux.paste(target, text);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    await tmux.sendKeys(target, 'Enter');
-    return true;
+    const pid = record.claudePid;
+    const state = readClaudeProcessState(pid);
+    if (!state || state.status === 'busy') return false;
+    return (await typeIntoClaude({ tmux, target, text, readState: () => readClaudeProcessState(pid) })).typed;
   }
 
   /**

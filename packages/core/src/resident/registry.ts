@@ -130,6 +130,11 @@ export function appendAhead(dir: string, key: string, text: string): void {
   appendFileSync(residentAheadPath(dir, key), `${JSON.stringify({ text })}\n`);
 }
 
+/** Takes back a prompt announced with appendAhead that was not typed after all. */
+export function retractAhead(dir: string, key: string, text: string): void {
+  appendFileSync(residentAheadPath(dir, key), `${JSON.stringify({ drop: text })}\n`);
+}
+
 /**
  * Env of a process started inside a long-lived claude (a hook, `wb-bot send`): the per-turn
  * values replaced with those of the turn running now. Unchanged outside a resident claude.

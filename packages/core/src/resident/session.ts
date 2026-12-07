@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { findClaudeUnder, transcriptPath, type ClaudeProcessState } from './claude-files.js';
 import {
@@ -102,6 +102,8 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  */
 export function writeLaunchScript(path: string, command: readonly string[], env: Record<string, string>): string {
   mkdirSync(dirname(path), { recursive: true });
+  // A file left by a failed start keeps its old mode; write a new one.
+  rmSync(path, { force: true });
   const exports = Object.entries(env).filter(([key]) => ENV_NAME.test(key)).map(([key, value]) => `export ${key}=${shellQuote(value)}`);
   writeFileSync(path, ['rm -f "$0"', ...exports, `exec ${command.map(shellQuote).join(' ')}`, ''].join('\n'), { mode: 0o600 });
   return path;
@@ -157,7 +159,13 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
 
   const { args } = sessionArgs(options);
   const script = writeLaunchScript(join(dir, `${key}.launch.sh`), [...options.command, ...args], options.env);
-  await tmux.newSession({ name, cwd: options.cwd, command: ['/bin/sh', script] });
+  try {
+    await tmux.newSession({ name, cwd: options.cwd, command: ['/bin/sh', script] });
+  } catch (error) {
+    // Nothing ran the script, so nothing deleted it.
+    rmSync(script, { force: true });
+    throw error;
+  }
   const startedAt = clock.now();
   const timeout = options.startupTimeoutMs ?? 60_000;
   let answered = null as { dialog: StartupDialog; at: number } | null;

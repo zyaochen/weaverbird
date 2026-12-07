@@ -6,6 +6,11 @@
 //   SLOW ...      -> answers after 3s, unless Esc comes first
 //   TOOL ...      -> a Bash tool call and its result, then the answer
 //   NODURATION .. -> answers without a turn_duration record (like a local slash command)
+//   ASK [ms] ...  -> a Bash tool call behind a permission dialog: Enter approves it, Esc denies
+//                    it, and with [ms] it is approved from outside (a hook) after that long.
+//                    Every approval is logged to approvals.log with what gave it.
+//   NOTIFY ...    -> answers, then a background task reports back as a turn of its own
+//   /panel        -> opens a panel (no transcript record) that Esc closes
 // A prompt typed while a turn runs is queued and answered as its own turn after it.
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -28,7 +33,7 @@ mkdirSync(join(config, 'sessions'), { recursive: true });
 const statePath = join(config, 'sessions', `${process.pid}.json`);
 const transcript = () => join(projectDir, `${sessionId}.jsonl`);
 const write = (record) => appendFileSync(transcript(), `${JSON.stringify({ sessionId, cwd, ...record })}\n`);
-const setStatus = (status) => writeFileSync(statePath, JSON.stringify({ pid: process.pid, sessionId, cwd, status, kind: 'interactive' }));
+const setStatus = (status, waitingFor) => writeFileSync(statePath, JSON.stringify({ pid: process.pid, sessionId, cwd, status, ...(waitingFor ? { waitingFor } : {}), kind: 'interactive' }));
 appendFileSync(join(config, 'launches.log'), `${JSON.stringify(args)}\n`);
 // FAKE_LOG_ENV=NAME: record what that variable arrived as.
 if (process.env.FAKE_LOG_ENV) appendFileSync(join(config, 'env.log'), `${JSON.stringify(process.env[process.env.FAKE_LOG_ENV])}\n`);
@@ -43,6 +48,8 @@ let lastCtrlC = 0;
 let pasting = false;
 let busy = false;
 let timer = null;
+// The dialog on screen: { kind: 'permission', prompt, toolId, timer } or { kind: 'panel' }.
+let dialog = null;
 const queue = [];
 const delay = Number(process.env.FAKE_DELAY_MS ?? 300);
 
@@ -50,6 +57,11 @@ function finishTurn(prompt, withDuration) {
   const id = `msg_${randomUUID()}`;
   write({ type: 'assistant', message: { id, role: 'assistant', model: 'fake', content: [{ type: 'text', text: `echo: ${prompt}` }], usage: { input_tokens: 10, output_tokens: 5 } } });
   if (withDuration) write({ type: 'system', subtype: 'turn_duration', durationMs: delay });
+  if (prompt.startsWith('NOTIFY')) {
+    write({ type: 'user', message: { role: 'user', content: '<task-notification>\n<summary>done</summary>\n</task-notification>' } });
+    write({ type: 'assistant', message: { id: `msg_${randomUUID()}`, role: 'assistant', model: 'fake', content: [{ type: 'text', text: 'the task is done' }], usage: { input_tokens: 1, output_tokens: 1 } } });
+    write({ type: 'system', subtype: 'turn_duration', durationMs: 1 });
+  }
   busy = false;
   timer = null;
   process.stdout.write(`\r\necho: ${prompt}\r\n❯ `);
@@ -62,15 +74,40 @@ function finishTurn(prompt, withDuration) {
   }
 }
 
+function answerPermission(by) {
+  const { prompt, toolId } = dialog;
+  clearTimeout(dialog.timer);
+  dialog = null;
+  appendFileSync(join(config, 'approvals.log'), `${by}\n`);
+  write({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'ok' }] } });
+  setStatus('busy');
+  timer = setTimeout(() => finishTurn(prompt, true), delay);
+}
+
 function startTurn(prompt) {
   if (prompt === '/clear') {
     sessionId = randomUUID();
     setStatus('idle');
     return;
   }
+  if (prompt === '/panel') {
+    dialog = { kind: 'panel' };
+    setStatus('waiting', 'dialog open');
+    process.stdout.write('\r\nStatus panel\r\n  Esc to close\r\n');
+    return;
+  }
   busy = true;
   setStatus('busy');
   write({ type: 'user', message: { role: 'user', content: prompt } });
+  if (prompt.startsWith('ASK')) {
+    const toolId = `toolu_${randomUUID()}`;
+    write({ type: 'assistant', message: { id: `msg_${randomUUID()}`, role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Bash', input: { command: 'rm x' } }], usage: { input_tokens: 3, output_tokens: 2 } } });
+    const auto = Number(/^ASK (\d+)/.exec(prompt)?.[1] ?? 0);
+    dialog = { kind: 'permission', prompt, toolId, timer: auto > 0 ? setTimeout(() => answerPermission('hook'), auto) : null };
+    setStatus('waiting', 'permission prompt');
+    process.stdout.write('\r\nDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n');
+    return;
+  }
   if (prompt.startsWith('TOOL')) {
     const toolId = `toolu_${randomUUID()}`;
     write({ type: 'assistant', message: { id: `msg_${randomUUID()}`, role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Bash', input: { command: 'echo hi' } }], usage: { input_tokens: 3, output_tokens: 2 } } });
@@ -100,6 +137,27 @@ process.stdin.on('data', (chunk) => {
     if (data.startsWith('\x1b[201~')) { pasting = false; data = data.slice(6); continue; }
     const ch = data[0];
     data = data.slice(1);
+    if (dialog) {
+      // A dialog takes keys only; a paste is nothing to it.
+      if (pasting) continue;
+      if (dialog.kind === 'panel') {
+        if (ch === '\r') appendFileSync(join(config, 'approvals.log'), 'panel-enter\n');
+        if (ch === '\r' || ch === '\x1b') {
+          dialog = null;
+          setStatus('idle');
+          process.stdout.write('\r\n❯ ');
+        }
+      } else if (ch === '\r') {
+        answerPermission('enter');
+      } else if (ch === '\x1b') {
+        clearTimeout(dialog.timer);
+        dialog = null;
+        busy = false;
+        write({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] } });
+        setStatus('idle');
+      }
+      continue;
+    }
     if (pasting) { input += ch === '\r' ? '\n' : ch; continue; }
     if (!trusted) {
       if (ch === '\r') {

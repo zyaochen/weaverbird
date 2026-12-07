@@ -37,6 +37,11 @@ export class TranscriptReader {
 
   /** The complete records appended since the last read; a line still being written waits. */
   read(): TranscriptRecord[] {
+    return this.readEntries().map((entry) => entry.record);
+  }
+
+  /** read(), with the byte offset each record starts at. */
+  readEntries(): Array<{ record: TranscriptRecord; offset: number }> {
     if (!existsSync(this.path)) return [];
     const size = TranscriptReader.sizeOf(this.path);
     if (size < this.offset) {
@@ -52,25 +57,25 @@ export class TranscriptReader {
     } finally {
       closeSync(fd);
     }
+    const base = this.offset - this.carry.length;
     this.offset = size;
     const data = Buffer.concat([this.carry, chunk]);
-    const end = data.lastIndexOf(0x0a);
-    if (end < 0) {
-      this.carry = data;
-      return [];
-    }
-    this.carry = data.subarray(end + 1);
-    const records: TranscriptRecord[] = [];
-    for (const line of data.subarray(0, end).toString('utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const parsed = JSON.parse(line) as unknown;
-        if (parsed !== null && typeof parsed === 'object') records.push(parsed as TranscriptRecord);
-      } catch {
-        // not a record
+    const entries: Array<{ record: TranscriptRecord; offset: number }> = [];
+    let start = 0;
+    for (let end = data.indexOf(0x0a, start); end >= 0; end = data.indexOf(0x0a, start)) {
+      const line = data.subarray(start, end).toString('utf8');
+      if (line.trim()) {
+        try {
+          const parsed = JSON.parse(line) as unknown;
+          if (parsed !== null && typeof parsed === 'object') entries.push({ record: parsed as TranscriptRecord, offset: base + start });
+        } catch {
+          // not a record
+        }
       }
+      start = end + 1;
     }
-    return records;
+    this.carry = data.subarray(start);
+    return entries;
   }
 }
 
@@ -124,9 +129,29 @@ export class TurnTracker {
   /** Our prompt queued behind a turn that is not ours; nothing is the turn's until claude takes it. */
   private behind: string | null = null;
 
-  /** A prompt typed ahead while the turn runs: the turn waits for claude to take it. */
+  /** The turn ended at a prompt that is not its own: that record starts the next turn. */
+  handedOver = false;
+
+  /**
+   * A prompt typed ahead while the turn runs: the turn waits for claude to take it. One typed
+   * just as turn_duration was written keeps the turn going.
+   */
   expect(text: string): void {
     this.pending.push(text);
+    if (!this.outcome) this.ended = false;
+  }
+
+  /** A prompt announced with expect() that was not typed after all. */
+  unexpect(text: string): void {
+    this.take(text);
+  }
+
+  /** Stops waiting for the prompts typed ahead; returns how many there were. */
+  dropPending(): number {
+    const count = this.pending.length;
+    this.pending.length = 0;
+    this.behind = null;
+    return count;
   }
 
   /** Our prompt, typed while claude was busy with something else (a turn typed in the terminal, a /compact). */
@@ -178,6 +203,7 @@ export class TurnTracker {
       const prompt = promptOf(record);
       // A prompt after the end belongs to the next turn (typed in the terminal).
       if (prompt !== null && this.ended) {
+        this.handedOver = true;
         this.finish();
         return [];
       }

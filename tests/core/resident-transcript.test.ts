@@ -59,6 +59,21 @@ describe('TranscriptReader', () => {
     appendFileSync(path, line.subarray(8));
     expect(reader.read()).toEqual([{ t: '潮汐' }]);
   });
+
+  it('tells the byte offset each record starts at, across reads', () => {
+    const path = join(dir, 's.jsonl');
+    const first = '{"t":"潮汐"}\n';
+    const second = '{"n":2}\n';
+    writeFileSync(path, `${first}\n${second}{"n":`);
+    const reader = new TranscriptReader(path);
+    expect(reader.readEntries()).toEqual([
+      { record: { t: '潮汐' }, offset: 0 },
+      { record: { n: 2 }, offset: Buffer.byteLength(first) + 1 },
+    ]);
+    appendFileSync(path, '3}\n');
+    expect(reader.readEntries()).toEqual([{ record: { n: 3 }, offset: Buffer.byteLength(first) + 1 + Buffer.byteLength(second) }]);
+    expect(reader.consumed).toBe(TranscriptReader.sizeOf(path));
+  });
 });
 
 describe('TurnTracker', () => {
@@ -125,6 +140,49 @@ describe('TurnTracker', () => {
     tracker.push(turnDuration);
     expect(tracker.ended).toBe(true);
     expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 14, outputTokens: 6 });
+  });
+
+  it('goes on when a prompt is typed ahead just as the turn ended', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('first'));
+    tracker.push(assistant('m1', [{ type: 'text', text: 'one' }]));
+    tracker.push(turnDuration);
+    expect(tracker.ended).toBe(true);
+    // The bot announced it before claude wrote anything of it.
+    tracker.expect('second');
+    expect(tracker.ended).toBe(false);
+    expect(tracker.push(user('second'))).toEqual([]);
+    expect(tracker.outcome).toBeNull();
+    expect(tracker.handedOver).toBe(false);
+    expect(tracker.push(assistant('m2', [{ type: 'text', text: 'two' }]))).toEqual([{ type: 'text', delta: 'two' }]);
+    tracker.push(turnDuration);
+    expect(tracker.ended).toBe(true);
+    expect(tracker.pendingCount).toBe(0);
+  });
+
+  it('hands over at a prompt that is not its own', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('first'));
+    tracker.push(turnDuration);
+    expect(tracker.handedOver).toBe(false);
+    tracker.push(user('<task-notification>\n<summary>done</summary>\n</task-notification>'));
+    expect(tracker.handedOver).toBe(true);
+    expect(tracker.outcome).toEqual({ kind: 'done' });
+  });
+
+  it('stops waiting for a prompt typed ahead that was taken back or never taken', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('first'));
+    tracker.expect('held back');
+    tracker.expect('lost');
+    tracker.unexpect('held  back ');
+    expect(tracker.pendingCount).toBe(1);
+    tracker.push(turnDuration);
+    expect(tracker.ended).toBe(false);
+    expect(tracker.dropPending()).toBe(1);
+    expect(tracker.pendingCount).toBe(0);
+    tracker.push(turnDuration);
+    expect(tracker.ended).toBe(true);
   });
 
   it('takes nothing of the turn our prompt queued behind', () => {

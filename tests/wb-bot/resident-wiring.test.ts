@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -155,6 +155,35 @@ describe.skipIf(!hasTmux())('resident claude through the bot', () => {
       expect(store.getContinuation(botId, 'u1', 't1', 'claude-code')).toBe(token);
       // One claude for the whole conversation.
       expect(readFileSync(join(claudeDir, 'launches.log'), 'utf8').trim().split('\n')).toHaveLength(1);
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  }, 60_000);
+
+  it('queues a message that comes while claude waits on a permission prompt, instead of typing it', async () => {
+    const dataDir = tempDir('wb-res-ask-');
+    const claudeDir = join(dataDir, 'claude-config');
+    process.env['CLAUDE_CONFIG_DIR'] = claudeDir;
+    process.env['WB_CLAUDE_COMMAND'] = `${process.execPath} ${FAKE_TUI}`;
+    const { store, handler, cards } = makeHandler(dataDir);
+    const text = () => cards.map((entry) => entry.card).join('\n');
+    const idle = () => !(handler as unknown as { activeSessions: Map<string, unknown> }).activeSessions.size;
+    const waiting = () => {
+      const sessions = join(claudeDir, 'sessions');
+      return existsSync(sessions) && readdirSync(sessions).some((name) => readFileSync(join(sessions, name), 'utf8').includes('"waiting"'));
+    };
+    try {
+      // The prompt is approved from outside (as a card would) after 4s; Enter would approve it too.
+      const first = handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: 'ASK 4000 delete it' });
+      await waitFor(waiting);
+      await handler.handleMessage({ eventId: 'e2', userOpenId: 'u1', threadId: 't1', messageId: 'm2', text: 'while it asks' });
+      expect(text()).not.toContain('已送进正在跑的会话');
+      expect(existsSync(join(claudeDir, 'approvals.log'))).toBe(false);
+      await first;
+      await waitFor(() => text().includes('echo: while it asks') && idle());
+      expect(text()).toContain('echo: ASK 4000 delete it');
+      expect(readFileSync(join(claudeDir, 'approvals.log'), 'utf8')).toBe('hook\n');
     } finally {
       handler.dispose();
       store.close();

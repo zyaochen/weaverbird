@@ -7,8 +7,9 @@ import { join } from 'node:path';
  * Where an interactive claude keeps its state. None of this is a documented interface; it is
  * what Claude Code 2.1 writes:
  * - `<config>/sessions/<pid>.json`: one per running interactive claude, with the session id it is
- *   on now (it changes on /clear), its cwd (real path) and `status` (`busy` while a turn runs,
- *   `idle` or `shell` when it waits for input).
+ *   on now (it changes on /clear), its cwd (real path) and `status`: `busy` while a turn runs,
+ *   `idle` or `shell` when it reads prompts, `waiting` while a dialog is up, with `waitingFor`
+ *   saying which (`permission prompt`, `dialog open`, `input needed`, …).
  * - `<config>/projects/<cwd with non-alphanumerics as '-'>/<session id>.jsonl`: the transcript.
  */
 
@@ -37,8 +38,10 @@ export type ClaudeProcessState = {
   pid: number;
   sessionId: string;
   cwd: string;
-  /** `busy`, `idle`, `shell` (waiting, with a background shell running); absent on older versions. */
+  /** `busy`, `idle`, `shell` (idle, with a background shell running), `waiting` (a dialog is up); absent on older versions. */
   status?: string;
+  /** With `waiting`: what the dialog is. */
+  waitingFor?: string;
   updatedAt?: number;
 };
 
@@ -53,6 +56,7 @@ export function readClaudeProcessState(pid: number, env: NodeJS.ProcessEnv = pro
       sessionId: raw['sessionId'],
       cwd: raw['cwd'],
       ...(typeof raw['status'] === 'string' ? { status: raw['status'] } : {}),
+      ...(typeof raw['waitingFor'] === 'string' ? { waitingFor: raw['waitingFor'] } : {}),
       ...(typeof raw['updatedAt'] === 'number' ? { updatedAt: raw['updatedAt'] } : {}),
     };
   } catch {
