@@ -96,7 +96,8 @@ export function promptOf(record: TranscriptRecord): string | null {
   return contentText((record['message'] as { content?: unknown } | undefined)?.content);
 }
 
-function sameText(a: string, b: string): boolean {
+/** The same prompt, whatever claude did to its whitespace. */
+export function sameText(a: string, b: string): boolean {
   const norm = (value: string) => value.replace(/\s+/g, ' ').trim();
   return norm(a) === norm(b);
 }

@@ -12,6 +12,8 @@ export type CliArgs = {
   now?: boolean;
   /** service restart: how long to wait for the runs, in minutes. */
   timeoutMinutes?: number;
+  /** doctor: also start a claude in tmux and run one turn on it. */
+  resident?: boolean;
   /** upgrade: only report whether a newer version is out. */
   check?: boolean;
   /** upgrade: do not ask before installing. */
@@ -33,7 +35,9 @@ export const USAGE = [
   'Usage:',
   '  wb-bot [--bot <botId>]                  启动 bot (--bot 读取 ~/.weaverbird/configs/.env.<botId>)',
   '  wb-bot init [--bot <botId>] [--force]   交互式生成上面的配置文件',
-  '  wb-bot doctor [--bot <botId>]           检查配置、飞书凭证、agent 命令和数据目录',
+  '  wb-bot doctor [--bot <botId>] [--resident]',
+  '                                          检查配置、飞书凭证、agent 命令和数据目录; --resident 再起一个 claude 在 tmux 里跑一轮,',
+  '                                          看装的 claude 和 tmux 能不能常驻 (会用掉一次很短的对话)',
   '  wb-bot service install|uninstall|status [--bot <botId>] [--dry-run]',
   '                                          装成开机自启的后台服务 (macOS launchd / Linux systemd --user)',
   '  wb-bot service restart [--bot <botId>] [--timeout <分钟>] [--now]',
@@ -66,6 +70,7 @@ export function parseArgs(argv: string[]): CliArgs {
     if (a === '--force') { out.force = true; continue; }
     if (a === '--dry-run') { out.dryRun = true; continue; }
     if (a === '--now') { out.now = true; continue; }
+    if (a === '--resident' && out.command === 'doctor') { out.resident = true; continue; }
     if (out.command === 'upgrade') {
       if (a === '--check') { out.check = true; continue; }
       if (a === '--yes' || a === '-y') { out.yes = true; continue; }

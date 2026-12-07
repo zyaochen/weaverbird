@@ -54,7 +54,7 @@ async function main(): Promise<void> {
     process.exit(await runInitCommand({ ...(cliArgs.botId ? { botId: cliArgs.botId } : {}), force: cliArgs.force === true }, resolveConfigDir()));
   }
   if (cliArgs.command === 'doctor') {
-    process.exit(await runDoctorCommand(assertValidBotId(cliArgs.botId ?? 'default', 'CLI --bot'), resolveConfigDir()));
+    process.exit(await runDoctorCommand(assertValidBotId(cliArgs.botId ?? 'default', 'CLI --bot'), resolveConfigDir(), { resident: cliArgs.resident === true }));
   }
   if (cliArgs.command === 'service' && cliArgs.serviceAction) {
     const botId = assertValidBotId(cliArgs.botId ?? 'default', 'CLI --bot');

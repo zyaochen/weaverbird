@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { renderBotEnv, runInit, type Prompter } from '../../apps/wb-bot/src/cli/init.js';
-import { needsSetupChecklist, renderDoctorReport, runDoctorChecks, type DoctorDeps } from '../../apps/wb-bot/src/cli/doctor.js';
+import { needsSetupChecklist, renderDoctorReport, residentProbeResult, runDoctorChecks, type DoctorDeps, type ResidentProbeInput } from '../../apps/wb-bot/src/cli/doctor.js';
+import type { ResidentProbe } from '../../packages/core/src/resident/probe.js';
 import { parseArgs } from '../../apps/wb-bot/src/cli/parse-args.js';
 import { loadBotEnvFromFile } from '../../apps/wb-bot/src/config/bot-env.js';
 
@@ -179,10 +180,130 @@ describe('wb-bot doctor', () => {
   });
 });
 
+describe('wb-bot doctor --resident', () => {
+  let savedBackend: string | undefined;
+  beforeEach(() => {
+    savedBackend = process.env['WB_CLAUDE_BACKEND'];
+    delete process.env['WB_CLAUDE_BACKEND'];
+  });
+  afterEach(() => {
+    if (savedBackend === undefined) delete process.env['WB_CLAUDE_BACKEND'];
+    else process.env['WB_CLAUDE_BACKEND'] = savedBackend;
+  });
+
+  const baseDeps = (probeResident?: DoctorDeps['probeResident']): DoctorDeps => ({
+    nodeVersion: 'v22.12.0',
+    configDir,
+    dataDir: join(dir, 'data'),
+    commandExists: () => true,
+    fetchBotIdentity: async () => ({ openId: 'ou_bot', appName: 'Bear' }),
+    fetchGrantedScopes: async () => [],
+    openSqlite: () => {},
+    ...(probeResident ? { probeResident } : {}),
+  });
+  const writeConfig = (extra = '') => {
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, '.env.default'), `BOT_ID=default\nLARK_APP_ID=cli_1\nLARK_APP_SECRET=s\nWB_DEFAULT_CWD=${workDir}\n${extra}`);
+  };
+  const good: ResidentProbe = {
+    start: { ok: true, ms: 3210, status: 'idle', bracketedPaste: true },
+    turn: { result: 'done', ms: 5120, reply: 'pong', records: { prompt: true, assistant: true, turnDuration: true }, contextTokens: 21000 },
+  };
+  const row = (results: Awaited<ReturnType<typeof runDoctorChecks>>) => results.find((r) => r.name === '常驻自检');
+
+  it('has no such row unless asked for', async () => {
+    writeConfig();
+    expect(row(await runDoctorChecks('default', baseDeps()))).toBeUndefined();
+  });
+
+  it('starts the configured claude command in a directory of the data dir', async () => {
+    writeConfig('WB_CLAUDE_COMMAND=my-claude --model sonnet\nWB_TMUX_BIN=/opt/tmux\nWB_RESIDENT_MAX=3\n');
+    const inputs: ResidentProbeInput[] = [];
+    const results = await runDoctorChecks('default', baseDeps(async (input) => {
+      inputs.push(input);
+      return good;
+    }));
+    expect(inputs).toEqual([{
+      command: ['my-claude', '--model', 'sonnet'],
+      tmux: '/opt/tmux',
+      cwd: join(dir, 'data', 'doctor-probe'),
+      extraEnv: expect.objectContaining({ WB_RESIDENT_MAX: '3' }),
+    }]);
+    expect(row(results)).toEqual({ name: '常驻自检', status: 'ok', detail: '起 claude 3.2s, 跑一轮 5.1s, 答复「pong」', notes: [] });
+  });
+
+  it('does not run when claude is not resident here, and says why', async () => {
+    let ran = 0;
+    const probe = async () => {
+      ran += 1;
+      return good;
+    };
+    writeConfig('WB_CLAUDE_BACKEND=print\n');
+    expect(row(await runDoctorChecks('default', baseDeps(probe)))).toMatchObject({ status: 'warn', detail: '没有跑: WB_CLAUDE_BACKEND=print, claude 不常驻' });
+    writeConfig();
+    expect(row(await runDoctorChecks('default', { ...baseDeps(probe), commandExists: (command) => command !== 'tmux' }))).toMatchObject({ status: 'warn', detail: '没有跑: 没装 tmux' });
+    expect(row(await runDoctorChecks('default', { ...baseDeps(probe), commandExists: (command) => command !== 'claude' }))).toMatchObject({ status: 'warn', detail: '没有跑: `claude` 不在 PATH 上' });
+    expect(ran).toBe(0);
+  });
+
+  it('reports a probe that threw as a failure', async () => {
+    writeConfig();
+    const results = await runDoctorChecks('default', baseDeps(async () => { throw new Error('no server running'); }));
+    expect(row(results)).toEqual({ name: '常驻自检', status: 'error', detail: 'no server running' });
+  });
+
+  it('names the setup page claude stopped at, with the screen', () => {
+    const result = residentProbeResult({ start: { ok: false, message: 'claude stopped at a setup page (login)', screen: '\n Select login method:\n ❯ 1. Claude account\n\n' } });
+    expect(result).toMatchObject({ status: 'error', detail: 'claude 没启动起来: 停在登录页' });
+    expect(result.notes).toEqual([
+      '在这个终端里用 WB_CLAUDE_COMMAND 的命令跑一次 claude, 走完登录和首次设置, 再跑一次自检',
+      '当时的画面:',
+      '|  Select login method:',
+      '|  ❯ 1. Claude account',
+    ]);
+    expect(residentProbeResult({ start: { ok: false, message: 'claude exited while starting (exit 127)', screen: '' } }))
+      .toEqual({ name: '常驻自检', status: 'error', detail: 'claude 没启动起来: claude exited while starting (exit 127)', notes: [] });
+  });
+
+  it('warns about what the installed claude does not write', () => {
+    const result = residentProbeResult({
+      start: { ok: true, ms: 1000, bracketedPaste: null },
+      turn: { result: 'done', ms: 4000, reply: 'pong', records: { prompt: true, assistant: true, turnDuration: false } },
+    });
+    expect(result.status).toBe('warn');
+    expect(result.notes).toEqual([
+      expect.stringContaining('状态文件里没有 status'),
+      expect.stringContaining('没有回合结束记录 (turn_duration)'),
+      expect.stringContaining('没有报上下文用量'),
+      expect.stringContaining('报不出输入框是否就绪'),
+    ]);
+    // Notes alone do not make it a warning.
+    expect(residentProbeResult({ ...good, start: { ok: true, ms: 1, status: 'idle', bracketedPaste: null } }).status).toBe('ok');
+  });
+
+  it('fails a turn that did not end, errored, or ended without an answer', () => {
+    const records = { prompt: true, assistant: false, turnDuration: false };
+    const start = { ok: true as const, ms: 1000, status: 'idle', bracketedPaste: true };
+    expect(residentProbeResult({ start, turn: { result: 'timeout', ms: 90_000, reply: '', records } })).toEqual({
+      name: '常驻自检',
+      status: 'error',
+      detail: 'claude 起来了 (1.0s), 但这一轮等了 90.0s 还没有结束',
+      notes: ['transcript 里: 发出的话有, claude 的答复没有, 回合结束记录没有'],
+    });
+    const failed = residentProbeResult({ start, turn: { result: 'error', ms: 20_000, reply: '', error: 'claude 没有收下这条消息\n❯ Reply with', records: { ...records, prompt: false } } });
+    expect(failed).toMatchObject({ status: 'error', detail: 'claude 起来了 (1.0s), 但这一轮没跑通: claude 没有收下这条消息' });
+    expect(failed.notes).toEqual(['当时的画面:', '| ❯ Reply with', 'transcript 里: 发出的话没有, claude 的答复没有, 回合结束记录没有']);
+    expect(residentProbeResult({ start, turn: { result: 'done', ms: 3000, reply: '', records: { ...records, turnDuration: true } } }))
+      .toMatchObject({ status: 'error', detail: expect.stringContaining('没读到 claude 的答复') });
+  });
+});
+
 describe('wb-bot subcommands', () => {
   it('parses init / doctor with their flags', () => {
     expect(parseArgs(['init', '--bot', 'b1', '--force'])).toEqual({ command: 'init', botId: 'b1', force: true });
     expect(parseArgs(['doctor'])).toEqual({ command: 'doctor' });
+    expect(parseArgs(['doctor', '--resident', '--bot', 'b1'])).toEqual({ command: 'doctor', resident: true, botId: 'b1' });
+    expect(parseArgs(['init', '--resident'])).toEqual({ command: 'init' });
     expect(parseArgs(['positional', 'init'])).toEqual({});
   });
 });
