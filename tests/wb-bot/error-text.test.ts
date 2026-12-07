@@ -46,6 +46,19 @@ describe('describeRunError', () => {
     expect(describeRunError(failed('claude stopped at a setup page (theme)'))?.headline).toBe('❌ claude 没启动起来: 停在首次运行的主题选择页');
   });
 
+  it('tells a used-up quota, a lost login and a full context apart from a crash', () => {
+    expect(describeRunError(failed("You've hit your session limit · resets 3pm"))).toMatchObject({
+      headline: '⏳ 额度用完了, 这一轮没有跑完',
+      detail: "You've hit your session limit · resets 3pm",
+    });
+    expect(describeRunError(failed("You're out of extra usage · resets 3pm"))?.headline).toBe('⏳ 额度用完了, 这一轮没有跑完');
+    expect(describeRunError(failed('Credit balance is too low'))?.headline).toBe('⏳ 额度用完了, 这一轮没有跑完');
+    expect(describeRunError(failed('Not logged in · Please run /login'))?.headline).toBe('❌ claude 没有登录, 或者凭证失效了');
+    expect(describeRunError(failed('Prompt is too long'))?.headline).toBe('❌ 上下文太长, claude 接不下去了');
+    // Long output that only mentions a limit is not claude's own error line.
+    expect(describeRunError(failed(`${'log line\n'.repeat(60)}usage limit reached`))?.headline).toBe('❌ 出错了');
+  });
+
   it('points at doctor when the agent command cannot start', () => {
     expect(describeRunError(failed('spawn failed: spawn claude ENOENT'))).toMatchObject({
       headline: '❌ agent 命令没能启动',

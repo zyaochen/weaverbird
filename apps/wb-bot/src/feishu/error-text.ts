@@ -1,4 +1,5 @@
 import { stopMessage } from '../../../../packages/core/src/runner/stop-signal.js';
+import { apiErrorCode } from '../../../../packages/core/src/resident/transcript.js';
 import type { StreamState } from './stream-state.js';
 
 /** How a run error is shown on the card: what happened, raw details, and what to do next. */
@@ -68,6 +69,17 @@ function describeMessage(message: string): RunErrorView {
       detail: spawnFailed[1]!.trim(),
       hint: '检查配置里的 claude / codex 命令在 PATH 上, 可以在终端跑 wb-bot doctor',
     };
+  }
+  // claude's own one-line API errors; anything long is output that happens to mention one.
+  const code = message.length <= 400 ? apiErrorCode(message) : 'crashed';
+  if (code === 'rate_limit') {
+    return { headline: '⏳ 额度用完了, 这一轮没有跑完', detail: message, hint: '等额度恢复 (上面写了恢复时间的话) 再点「重试」; 用 /model 换一个模型也可以' };
+  }
+  if (code === 'auth') {
+    return { headline: '❌ claude 没有登录, 或者凭证失效了', detail: message, hint: '在这台电脑的终端里跑 claude, 用 /login 重新登录, 再点「重试」' };
+  }
+  if (code === 'context_length') {
+    return { headline: '❌ 上下文太长, claude 接不下去了', detail: message, hint: '发 /compact 压缩上下文后重发, 或点「新会话」' };
   }
   return { headline: '❌ 出错了', detail: message, hint: RETRY_HINT };
 }

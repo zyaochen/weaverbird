@@ -145,8 +145,20 @@ function livePhase(state: StreamState): string {
   return '🧠 思考中';
 }
 
+// claude's names for what it waits on (the `waitingFor` of its state file).
+const WAITING_FOR: Record<string, string> = {
+  'permission prompt': '权限确认',
+  'dialog open': '选择框或面板',
+  'input needed': '要你输入的一项',
+  'worker request': '子任务的权限请求',
+  'sandbox request': '沙箱权限请求',
+};
+
 function noticeLines(state: StreamState): string[] {
   const lines = (state.notices ?? []).map((notice) => `⚠️ ${notice}`);
+  if (state.waitingFor && state.terminalState === 'running' && state.stopState === 'running') {
+    lines.push(`⏸ claude 在终端里等一个答复: ${WAITING_FOR[state.waitingFor] ?? state.waitingFor}。这里没有它的卡片, 主人可以发 /keys 用按键答, 或到电脑上答; 不想等就点停止`);
+  }
   if (state.quietMinutes && state.terminalState === 'running' && state.stopState === 'running') {
     lines.push(`⏳ 已 ${state.quietMinutes} 分钟没有新输出, 可能在跑耗时的命令; 不想等可以点停止`);
   }

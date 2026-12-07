@@ -3,7 +3,7 @@ import type { AgentEvent } from '../agent/types.js';
 import { readClaudeProcessState, transcriptPath, type ClaudeProcessState } from './claude-files.js';
 import { residentAheadPath, residentPaneTarget, updateResidentRecord, type ResidentRecord, type ResidentTurn } from './registry.js';
 import { realClock, type ResidentClock } from './session.js';
-import { TranscriptReader, TurnTracker } from './transcript.js';
+import { apiErrorCode, TranscriptReader, TurnTracker } from './transcript.js';
 import type { Tmux } from './tmux.js';
 import { inputBlocked, typeIntoClaude, waitingOnDialog, type InputBlock } from './typing.js';
 
@@ -165,7 +165,9 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
         return finish('done');
       }
       if (tracker.outcome.kind === 'error') {
-        emit({ type: 'error', message: tracker.outcome.message, code: 'crashed', recoverable: false });
+        const code = apiErrorCode(tracker.outcome.message);
+        // Quota comes back and a login can be redone; the same prompt then goes through.
+        emit({ type: 'error', message: tracker.outcome.message, code, recoverable: code === 'rate_limit' || code === 'auth' });
         return finish('error');
       }
       if (stopRequested) return finish('stopped');

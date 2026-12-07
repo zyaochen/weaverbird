@@ -41,6 +41,8 @@ export type StreamState = {
   lastProgressAt?: number;
   /** Minutes without progress, set by the bot's sweep once a run has gone quiet; cleared by the next progress. */
   quietMinutes?: number;
+  /** The dialog claude sits on in its terminal that no card here answers (claude's own name for it). */
+  waitingFor?: string;
   /** 排队提示卡: 带「停下当前, 先处理这条」按钮. */
   followUpNotice?: boolean;
   /** Notice of a message waiting for another conversation's run in the same repo: a 「不等了, 直接跑」 button. */
@@ -88,7 +90,7 @@ const PROGRESS_EVENTS = new Set<AgentEvent['type']>(['text', 'thinking', 'tool_u
 export function reduceStreamState(state: StreamState, event: AgentEvent): StreamState {
   const next = reduceEvent(state, event);
   if (!PROGRESS_EVENTS.has(event.type)) return next;
-  const { quietMinutes: _quiet, ...rest } = next;
+  const { quietMinutes: _quiet, waitingFor: _waiting, ...rest } = next;
   return { ...rest, lastProgressAt: Date.now() };
 }
 

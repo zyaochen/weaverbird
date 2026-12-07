@@ -107,6 +107,17 @@ export class ResidentClaudes {
     return Boolean(turn && !turn.endedAt);
   }
 
+  /**
+   * The dialog the claude of this run sits on in its terminal (`permission prompt`, `dialog open`,
+   * `input needed`, …); null when it is on none.
+   */
+  waitingFor(key: string, runId: string): string | null {
+    const record = this.record(key);
+    if (!record?.claudePid || !record.turn || record.turn.endedAt || record.turn.runId !== runId) return null;
+    const state = readClaudeProcessState(record.claudePid);
+    return state?.status === 'waiting' ? state.waitingFor ?? 'dialog open' : null;
+  }
+
   /** The tmux server and pane a record's claude runs in. */
   private paneOf(record: ResidentRecord): { tmux: Tmux; target: string } {
     return { tmux: record.adopted ? this.adoptedTmux(record) : this.tmux, target: residentPaneTarget(record) };

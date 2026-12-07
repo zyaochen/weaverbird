@@ -2,7 +2,7 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { contextWindowOf, TranscriptReader, TurnTracker, type TranscriptRecord } from '../../packages/core/src/resident/transcript.js';
+import { apiErrorCode, contextWindowOf, TranscriptReader, TurnTracker, type TranscriptRecord } from '../../packages/core/src/resident/transcript.js';
 import { detectSetupPage, detectStartupDialog, launchHash } from '../../packages/core/src/resident/session.js';
 import { parseResidentTurnArgs, residentTurnArgs } from '../../packages/core/src/resident/resident-turn-main.js';
 import {
@@ -271,6 +271,19 @@ describe('context use', () => {
     expect(contextWindowOf('sonnet', 250_000)).toBe(1_000_000);
     expect(contextWindowOf(undefined, 1000)).toBeUndefined();
     expect(contextWindowOf(undefined, 250_000)).toBe(1_000_000);
+  });
+});
+
+describe('API errors', () => {
+  it('sorts the messages claude prints into quota, login, context and the rest', () => {
+    expect(apiErrorCode("You've hit your weekly limit · resets Mon 9am")).toBe('rate_limit');
+    expect(apiErrorCode("You've hit your monthly spend limit.")).toBe('rate_limit');
+    expect(apiErrorCode("You're out of usage credits · Your org is out of usage · contact your admin")).toBe('rate_limit');
+    expect(apiErrorCode('Credit balance is too low')).toBe('rate_limit');
+    expect(apiErrorCode('Invalid API key · Fix external API key')).toBe('auth');
+    expect(apiErrorCode('OAuth token revoked · Please run /login')).toBe('auth');
+    expect(apiErrorCode('Prompt is too long')).toBe('context_length');
+    expect(apiErrorCode('API Error: 500 {"type":"error"}')).toBe('crashed');
   });
 });
 

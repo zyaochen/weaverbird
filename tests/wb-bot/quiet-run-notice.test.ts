@@ -17,7 +17,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-type Session = { runId: string; state: StreamState; quietReminded?: boolean };
+type Session = { runId: string; state: StreamState; quietReminded?: boolean; waitReminded?: boolean };
 
 function setup() {
   const dataDir = mkdtempSync(join(tmpdir(), 'wb-quiet-'));
@@ -30,7 +30,9 @@ function setup() {
     async updateCard() {},
     async replyText(id, text) { texts.push({ id, text }); return 'text-1'; },
   }, '/tmp', undefined, { dataDir, wbRunnerMainPath: '/dev/null', botId: 'default' });
-  const internals = handler as unknown as { sweepQuietRuns(now: number): Promise<void>; activeSessions: Map<string, unknown> };
+  const internals = handler as unknown as { sweepQuietRuns(now: number): Promise<void>; activeSessions: Map<string, unknown>; residentWaitingFor(): string | null };
+  const terminal = { waitingFor: null as string | null };
+  internals.residentWaitingFor = () => terminal.waitingFor;
   const now = Date.now();
   const session: Session & Record<string, unknown> = {
     scopeKey: 'u1:t1:claude-code', threadId: 't1', homeGroupId: null, sourceMessageId: 'm1', replyMessageId: 'reply-1', run: null, runId: 'run-1',
@@ -40,7 +42,7 @@ function setup() {
   };
   internals.activeSessions.set('u1:t1:claude-code', session);
   return {
-    dataDir, texts, flushed, session, now,
+    dataDir, texts, flushed, session, now, terminal,
     sweep: (at: number) => internals.sweepQuietRuns(at),
     close() { handler.dispose(); store.close(); },
   };
@@ -91,6 +93,64 @@ describe('quiet run notice', () => {
       await t.sweep(t.now + 20 * MINUTE);
       expect(t.session.state.quietMinutes).toBeUndefined();
       expect(t.texts).toHaveLength(0);
+    } finally {
+      t.close();
+    }
+  });
+
+  it('says what claude waits on in its terminal once it has been up over two sweeps, and reminds once', async () => {
+    const t = setup();
+    try {
+      t.terminal.waitingFor = 'dialog open';
+      await t.sweep(t.now + 5_000);
+      expect(t.session.state.waitingFor).toBeUndefined();
+      expect(t.flushed).toHaveLength(0);
+
+      await t.sweep(t.now + 10_000);
+      expect(t.session.state.waitingFor).toBe('dialog open');
+      expect(t.flushed.at(-1)).toContain('claude 在终端里等一个答复: 选择框或面板');
+      expect(t.texts).toHaveLength(1);
+      expect(t.texts[0]!.text).toContain('<at user_id="u1"></at>');
+      expect(t.texts[0]!.text).toContain('/keys');
+
+      // Waiting on the user is not a quiet run.
+      await t.sweep(t.now + 20 * MINUTE);
+      expect(t.session.state.quietMinutes).toBeUndefined();
+      expect(t.texts).toHaveLength(1);
+
+      t.terminal.waitingFor = null;
+      await t.sweep(t.now + 20 * MINUTE + 5_000);
+      expect(t.session.state.waitingFor).toBeUndefined();
+      expect(t.flushed.at(-1)).not.toContain('claude 在终端里等一个答复');
+    } finally {
+      t.close();
+    }
+  });
+
+  it('leaves a dialog that has a card to that card', async () => {
+    const t = setup();
+    try {
+      t.terminal.waitingFor = 'permission prompt';
+      await t.sweep(t.now + 5_000);
+      new AskRequestStore(t.dataDir).create({ runId: 'run-1', botId: 'default', userOpenId: 'u1', threadId: 't1', replyMessageId: 'reply-1', agentId: 'claude-code', questions: [{ question: 'Which?', multiSelect: false, options: [{ label: 'A' }] }] });
+      await t.sweep(t.now + 10_000);
+      await t.sweep(t.now + 15_000);
+      expect(t.session.state.waitingFor).toBeUndefined();
+      expect(t.texts).toHaveLength(0);
+    } finally {
+      t.close();
+    }
+  });
+
+  it('drops the terminal wait from the card when claude goes on', async () => {
+    const t = setup();
+    try {
+      t.terminal.waitingFor = 'permission prompt';
+      await t.sweep(t.now + 5_000);
+      await t.sweep(t.now + 10_000);
+      expect(JSON.stringify(renderCard(t.session.state))).toContain('权限确认');
+      t.session.state = reduceStreamState(t.session.state, { type: 'tool_result', id: 'x', output: 'ok', isError: false });
+      expect(t.session.state.waitingFor).toBeUndefined();
     } finally {
       t.close();
     }
