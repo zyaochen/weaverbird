@@ -22,7 +22,7 @@ const APPROVAL_MESSAGES: Record<string, string> = {
 };
 
 // The pages of packages/core/src/resident/session.ts setupPageMessage().
-const SETUP_PAGES: Record<string, string> = {
+export const SETUP_PAGES: Record<string, string> = {
   login: '登录页',
   'api-key': '「要不要用环境里的 API key」确认页',
   theme: '首次运行的主题选择页',

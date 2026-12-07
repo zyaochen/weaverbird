@@ -1,14 +1,18 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import Database from 'better-sqlite3';
 import { resolveDataDir } from '../../../../packages/core/src/paths.js';
 import { parseAcpAgents } from '../../../../packages/core/src/agent/acp-agent.js';
+import { probeResidentClaude, type ResidentProbe } from '../../../../packages/core/src/resident/probe.js';
+import { paneEnv } from '../../../../packages/core/src/resident/resident-turn-main.js';
 import { commandExists, splitCommand } from '../agent-registry.js';
 import { loadBotEnvFromFile, type BotConfig } from '../config/bot-env.js';
 import { botEnvPath } from '../config/config-paths.js';
-import { claudeBackendSetting } from '../resident/manager.js';
+import { claudeBackendSetting, resolveTmux } from '../resident/manager.js';
 import { createLarkBotIdentityFetcher, type BotIdentity } from '../feishu/bot-identity.js';
+import { SETUP_PAGES } from '../feishu/error-text.js';
 import { CWD_DENYLIST, validateCwd } from '../security/cwd-guard.js';
 import { ownersFromEnv, parseAllowedOpenIds } from '../security/sender-allowlist.js';
 import { FEISHU_SETUP_CHECKLIST } from './setup-checklist.js';
@@ -33,7 +37,22 @@ export interface DoctorDeps {
   /** The running weaverbird version and a lookup of the latest published one; no version row without them. */
   currentVersion?: string;
   latestVersion?: () => Promise<string | null>;
+  /**
+   * Starts a claude in tmux the way the bot does and runs one turn on it (`wb-bot doctor
+   * --resident`); no such row without it.
+   */
+  probeResident?: (input: ResidentProbeInput) => Promise<ResidentProbe>;
 }
+
+export type ResidentProbeInput = {
+  /** claude and its flags, from WB_CLAUDE_COMMAND. */
+  command: string[];
+  tmux: string;
+  /** The directory the probe's claude runs in. */
+  cwd: string;
+  /** WB_* settings of the bot's config file that are not in this process's env. */
+  extraEnv: Record<string, string>;
+};
 
 const MIN_NODE_MAJOR = 22;
 const IDENTITY_TIMEOUT_MS = 15_000;
@@ -103,6 +122,81 @@ function checkClaudeBackend(config: BotConfig, exists: (command: string) => bool
     detail: '没装 tmux, claude 退回每条消息跑一次 claude -p',
     notes: ['装上 tmux (macOS: brew install tmux) 后重启 bot; 不想常驻就设 WB_CLAUDE_BACKEND=print'],
   };
+}
+
+const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+
+function screenNotes(screen: string, lines = 8): string[] {
+  const tail = screen.split('\n').map((line) => line.trimEnd()).filter((line) => line.trim()).slice(-lines);
+  return tail.length > 0 ? ['当时的画面:', ...tail.map((line) => `| ${line}`)] : [];
+}
+
+/** What one turn on a claude started for the check says about the resident backend here. */
+export function residentProbeResult(probe: ResidentProbe): CheckResult {
+  const name = '常驻自检';
+  const { start, turn } = probe;
+  if (!start.ok) {
+    const setup = /^claude stopped at a setup page \(([\w-]+)\)$/.exec(start.message);
+    if (setup) {
+      return {
+        name,
+        status: 'error',
+        detail: `claude 没启动起来: 停在${SETUP_PAGES[setup[1]!] ?? '首次设置页'}`,
+        notes: ['在这个终端里用 WB_CLAUDE_COMMAND 的命令跑一次 claude, 走完登录和首次设置, 再跑一次自检', ...screenNotes(start.screen)],
+      };
+    }
+    return { name, status: 'error', detail: `claude 没启动起来: ${start.message}`, notes: screenNotes(start.screen) };
+  }
+  if (!turn) return { name, status: 'error', detail: `claude 起来了 (${seconds(start.ms)}), 但没有跑这一轮` };
+  const has = (present: boolean) => (present ? '有' : '没有');
+  const seen = `transcript 里: 发出的话${has(turn.records.prompt)}, claude 的答复${has(turn.records.assistant)}, 回合结束记录${has(turn.records.turnDuration)}`;
+  if (turn.result === 'timeout') {
+    return { name, status: 'error', detail: `claude 起来了 (${seconds(start.ms)}), 但这一轮等了 ${seconds(turn.ms)} 还没有结束`, notes: [seen] };
+  }
+  if (turn.result !== 'done') {
+    const [first = '', ...rest] = (turn.error ?? '这一轮被中断了').split('\n');
+    return { name, status: 'error', detail: `claude 起来了 (${seconds(start.ms)}), 但这一轮没跑通: ${first}`, notes: [...screenNotes(rest.join('\n')), seen] };
+  }
+  if (!turn.reply || !turn.records.assistant) {
+    return {
+      name,
+      status: 'error',
+      detail: '这一轮结束了, 但没读到 claude 的答复: 装的 claude 写 transcript 的格式可能和 bot 认得的不一样',
+      notes: [seen],
+    };
+  }
+  const notes: string[] = [];
+  let status: CheckStatus = 'ok';
+  if (!start.status) {
+    status = 'warn';
+    notes.push('claude 的状态文件里没有 status: 它停在确认框上时 bot 只能靠读屏判断, 升级 claude 可以解决');
+  }
+  if (!turn.records.turnDuration) {
+    status = 'warn';
+    notes.push('transcript 里没有回合结束记录 (turn_duration): 改为等 claude 回到空闲再收尾, 每轮多等约 3 秒');
+  }
+  if (!turn.contextTokens) notes.push('这一轮没有报上下文用量, 卡片上不会有上下文占用那一行');
+  if (start.bracketedPaste === null) notes.push('这个 tmux 报不出输入框是否就绪 (3.7 之前的版本), 启动时改为多等一会儿');
+  const reply = turn.reply.length > 40 ? `${turn.reply.slice(0, 40)}…` : turn.reply;
+  return { name, status, detail: `起 claude ${seconds(start.ms)}, 跑一轮 ${seconds(turn.ms)}, 答复「${reply.replace(/\s+/g, ' ')}」`, notes };
+}
+
+async function checkResidentProbe(config: BotConfig, dataDir: string, deps: DoctorDeps): Promise<CheckResult> {
+  const name = '常驻自检';
+  const skipped = (why: string): CheckResult => ({ name, status: 'warn', detail: `没有跑: ${why}` });
+  if (!config.agentAllowed.includes('claude-code')) return skipped('没有启用 claude-code');
+  if (claudeBackendSetting({ WB_CLAUDE_BACKEND: config.extraEnv['WB_CLAUDE_BACKEND'] ?? process.env['WB_CLAUDE_BACKEND'] }) === 'print') {
+    return skipped('WB_CLAUDE_BACKEND=print, claude 不常驻');
+  }
+  const tmux = config.extraEnv['WB_TMUX_BIN']?.trim() || 'tmux';
+  if (!deps.commandExists(tmux)) return skipped('没装 tmux');
+  const { head, prepend } = splitCommand(config.claudeCommand);
+  if (!deps.commandExists(head)) return skipped(`\`${head}\` 不在 PATH 上`);
+  try {
+    return residentProbeResult(await deps.probeResident!({ command: [head, ...prepend], tmux, cwd: join(dataDir, 'doctor-probe'), extraEnv: config.extraEnv }));
+  } catch (error) {
+    return { name, status: 'error', detail: errorMessage(error) };
+  }
 }
 
 /** Any one scope of a group is enough; Feishu has split the old im:message into finer scopes. */
@@ -217,6 +311,7 @@ export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<
     }
     results.push(...checkAgents(config, deps.commandExists));
     results.push(checkClaudeBackend(config, deps.commandExists));
+    if (deps.probeResident) results.push(await checkResidentProbe(config, config.extraEnv['WB_DATA_DIR']?.trim() || deps.dataDir, deps));
     results.push(checkAllowlist(config));
     if (config.defaultCwd) {
       const cwd = validateCwd(config.defaultCwd, [config.defaultCwd], CWD_DENYLIST);
@@ -271,7 +366,25 @@ function larkClient(appId: string, appSecret: string): Lark.Client {
   return new Lark.Client({ appId, appSecret, loggerLevel: Lark.LoggerLevel.error });
 }
 
-export async function runDoctorCommand(botId: string, configDir: string): Promise<number> {
+/** The probe on a tmux server and in files of its own, both gone afterwards. */
+async function probeResident(input: ResidentProbeInput): Promise<ResidentProbe> {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-doctor-'));
+  try {
+    return await probeResidentClaude({
+      socket: `wb-doctor-${process.pid}`,
+      tmuxBin: resolveTmux({ ...process.env, WB_TMUX_BIN: input.tmux }) ?? input.tmux,
+      dir,
+      cwd: input.cwd,
+      command: input.command,
+      env: paneEnv({ ...process.env, ...input.extraEnv }),
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export async function runDoctorCommand(botId: string, configDir: string, options: { resident?: boolean } = {}): Promise<number> {
+  if (options.resident) console.log('常驻自检会起一个 claude 跑一轮 (用掉一次很短的对话), 大约十几秒…\n');
   const results = await runDoctorChecks(botId, {
     nodeVersion: process.version,
     configDir,
@@ -286,6 +399,7 @@ export async function runDoctorCommand(botId: string, configDir: string): Promis
     openSqlite: () => new Database(':memory:').close(),
     currentVersion: runningVersion(),
     latestVersion: () => npmResolveVersion('latest'),
+    ...(options.resident ? { probeResident } : {}),
   });
   console.log(`wb-bot doctor · bot ${botId}\n`);
   console.log(renderDoctorReport(results));
