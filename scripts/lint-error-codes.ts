@@ -36,7 +36,8 @@ function walk(dir: string): string[] {
 
 function stripComments(input: string): string {
   return input
-    .replace(/\/\*[\s\S]*?\*\//g, '')
+    // Keep the line breaks of a block comment, so a finding names the line it is on.
+    .replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, ''))
     .replace(/\/\/.*$/gm, '');
 }
 
