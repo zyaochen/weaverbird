@@ -520,6 +520,10 @@ type ActiveSession = {
   sessionId?: string;
   /** The thread already got the one reminder that this run has gone quiet. */
   quietReminded?: boolean;
+  /** What claude waited on in its terminal at the last sweep, with no card for it. */
+  waitSeen?: string;
+  /** The thread already got the one reminder that claude waits in its terminal. */
+  waitReminded?: boolean;
   /** The Feishu chat and directory of the run; unknown for a run picked up after a restart. */
   chatId?: string;
   chatType?: string;
@@ -3291,10 +3295,12 @@ export class EventHandler {
   private async sweepQuietRuns(now = Date.now()): Promise<void> {
     const waiting = new Set([...this.approvalRequests.listPending(), ...this.askRequests.listPending()].map((request) => request.runId));
     for (const session of new Set(this.activeSessions.values())) {
+      if (session.state.agentId === 'system' || session.state.terminalState !== 'running' || session.state.stopState !== 'running') continue;
+      const carded = Boolean(session.runId && waiting.has(session.runId));
+      const onDialog = await this.noteTerminalWait(session, carded);
       const { state } = session;
-      if (state.agentId === 'system' || state.terminalState !== 'running' || state.stopState !== 'running') continue;
       const quietMs = now - (state.lastProgressAt ?? session.startedAt);
-      const isQuiet = quietMs >= this.quietNoticeMs && !(session.runId && waiting.has(session.runId));
+      const isQuiet = quietMs >= this.quietNoticeMs && !carded && !onDialog;
       const minutes = isQuiet ? Math.max(1, Math.floor(quietMs / 60_000)) : undefined;
       if (minutes !== state.quietMinutes) {
         const { quietMinutes: _previous, ...rest } = state;
@@ -3311,6 +3317,41 @@ export class EventHandler {
         `<at user_id="${userOpenId}"></at> ⏳ ${session.agentId} 已经 ${minutes} 分钟没有新输出了。可能在跑耗时的命令, 也可能卡住了; 不想等就点运行卡上的停止。`,
       ).catch((error: unknown) => logger.warn({ scopeKey: session.scopeKey, error }, 'quiet run reminder failed'));
     }
+  }
+
+  /** What the run's resident claude waits on in its terminal; null for any other run. */
+  private residentWaitingFor(session: ActiveSession): string | null {
+    if (!this.residentClaudes || !session.runId || session.agentId !== 'claude-code') return null;
+    const userOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
+    return this.residentClaudes.waitingFor(this.residentClaudes.keyFor(userOpenId, session.threadId, this.botId), session.runId);
+  }
+
+  /**
+   * A dialog in claude's terminal that no card answers (a picker, a prompt of a session whose
+   * hooks do not reach the bot) goes on the run card, with one reminder in the thread. It has to
+   * be up over two sweeps: a permission prompt is up a moment before its card request arrives.
+   * Returns the dialog shown on the card.
+   */
+  private async noteTerminalWait(session: ActiveSession, carded: boolean): Promise<string | null> {
+    const dialog = carded ? null : this.residentWaitingFor(session);
+    const shown = dialog && session.waitSeen === dialog ? dialog : null;
+    session.waitSeen = dialog ?? undefined;
+    if ((session.state.waitingFor ?? null) !== shown) {
+      const { waitingFor: _previous, quietMinutes: _quiet, ...rest } = session.state;
+      session.state = shown ? { ...rest, waitingFor: shown } : rest;
+      void session.pipeline.flush(renderCard(session.state)).catch((error: unknown) => {
+        logger.warn({ scopeKey: session.scopeKey, error }, 'terminal wait card refresh failed');
+      });
+    }
+    if (shown && !session.waitReminded) {
+      session.waitReminded = true;
+      const userOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
+      await this.feishu.replyText(
+        session.replyMessageId,
+        `<at user_id="${userOpenId}"></at> ⏸ claude 在终端里等一个答复, 这里没有它的卡片 (详见运行卡)。主人可以发 /keys 用按键答, 或到电脑上答。`,
+      ).catch((error: unknown) => logger.warn({ scopeKey: session.scopeKey, error }, 'terminal wait reminder failed'));
+    }
+    return shown;
   }
 
   private async sweepAskRequests(): Promise<void> {

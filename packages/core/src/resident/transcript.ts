@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { mapClaudeStreamEvent } from '../agent/claude-code.js';
-import type { AgentEvent } from '../agent/types.js';
+import type { AgentEvent, ErrorCode } from '../agent/types.js';
 
 /**
  * Reads what an interactive claude appends to its transcript and follows one turn of it. The
@@ -109,6 +109,17 @@ function sameText(a: string, b: string): boolean {
 export function contextWindowOf(model: string | undefined, contextTokens: number): number | undefined {
   if (contextTokens > 200_000 || /\[1m\]$/i.test(model ?? '')) return 1_000_000;
   return model ? 200_000 : undefined;
+}
+
+/**
+ * What kind of failure an API error message of claude is, from the texts Claude Code 2.1 prints:
+ * out of quota or credit, not logged in, or a context that no longer fits.
+ */
+export function apiErrorCode(message: string): ErrorCode {
+  if (/You've hit your .*limit|out of (?:extra )?usage|usage limit reached|credit balance (?:is )?too low/i.test(message)) return 'rate_limit';
+  if (/Not logged in|Invalid API key|OAuth token (?:expired|revoked)|Please run \/login/i.test(message)) return 'auth';
+  if (/Prompt is too long/i.test(message)) return 'context_length';
+  return 'crashed';
 }
 
 export type TurnOutcome =
