@@ -158,7 +158,7 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
       if (clock.now() - endedAt >= END_GRACE_MS) tracker.finish();
     }
     if (tracker.outcome) {
-      const usage = tracker.usageEvent();
+      const usage = tracker.usageEvent(options.model);
       if (usage) emit(usage);
       if (tracker.outcome.kind === 'done') {
         emit({ type: 'done', continuationToken: sessionId });

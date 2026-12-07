@@ -23,7 +23,7 @@ export type StreamState = {
   tools: ToolEntry[];
   cwd?: string;
   model?: string;
-  usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number };
+  usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; contextTokens?: number; contextWindow?: number };
   continuationToken?: string;
   sessionShortId?: string;
   adminCancelEnabled?: boolean;
@@ -118,7 +118,10 @@ function reduceEvent(state: StreamState, event: AgentEvent): StreamState {
       )),
     };
   }
-  if (event.type === 'usage') return { ...state, usage: { inputTokens: event.inputTokens, outputTokens: event.outputTokens, costUsd: event.costUsd } };
+  if (event.type === 'usage') {
+    const { inputTokens, outputTokens, costUsd, contextTokens, contextWindow } = event;
+    return { ...state, usage: { inputTokens, outputTokens, costUsd, contextTokens, contextWindow } };
+  }
   if (event.type === 'done') {
     return {
       ...state,

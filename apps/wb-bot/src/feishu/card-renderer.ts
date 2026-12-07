@@ -191,6 +191,10 @@ function usageText(state: StreamState): string {
     parts.push(`tokens ${formatTokens(usage.inputTokens ?? 0)} in / ${formatTokens(usage.outputTokens ?? 0)} out`);
   }
   if (usage.costUsd !== undefined) parts.push(`$${usage.costUsd.toFixed(usage.costUsd < 1 ? 3 : 2)}`);
+  if (usage.contextTokens !== undefined) {
+    const share = usage.contextWindow ? ` (${Math.round((usage.contextTokens / usage.contextWindow) * 100)}%)` : '';
+    parts.push(`上下文 ${formatTokens(usage.contextTokens)}${share}`);
+  }
   return parts.join(' · ');
 }
 
