@@ -191,6 +191,72 @@ describe.skipIf(!hasTmux())('resident claude through the bot', () => {
   }, 60_000);
 });
 
+describe('/keys', () => {
+  beforeEach(() => {
+    process.env['WB_CLAUDE_BACKEND'] = 'resident';
+  });
+
+  it.skipIf(!hasTmux())('presses keys in the claude of the conversation for the one who asked, and for nobody else', async () => {
+    const dataDir = tempDir('wb-res-keys-');
+    const claudeDir = join(dataDir, 'claude-config');
+    process.env['CLAUDE_CONFIG_DIR'] = claudeDir;
+    process.env['WB_CLAUDE_COMMAND'] = `${process.execPath} ${FAKE_TUI}`;
+    const { store, handler, cards } = makeHandler(dataDir);
+    const text = () => cards.map((entry) => entry.card).join('\n');
+    const idle = () => !(handler as unknown as { activeSessions: Map<string, unknown> }).activeSessions.size;
+    const waiting = () => {
+      const sessions = join(claudeDir, 'sessions');
+      return existsSync(sessions) && readdirSync(sessions).some((name) => readFileSync(join(sessions, name), 'utf8').includes('"waiting"'));
+    };
+    const press = (userOpenId: string, messageId: string, requestId: string, eventId = '') =>
+      handler.handleCardAction({ eventId, userOpenId, threadId: 't1', messageId, action: 'resident_key', requestId });
+    try {
+      await handler.handleMessage({ eventId: 'e0', userOpenId: 'u1', threadId: 't1', messageId: 'm0', text: '/keys' });
+      expect(cards.at(-1)!.card).toContain('没有在跑的 claude 终端');
+
+      // No hook answers this prompt: it stays up in the terminal.
+      const run = handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: 'ASK delete it' });
+      await waitFor(waiting);
+      await handler.handleMessage({ eventId: 'e2', userOpenId: 'u1', threadId: 't1', messageId: 'm2', text: '/keys' });
+      const keypad = cards.at(-1)!;
+      expect(keypad.card).toContain('Do you want to proceed?');
+      const enter = /"requestId":"(enter:\d+)"/.exec(keypad.card)?.[1];
+      expect(enter).toBeDefined();
+
+      expect(JSON.stringify(await press('u2', keypad.id, enter!))).toContain('只有发 /keys 的人能按');
+      expect(JSON.stringify(await press('u1', 'some-other-card', enter!))).toContain('已经过期');
+      expect(JSON.stringify(await press('u1', keypad.id, 'C-c:1'))).toContain('已经过期');
+      expect(existsSync(join(claudeDir, 'approvals.log'))).toBe(false);
+
+      const pressed = await press('u1', keypad.id, enter!);
+      expect(JSON.stringify(pressed)).toContain('已按 Enter');
+      expect(JSON.stringify(pressed)).toContain('刚按了 Enter');
+      // The same callback again is not a second Enter.
+      expect(JSON.stringify(await press('u1', keypad.id, enter!))).toContain('duplicate');
+      await run;
+      await waitFor(() => text().includes('echo: ASK delete it') && idle());
+      expect(readFileSync(join(claudeDir, 'approvals.log'), 'utf8')).toBe('enter\n');
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  }, 60_000);
+
+  it('is the owner\'s alone', async () => {
+    const dataDir = tempDir('wb-res-keys-guest-');
+    process.env['CLAUDE_CONFIG_DIR'] = join(dataDir, 'claude-config');
+    process.env['WB_OWNER_OPEN_IDS'] = 'ou_owner';
+    const { store, handler, cards } = makeHandler(dataDir);
+    try {
+      await handler.handleMessage({ eventId: 'e1', userOpenId: 'ou_guest', threadId: 't1', messageId: 'm1', text: '/keys' });
+      expect(cards.at(-1)!.card).toContain('这个命令只有机器人的主人能用');
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  });
+});
+
 async function waitFor(check: () => boolean, ms = 30_000): Promise<void> {
   const deadline = Date.now() + ms;
   while (!check()) {

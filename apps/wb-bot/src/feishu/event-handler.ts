@@ -75,6 +75,7 @@ import { loadTerminalSecret, TerminalServer, terminalSecretPath, terminalSetting
 import type { ResidentRecord } from '../../../../packages/core/src/resident/registry.js';
 import type { SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
 import { claudeHooksInstalled } from '../cli/hooks.js';
+import { RESIDENT_KEY_ACTION, keypadKey, renderKeypadCard } from '../commands/keys.js';
 import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, adoptListing, adoptLiveSession, adoptLocalSession, renderAdoptCard, sessionTitle, type LiveSession } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
@@ -491,6 +492,8 @@ export type FeishuClient = {
 type RunCardOrigin = { sourceMessageId: string; userOpenId: string; threadId: string; agentId: string; cwd: string };
 
 const FOLLOW_UP_MEMORY = 200;
+/** How long claude is given to redraw after a key from a /keys card before its screen is read. */
+const KEYPAD_REDRAW_MS = 400;
 /** 无卡片运行 (云文档评论) 没有停止按钮, 超过这个时长自动停. */
 const HEADLESS_RUN_TIMEOUT_MS = 15 * 60 * 1000;
 
@@ -773,6 +776,8 @@ export class EventHandler {
   private readonly runArtifacts = new Map<string, string[]>();
   /** /adopt 列表卡 → 发起人与对话, 按钮回调里定位 scope. */
   private readonly adoptCards = new Map<string, { userOpenId: string; threadId: string; cwd: string }>();
+  /** /keys cards by message id: whose conversation they press keys in. */
+  private readonly keypadCards = new Map<string, { userOpenId: string; threadId: string }>();
   private readonly headlessScopes = new Set<string>();
   private staleRunSweepTimer: ReturnType<typeof setInterval> | null = null;
   /** Claudes kept running in tmux (WB_CLAUDE_BACKEND, default); absent when claude runs as `claude -p`. */
@@ -1305,6 +1310,11 @@ export class EventHandler {
 
     if (/^\/detach\s*$/.test(trimmedText)) {
       await this.handleDetach(event);
+      return;
+    }
+
+    if (/^\/keys\s*$/.test(trimmedText)) {
+      await this.handleKeys(event);
       return;
     }
 
@@ -3841,6 +3851,47 @@ export class EventHandler {
       : '这个对话没有接管电脑上的 claude');
   }
 
+  private async handleKeys(event: MessageEvent): Promise<void> {
+    // A key answers a permission prompt as well as a picker.
+    if (!this.owners.isOwner(event.userOpenId)) {
+      await this.replySystemCard(event.messageId, GUEST_REFUSAL);
+      return;
+    }
+    const resident = this.residentClaudes;
+    if (!resident) {
+      await this.replySystemCard(event.messageId, '这个机器人的 claude 不是常驻在终端里的 (WB_CLAUDE_BACKEND=print 或没有 tmux), 没有可以按键的画面');
+      return;
+    }
+    const screen = await resident.screenText(resident.keyFor(event.userOpenId, event.threadId, this.botId));
+    if (screen === null) {
+      await this.replySystemCard(event.messageId, '这个对话现在没有在跑的 claude 终端, 发一条消息它才会启动');
+      return;
+    }
+    const cardId = await this.feishu.replyCard(event.messageId, renderKeypadCard(screen, Date.now()));
+    rememberBounded(this.keypadCards, cardId, { userOpenId: event.userOpenId, threadId: event.threadId });
+  }
+
+  private async handleKeyAction(event: CardActionEvent): Promise<Record<string, unknown>> {
+    const origin = this.keypadCards.get(event.messageId);
+    const key = keypadKey(event.requestId);
+    if (!origin || !key) return { toast: { type: 'info', content: '这张卡已经过期, 重新发 /keys' } };
+    if (origin.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发 /keys 的人能按' } };
+    if (!this.owners.isOwner(event.userOpenId)) return { toast: { type: 'error', content: GUEST_REFUSAL } };
+    const resident = this.residentClaudes;
+    const residentKey = resident?.keyFor(origin.userOpenId, origin.threadId, this.botId);
+    if (!resident || !residentKey) return { toast: { type: 'info', content: '这个对话现在没有在跑的 claude 终端' } };
+    if (key.tmux !== null) {
+      if (!(await resident.pressKey(residentKey, key.tmux))) return { toast: { type: 'info', content: '这个对话的 claude 已经不在跑了' } };
+      logger.info({ userOpenId: event.userOpenId, threadId: origin.threadId, key: key.tmux }, 'key pressed in a resident claude from a /keys card');
+      // claude redraws after the key; the card shows what came of it.
+      await new Promise((resolve) => setTimeout(resolve, KEYPAD_REDRAW_MS));
+    }
+    const screen = await resident.screenText(residentKey);
+    if (screen === null) return { toast: { type: 'info', content: '这个对话的 claude 已经不在跑了' } };
+    const card = renderKeypadCard(screen, Date.now(), key.tmux === null ? undefined : key.label);
+    return { toast: { type: 'success', content: key.tmux === null ? '已刷新' : `已按 ${key.label}` }, card: { type: 'raw', data: card } };
+  }
+
   /** A turn of a resident claude that no run started (typed on the computer, a background task's report), posted to its conversation. */
   private async postSideTurn(record: ResidentRecord, turn: SideTurn): Promise<void> {
     const target = record.turn?.replyMessageId ?? record.replyTo;
@@ -3947,13 +3998,15 @@ export class EventHandler {
     const artifactSuffix = event.artifactIndex === undefined ? '' : `:${event.artifactIndex}`;
     // 提问卡表单可以改了再提交 (上次漏选), 内容不同不算重复.
     const formSuffix = event.formValue ? `:${JSON.stringify(event.formValue)}` : '';
-    const dedupKey = event.eventId || `card-action:${event.messageId}:${event.action}${artifactSuffix}${formSuffix}`;
+    // 按键卡每次刷新后按钮带新的序号: 同一个键可以连按, 同一次回调重发只算一下. 带上点的人, 别人点过 (被拒) 不占掉主人的这一下.
+    const keySuffix = event.action === RESIDENT_KEY_ACTION ? `:${event.requestId ?? ''}:${event.userOpenId}` : '';
+    const dedupKey = event.eventId || `card-action:${event.messageId}:${event.action}${artifactSuffix}${formSuffix}${keySuffix}`;
     if (this.isDuplicate(dedupKey)) {
       logger.info({ dedupKey, action: event.action }, 'duplicate card action ignored');
       return { toast: { type: 'info', content: 'duplicate' } };
     }
     // M13-H: 未知 action 提前动手, 给用户真话不是 "duplicate".
-    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, CWD_WAIT_SKIP_ACTION, ADOPT_SESSION_ACTION, ADOPT_PANE_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
+    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, CWD_WAIT_SKIP_ACTION, ADOPT_SESSION_ACTION, ADOPT_PANE_ACTION, RESIDENT_KEY_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
     if (!KNOWN_ACTIONS.has(event.action)) {
       logger.warn({ action: event.action, messageId: event.messageId }, 'unknown card action');
       return { toast: { type: 'error', content: `未知操作: ${event.action}, 请联系 owner` } };
@@ -3966,6 +4019,7 @@ export class EventHandler {
     if (event.action === FOLLOW_UP_INTERRUPT_ACTION) return this.handleFollowUpInterrupt(event);
     if (event.action === CWD_WAIT_SKIP_ACTION) return this.handleCwdWaitSkip(event);
     if (event.action === ADOPT_SESSION_ACTION || event.action === ADOPT_PANE_ACTION) return this.handleAdoptAction(event);
+    if (event.action === RESIDENT_KEY_ACTION) return this.handleKeyAction(event);
     const reverseAtThreadId = this.reverseAtThreadIdFor(event);
     const clickedSession = this.activeSessionsByMessageId.get(event.messageId);
     logger.info({

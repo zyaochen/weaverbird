@@ -227,6 +227,26 @@ export class ResidentClaudes {
     }
   }
 
+  /** The conversation's screen as plain text; null when its claude is not running. */
+  async screenText(key: string): Promise<string | null> {
+    const record = this.record(key);
+    if (!record || !(await this.alive(record))) return null;
+    const { tmux, target } = this.paneOf(record);
+    return tmux.capture(target).catch(() => null);
+  }
+
+  /**
+   * Presses one key in the conversation's claude, as someone at its terminal would: it answers
+   * whatever claude shows. False when that claude is not running.
+   */
+  async pressKey(key: string, tmuxKey: string): Promise<boolean> {
+    const record = this.record(key);
+    if (!record || !(await this.alive(record))) return false;
+    const { tmux, target } = this.paneOf(record);
+    await tmux.sendKeys(target, tmuxKey);
+    return true;
+  }
+
   /**
    * Stops the conversation's claude now (it restarts with --resume on the next message). An
    * adopted claude is only let go: it runs on in the user's tmux.
