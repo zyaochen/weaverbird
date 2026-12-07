@@ -20,6 +20,14 @@ const APPROVAL_MESSAGES: Record<string, string> = {
   'approval dispatch failed': '审批卡没发出去, 已按拒绝处理, 任务已停止',
 };
 
+// The pages of packages/core/src/resident/session.ts setupPageMessage().
+const SETUP_PAGES: Record<string, string> = {
+  login: '登录页',
+  'api-key': '「要不要用环境里的 API key」确认页',
+  theme: '首次运行的主题选择页',
+  'security-notes': '首次运行的安全须知页',
+};
+
 function describeMessage(message: string): RunErrorView {
   if (message === stopMessage('user')) return { headline: '⏹ 任务已被停止' };
   if (message === stopMessage('shutdown')) {
@@ -33,6 +41,15 @@ function describeMessage(message: string): RunErrorView {
       detail: message,
       collapsed: true,
       hint: '已经清掉这个会话, 点「重试」会开一个新会话重跑这条消息 (之前的上下文带不过来)',
+    };
+  }
+  const setup = /^claude stopped at a setup page \(([\w-]+)\)(?:\n([\s\S]*))?$/.exec(message);
+  if (setup) {
+    const screen = setup[2]?.trim();
+    return {
+      headline: `❌ claude 没启动起来: 停在${SETUP_PAGES[setup[1]!] ?? '首次设置页'}`,
+      ...(screen ? { detail: screen, collapsed: true } : {}),
+      hint: '这一页要人来答, bot 不替你选。在这台电脑的终端里用同样的命令和环境跑一次 claude, 走完登录和首次设置, 再点「重试」',
     };
   }
   const exited = /^child exited with code (-?\d+)(?:\n([\s\S]*))?$/.exec(message);

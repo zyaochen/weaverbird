@@ -36,6 +36,16 @@ describe('describeRunError', () => {
     expect(describeRunError(failed('child exited with code 137'))).not.toHaveProperty('detail');
   });
 
+  it('names the setup page claude stopped at and says who has to answer it', () => {
+    expect(describeRunError(failed('claude stopped at a setup page (login)\n Select login method:'))).toEqual({
+      headline: '❌ claude 没启动起来: 停在登录页',
+      detail: 'Select login method:',
+      collapsed: true,
+      hint: '这一页要人来答, bot 不替你选。在这台电脑的终端里用同样的命令和环境跑一次 claude, 走完登录和首次设置, 再点「重试」',
+    });
+    expect(describeRunError(failed('claude stopped at a setup page (theme)'))?.headline).toBe('❌ claude 没启动起来: 停在首次运行的主题选择页');
+  });
+
   it('points at doctor when the agent command cannot start', () => {
     expect(describeRunError(failed('spawn failed: spawn claude ENOENT'))).toMatchObject({
       headline: '❌ agent 命令没能启动',

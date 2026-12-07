@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { TranscriptReader, TurnTracker, type TranscriptRecord } from '../../packages/core/src/resident/transcript.js';
-import { detectStartupDialog, launchHash } from '../../packages/core/src/resident/session.js';
+import { detectSetupPage, detectStartupDialog, launchHash } from '../../packages/core/src/resident/session.js';
 import { parseResidentTurnArgs, residentTurnArgs } from '../../packages/core/src/resident/resident-turn-main.js';
 import {
   readResidentRecord,
@@ -251,6 +251,16 @@ describe('startup dialogs', () => {
     expect(detectStartupDialog('Quick safety check: Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder')).toBe('trust');
     expect(detectStartupDialog('WARNING: Claude Code running in Bypass Permissions mode\n❯ 1. No, exit\n  2. Yes, I accept')).toBe('bypass');
     expect(detectStartupDialog('❯ \n  ? for shortcuts')).toBeNull();
+  });
+
+  it('recognises the pages a person has to go through once', () => {
+    expect(detectSetupPage(" Let's get started.\n Choose the text style that looks best with your terminal\n ❯ 2. Dark mode ✔")).toBe('theme');
+    expect(detectSetupPage(' Select login method:\n ❯ 1. Claude account with subscription · Pro, Max, Team, or Enterprise')).toBe('login');
+    expect(detectSetupPage(" Browser didn't open? Use the url below to sign in (c to copy)\n Paste code here if prompted >")).toBe('login');
+    expect(detectSetupPage(' Detected a custom API key in your environment\n Do you want to use this API key?\n ❯ 2. No (recommended)')).toBe('api-key');
+    expect(detectSetupPage(' Security notes:\n 1. Claude can make mistakes\n Press Enter to continue…')).toBe('security-notes');
+    expect(detectSetupPage('❯ \n  ? for shortcuts')).toBeNull();
+    expect(detectSetupPage('Quick safety check: Is this a project you created or one you trust?')).toBeNull();
   });
 });
 

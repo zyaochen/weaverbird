@@ -25,6 +25,12 @@ const flag = (name) => {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : undefined;
 };
+// FAKE_LOGIN_PAGE=1: stays on the login page, as a claude that is not logged in does.
+if (process.env.FAKE_LOGIN_PAGE === '1') {
+  process.stdout.write('\x1b[?2004h Select login method:\r\n ❯ 1. Claude account with subscription\r\n   2. Anthropic Console account\r\n');
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
 if (process.env.FAKE_TRUST_PROMPT === '1') process.stdout.write('Quick safety check: Is this a project you created or one you trust?\r\n❯ 1. Yes, I trust this folder\r\n');
 let sessionId = flag('--session-id') ?? flag('--resume') ?? randomUUID();
 if (args.includes('--fork-session')) sessionId = randomUUID();

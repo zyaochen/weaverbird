@@ -41,6 +41,26 @@ export function detectStartupDialog(screen: string): StartupDialog | null {
   return null;
 }
 
+export type SetupPage = 'theme' | 'login' | 'api-key' | 'security-notes';
+/** A setup page still up after this long is not one claude passes on its own. */
+const SETUP_PAGE_MS = 2000;
+
+/**
+ * Pages of claude's first run and of its login, which a person goes through once in a terminal.
+ * The bot does not answer them: which account to log in with is not its choice to make.
+ */
+export function detectSetupPage(screen: string): SetupPage | null {
+  if (/Select login method:|Browser didn't open\? Use the url below to sign in|Paste code here if prompted/.test(screen)) return 'login';
+  if (/Do you want to use this API key\?/.test(screen)) return 'api-key';
+  if (/Choose the text style that looks best with your terminal/.test(screen)) return 'theme';
+  if (/^\s*Security notes:/m.test(screen)) return 'security-notes';
+  return null;
+}
+
+export function setupPageMessage(page: SetupPage): string {
+  return `claude stopped at a setup page (${page})`;
+}
+
 export type ResidentClock = { now(): number; sleep(ms: number): Promise<void> };
 
 export const realClock: ResidentClock = {
@@ -170,6 +190,7 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
   const timeout = options.startupTimeoutMs ?? 60_000;
   let answered = null as { dialog: StartupDialog; at: number } | null;
   let idleSince: number | null = null;
+  let setupSince: number | null = null;
   while (true) {
     const pane = await tmux.paneInfo(target);
     // A dead pane's last output is in the scrollback.
@@ -179,6 +200,7 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
     }
     const dialog = detectStartupDialog(screen);
     if (dialog) {
+      setupSince = null;
       // Answer again if the same prompt is still up after a while.
       if (answered?.dialog !== dialog || clock.now() - answered.at > DIALOG_RETRY_MS) {
         options.log?.(`answering claude startup prompt: ${dialog}`);
@@ -188,6 +210,14 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
       }
     } else {
       const state = findClaude(pane.pid);
+      // No state file yet: claude is not past its setup, so the text is a page of it and not a
+      // conversation that quotes one.
+      const setup = state ? null : detectSetupPage(screen);
+      setupSince = setup ? setupSince ?? clock.now() : null;
+      if (setup && clock.now() - setupSince! >= SETUP_PAGE_MS) {
+        await tmux.killSession(name);
+        throw new ResidentStartError(setupPageMessage(setup), screen);
+      }
       // The state file is written before the input box is up; bracketed paste comes on with it.
       const paste = state && state.status !== 'busy' ? await tmux.bracketedPaste(target) : false;
       if (paste === null) idleSince ??= clock.now();

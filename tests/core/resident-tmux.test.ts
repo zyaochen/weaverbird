@@ -197,6 +197,15 @@ describe.skipIf(!hasTmux())('resident claude in tmux (fake claude)', () => {
     await expect(failure).rejects.toMatchObject({ screen: expect.stringContaining('bad flag') });
   }, 30_000);
 
+  it('names the setup page claude stopped at instead of waiting out the start, and stops that claude', async () => {
+    const started = Date.now();
+    const failure = turn('x', { extraEnv: { FAKE_LOGIN_PAGE: '1' } });
+    await expect(failure).rejects.toThrow('claude stopped at a setup page (login)');
+    await expect(failure).rejects.toMatchObject({ screen: expect.stringContaining('Select login method:') });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(await tmux.listSessions()).toEqual([]);
+  }, 30_000);
+
   it('says the session is missing, the way claude does, without starting claude', async () => {
     await expect(turn('x', { token: '00000000-0000-4000-8000-000000000000' })).rejects.toThrow('No conversation found with session ID: 00000000-0000-4000-8000-000000000000');
     expect(launches()).toEqual([]);
