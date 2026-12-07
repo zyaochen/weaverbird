@@ -39,15 +39,27 @@ wb-bot doctor · bot default
                       · 群里不 @ 也响应 (im:message.group_msg)
 ✅ agent claude-code  `claude` 可用
 ✅ agent codex        `codex` 可用
+✅ claude 常驻        每个对话的 claude 常驻在 tmux 里 (`tmux`)
 ⚠️ 使用名单           没有设置 WB_ALLOWED_OPEN_IDS, 任何能给机器人发消息的人都能在这台电脑上执行命令
                       私聊机器人发 /whoami 拿到 open_id 后填进配置文件
 ✅ 默认工作目录       /Users/me/code
+✅ 版本               0.3.0, 是最新版本
 ✅ 数据目录           /Users/me/.weaverbird 可写, better-sqlite3 可用
 
-共 9 项: 8 通过 · 1 提醒 · 0 失败
+共 11 项: 10 通过 · 1 提醒 · 0 失败
 ```
 
-(The CLI output is in Chinese.) The last line counts passed / warning / failed checks. When something fails, it tells you to fix the ❌ items first, and if the app permissions are incomplete it also prints a checklist for the Feishu console. Once it is running, open a direct chat with the bot in Feishu and send:
+(The CLI output is in Chinese.) The last line counts passed / warning / failed checks. When something fails, it tells you to fix the ❌ items first, and if the app permissions are incomplete it also prints a checklist for the Feishu console.
+
+With tmux installed, also run `wb-bot doctor --bot default --resident`. It adds one check, 常驻自检 (resident self-check): it starts a `claude` in a temporary tmux server, sends one sentence and waits for the turn to end, then removes that `claude` and the turn's session file. It takes ten seconds or so and spends one short turn of your quota. When it passes, the row reads (started claude in 0.9s, one turn in 3.6s, replied "pong"):
+
+```text
+✅ 常驻自检           起 claude 0.9s, 跑一轮 3.6s, 答复「pong」
+```
+
+When `claude` is not logged in or stops at a first-run page, the row names the page and shows the terminal screen at that moment. It is worth running again after upgrading `claude` or tmux.
+
+Once the bot is running, open a direct chat with it in Feishu and send:
 
 ```text
 Create hello.txt in the current directory containing hello, then cat it
@@ -111,6 +123,16 @@ The following are optional; without them only the listed feature is affected:
 ![The view-terminal button on the run card opens a read-only page showing claude's terminal: the user's message, a Bash call and its output, and the thinking status line](docs/images/web-terminal.en.svg)
 
 *Illustration: the page shows the same screen as the tmux pane, what `tmux attach` would show on the computer.*
+
+**When `claude` waits for an answer in its terminal, press keys with `/keys`.** A resident `claude` sometimes opens a picker or a panel in its terminal that has no card, for example a skill asking you to choose an option. After it has been on one for 5 to 10 seconds, the run card gains the line 「⏸ claude 在终端里等一个答复: 选择框或面板」 (claude is waiting for an answer in its terminal: a picker or a panel) and the thread @-mentions you once. An owner then sends `/keys`, and the bot replies with a card: the bottom 24 lines of the terminal screen, and rows of key buttons under it.
+
+```text
+/keys
+```
+
+The keys are the digits 1–5, the four arrows, Enter, Esc, Tab and Space, plus 刷新画面 (refresh), which only reads the screen again. Each press is one key in the terminal of this conversation's `claude`, and the card then shows the screen after it. Only the owner who sent `/keys` can press. The web terminal is view-only, so `/keys` is how you answer such a prompt from Feishu; at the computer, `tmux -L wb-<bot id> attach` and answering there does the same.
+
+**See how full the context is.** After a resident `claude` finishes a turn, the usage line of the final card has one more item, for example 「上下文 45.2k (23%)」 (context): the tokens the last request read, cache included, and their share of the context window. When the share gets high, send `/compact`, or move to a new session with `/new --carry`.
 
 **Continue or start over.** A session keeps its context by default. On the final card, Continue sends "继续" (continue), Retry resends the original message, and New session archives the current session and starts a fresh one. Only the person who started the run can press these buttons, and they keep working after the bot restarts.
 
@@ -255,6 +277,7 @@ Common commands:
 | `/upgrade [now]` | see or install a new version |
 | `/adopt [all\|session id]` | take over a `claude` running in your tmux, or continue a Claude Code session from your computer (`all`: from any directory), and get the command to go back to it there |
 | `/detach` | let go of the `claude` taken over with `/adopt`; it runs on on the computer |
+| `/keys` | press keys (digits, arrows, Enter, Esc) in the terminal of this conversation's `claude`, to answer a picker it opened there (resident `claude`, owners only) |
 | `/cron add <time> <prompt>` | add a scheduled task; `/cron once` runs once, `--if '<command>'` checks first; manage with `/cron list`, `run`, `pause`, `resume`, `rm <number>` |
 | `/status` | tasks that are running |
 | `/tasks [N]` | recent tasks |
@@ -305,6 +328,9 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 - **An ACP agent is only gated when it asks.** The bot can only stop an ACP agent when the agent sends a permission request, so at the start of every run it switches the agent to its ask-first mode (the mode whose id is `default`, `ask` or `manual`) and judges the requests with the same rules as the approval cards. An agent without such a mode, or one that never asks, is not stopped by approval cards. The bot offers ACP agents no file, terminal or MCP services; they use their own tools. Image attachments are passed as local paths in the message. Tested with `claude-agent-acp` (continuing, `/mode plan`, approval deny and allow); Gemini CLI and OpenCode are wired by the protocol but have not been run. `codex-acp` 0.16 could not read my `~/.codex` config and did not start. The cost in the card footer is what the agent reports (shown only in USD); it may be off when a gateway swaps the model.
 - **Question cards work with `claude`, and with `codex` only under `WB_CODEX_TRANSPORT=app-server`.** `codex exec` answers its questions with nothing for you, and questions from ACP agents do not get a card. The app-server route is marked experimental by `codex` itself, and its question tool is still under development (checked with codex-cli 0.142.5); it was only tried on this computer against a stand-in model API, never in Feishu. If `codex` changes the protocol the route may break; drop the setting to go back to `codex exec`. Only the person who started the run can answer; a plain text reply is used as the answer to every question.
 - **A resident `claude` works by reading its session file.** When a turn ends and what the reply is both come from the session file under `~/.claude/projects`. Claude Code does not document this format; I checked it against 2.1.162. If a later version changes it, resident mode may not read replies or tell when a turn ends; then set `WB_CLAUDE_BACKEND=print` to go back to `claude -p`. Messages are typed with tmux's paste, so line breaks, `@` and `;` arrive as written. While `claude` is on a permission prompt or a picker, Enter picks the first option, so before typing the bot reads the state file `claude` writes and types nothing when it is on one; the state file is a moment behind the screen, so a prompt that comes up between the paste and the Enter can still be answered. An older `claude` does not write that state, and the bot looks at the screen for an option menu before typing instead. From tmux 3.7 the bot can tell when `claude`'s input box is ready; older versions (3.4 on Ubuntu 24.04, for example) cannot, so the bot waits until `claude` has been idle for 2 seconds; both 3.4 and 3.8 were tested. The bot answers the "trust this folder" and bypass-mode prompts `claude` shows at start, the same way `claude -p` behaves. Cloud-doc comments and `/btw` still run `claude -p`. Resident `claude`s survive a bot restart and the next message uses them; after the computer restarts they are gone, and the next message starts one with `--resume`. All of this was run locally against the real `claude` (continuing, adding messages mid-run, permission cards approved / denied / answered in the terminal, nothing typed while a permission prompt or the `/model` panel is up, the web terminal, take-over and `/detach`); it has not been tested in Feishu yet.
+- **`claude` takes a `/keys` press at once.** A key answers a picker, and a permission prompt too: Enter on one approves it. That is why only owners can send `/keys` and only the sender can press. The terminal screen on the card is posted into the conversation, where everyone in a group sees it; use a direct chat when the screen has something you would not show others. A keypad card stops working when the bot restarts; send `/keys` again. There is no Ctrl+C on it: pressed twice it quits `claude`, and `/stop` is how to interrupt a turn. For a `claude` taken over with `/adopt`, the keys go to that pane in your own tmux. I have only tested this command locally, with a simulated `claude` in a real tmux, not in Feishu.
+- **The context share is not always shown, and subscription quota never is.** The percentage after 「上下文 45.2k」 needs the size of the window: 200k when the model was named with `/model`, `--model` in `WB_CLAUDE_COMMAND` or the `ANTHROPIC_MODEL` variable, 1M when the model name ends in `[1m]` or the context is already past 200k. When `claude` or a wrapper script picks the model it may be either, and only the token count is shown. How much of the 5-hour and 7-day subscription quota is left is not on the card; when it runs out, the card says 「⏳ 额度用完了」 (out of quota) above what `claude` printed, which has the reset time when there is one. Turns run with `claude -p` have no context item.
+- **The resident self-check covers the installed `claude` and tmux, not the whole path.** `doctor --resident` starts `claude` with the command in `WB_CLAUDE_COMMAND` as written, in the environment of the shell you run `doctor` from, without the hooks and permission mode the bot normally adds, and without Feishu. Passing means `claude` starts in tmux, takes a pasted message and writes session records the bot can read. It does not cover permission cards, run cards, or the environment of an installed service, whose PATH and login state can differ from this shell's. The self-check's `claude` runs in `<data dir>/doctor-probe`, and the first time the "trust this folder" prompt there is answered for you.
 - **Anyone with a web-terminal link can watch.** The link is the credential: for 12 hours whoever has it can see this conversation's terminal, so do not forward it. On the local network it is plain HTTP, and others on the same network can capture the link and the screen; to watch from outside, put it behind your own HTTPS reverse proxy and set `WB_TERMINAL_URL`.
 - **A `claude` you took over is still yours.** The bot never closes it, restarts it or changes how it was started, so `/model`, `/effort` and `/mode` do not apply to it, and `wb-bot send` and `wb-bot cron` do not work inside it. Without `wb-bot hooks install`, its permission prompts only show in the terminal on the computer, and Feishu keeps waiting. Once the pane is closed, the next message continues the session in a `claude` of the bot's own; a session with no message in it yet cannot be continued and fails with "no conversation found".
 - **`/adopt` moves the conversation to the session's directory.** Claude Code finds a session by its directory, so adopting a session from another directory switches this conversation's `/cwd` there, unless it is a protected one such as `/etc` or `~/.ssh`. After adopting, the computer and Feishu share one session, so don't use both at the same time; the card warns when the session was written in the last 2 minutes and may still be open.
@@ -331,10 +357,15 @@ To run several bots on one computer (say one on `claude` and one on `codex`), us
 | No response after installing the service | the service failed to start | check `wb-bot service status` and `~/.weaverbird/logs/<bot id>/service.err.log` |
 | The card says 「claude 现在不在等输入」 (claude is not waiting for input) or 「claude 没有收下这条消息」 (claude did not take the message), followed by a few lines of the screen | the resident `claude` is stuck on a prompt or an error screen | press 看终端 or run `tmux -L wb-<bot id> attach` on the computer to see where; if you cannot clear it, send `/reset-context` or set `WB_CLAUDE_BACKEND=print` |
 | The card says 「claude 正在等一个确认 (权限或选择框), 没有发出这条消息」 (claude is waiting for a confirmation, the message was not sent) | the resident `claude` is on a permission prompt or a picker, where typing would pick one of its options | approve or deny on the permission card, or answer in the terminal (看终端, or `tmux -L wb-<bot id> attach` on the computer), then send the message again |
+| The run card says 「⏸ claude 在终端里等一个答复」 (claude is waiting for an answer in its terminal) | the resident `claude` opened a picker, a panel or a prompt in its terminal that has no card | an owner sends `/keys` and answers with the key buttons, or answers on the computer with `tmux -L wb-<bot id> attach`; press Stop to give up on the turn |
+| The card says 「claude 没启动起来: 停在登录页」 (claude did not start: it stopped at the login page; or the theme, security-notes or API-key page) | `claude` is not logged in, or has never run in this environment; a person has to answer these pages, and the bot does not | on this computer, run `claude` once in a terminal with the command in `WB_CLAUDE_COMMAND`, finish the login and first-run pages, then press Retry; `wb-bot doctor --resident` reproduces it and shows the screen |
+| The card says 「⏳ 额度用完了, 这一轮没有跑完」 (out of quota, the turn did not finish) | the subscription quota or credit ran out; the card quotes `claude` | wait for the quota to come back (at the reset time, when the quote gives one) and press Retry, or switch models with `/model` |
+| The card says 「claude 没有登录, 或者凭证失效了」 (claude is not logged in, or its credentials expired) | the API refused the resident `claude` | run `claude` in a terminal on this computer, log in again with `/login`, then press Retry |
+| The card says 「上下文太长, claude 接不下去了」 (the context is too long for claude to go on) | the session no longer fits the model's context window | send `/compact` and then the message again, or press New session |
 | The reply ends with 「中途发来的 N 条消息没有等到 claude 的答复」 (N messages sent mid-run got no answer) | a message added mid-run was typed into the terminal and `claude` had not taken it 12 seconds after it went idle | check whether the reply covers it; if not, send it again |
 | No 看终端 button on the run card | tmux is missing, `WB_CLAUDE_BACKEND=print` or `WB_TERMINAL=0` is set, or the port is taken | `wb-bot doctor` reports on tmux; a taken port shows as `web terminal could not listen` in the startup log, so pick another `WB_TERMINAL_PORT` |
 
-`wb-bot doctor --bot <id>` finds most config problems; for a running bot, send `/health` in Feishu.
+`wb-bot doctor --bot <id>` finds most config problems, and with `--resident` it also starts a `claude` and runs one turn; for a running bot, send `/health` in Feishu.
 
 ## Run from source
 

@@ -39,15 +39,25 @@ wb-bot doctor · bot default
                       · 群里不 @ 也响应 (im:message.group_msg)
 ✅ agent claude-code  `claude` 可用
 ✅ agent codex        `codex` 可用
+✅ claude 常驻        每个对话的 claude 常驻在 tmux 里 (`tmux`)
 ⚠️ 使用名单           没有设置 WB_ALLOWED_OPEN_IDS, 任何能给机器人发消息的人都能在这台电脑上执行命令
                       私聊机器人发 /whoami 拿到 open_id 后填进配置文件
 ✅ 默认工作目录       /Users/me/code
+✅ 版本               0.3.0, 是最新版本
 ✅ 数据目录           /Users/me/.weaverbird 可写, better-sqlite3 可用
 
-共 9 项: 8 通过 · 1 提醒 · 0 失败
+共 11 项: 10 通过 · 1 提醒 · 0 失败
 ```
 
 有 ❌ 项时，末尾会提示先处理它们；应用权限没开全时，还会接着打印一份飞书后台的配置清单。
+
+装了 tmux 的话，再跑一次 `wb-bot doctor --bot default --resident`。它多查一项「常驻自检」：在一个临时的 tmux 服务器里起一个 `claude`，发一句话跑完一轮，然后把这个 `claude` 和这一轮的会话文件都删掉。大约十几秒，会用掉一次很短的对话。通过时这一行是：
+
+```text
+✅ 常驻自检           起 claude 0.9s, 跑一轮 3.6s, 答复「pong」
+```
+
+`claude` 没登录或者停在首次设置页时，这一行会写它停在哪一页，并附上当时的终端画面。升级 `claude` 或 tmux 之后也值得跑一次。
 
 启动后，在飞书里私聊机器人，发：
 
@@ -113,6 +123,16 @@ wb-bot service status --bot default
 ![运行卡上的看终端按钮打开一个只读网页，显示 claude 的终端画面：用户消息、一次 Bash 调用和它的输出、正在思考的状态行](docs/images/web-terminal.svg)
 
 *示意图：网页显示的就是 tmux 里那块屏幕，和电脑上 `tmux attach` 看到的一样。*
+
+**`claude` 在终端里等你答复时，用 `/keys` 按键。** 常驻的 `claude` 有时会在终端里弹出一个没有卡片的选择框或面板，比如某个 skill 让你选一项。它停在上面 5 到 10 秒后，运行卡上多一行「⏸ claude 在终端里等一个答复: 选择框或面板」，话题里 @ 你一次。这时主人发 `/keys`，bot 回一张卡：上面是终端画面最下面的 24 行，下面是一排按键。
+
+```text
+/keys
+```
+
+按键有数字 1–5、四个方向键、Enter、Esc、Tab、空格，外加一个只重读画面的「刷新画面」。每按一下，就是在这个对话的 `claude` 终端里按一个键，卡片随即换成按键后的画面。只有发 `/keys` 的那位主人能按。网页终端只能看，`/keys` 是在飞书里答这类框的办法；人在电脑前时，直接 `tmux -L wb-<bot id> attach` 进去答也一样。
+
+**看上下文用了多少。** 常驻的 `claude` 跑完一轮，结束卡的用量行里多一项，比如「上下文 45.2k (23%)」：最后一次请求读进去的 token 数（含缓存），和它占上下文窗口的比例。比例高了就发 `/compact`，或者用 `/new --carry` 换一个会话。
 
 **接着聊或重来。** 同一个会话默认带上下文。结束卡上的「继续」等于发一句「继续」，「重试」重发原消息，「新会话」把当前会话存档后开一个新的。这三个按钮只有发起人能点，bot 重启后旧卡上的按钮照样能用。
 
@@ -255,6 +275,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `/upgrade [now]` | 查看或安装新版本 |
 | `/adopt [all\|会话 id]` | 接管电脑上 tmux 里正在跑的 `claude`，或接上电脑上的 Claude Code 会话（`all` 列所有目录的），也给出回电脑接着用的命令 |
 | `/detach` | 断开 `/adopt` 接管的 `claude`，它在电脑上继续跑 |
+| `/keys` | 给这个对话的 `claude` 终端按键（数字、方向键、Enter、Esc），答它在终端里弹出的选择框（`claude` 常驻时，仅主人） |
 | `/cron add <时间> <内容>` | 登记定时任务；`/cron once` 只跑一次，`--if '<命令>'` 先检查；`/cron list`、`run`、`pause`、`resume`、`rm <编号>` 管理 |
 | `/status` | 正在跑的任务 |
 | `/tasks [N]` | 最近的任务记录 |
@@ -305,6 +326,9 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 - **ACP agent 的审批靠它自己来问。** bot 只有在 agent 发来权限请求时才能拦，所以每一轮开始时会把 agent 切到它的「先问再做」模式（模式 id 是 `default`、`ask` 或 `manual` 的那个），请求再交给审批卡同一套规则判断。没有这种模式、或者自己不发权限请求的 agent，审批卡拦不住它。bot 不向 ACP agent 提供文件读写、终端和 MCP 服务，agent 用自己的工具；图片附件只把本地路径写进消息。实测过 `claude-agent-acp`（续接、`/mode plan`、审批拒绝和放行）；Gemini CLI、OpenCode 只按协议对接，没有实机跑过。`codex-acp` 0.16 在我的电脑上读不了 `~/.codex` 的配置，没跑起来。卡片页脚的费用是 agent 自己报的（只显示美元），通过网关换了模型时可能不准。
 - **提问卡对 `claude` 有效，`codex` 要开 `WB_CODEX_TRANSPORT=app-server`。** `codex exec` 会替用户回一个空答案；ACP agent 的提问不会弹卡。app-server 通道是 `codex` 自己标的实验功能，提问工具还在开发中（按 codex-cli 0.142.5 核对），只在本机用模拟的模型接口实测过，没在飞书里跑过；以后 `codex` 改了协议，这条通道可能失效，去掉这个配置就回到 `codex exec`。只有发起这一轮的人能回答；直接回复文字时，同一句话会作为每个问题的答案。
 - **常驻的 `claude` 靠读它的会话文件工作。** 一轮何时结束、回复是什么，都从 `~/.claude/projects` 下的会话文件里读；这个格式 Claude Code 没有公开说明，我按 2.1.162 核对过，以后的版本改了格式，常驻模式可能读不出回复或判断不了结束，那时设 `WB_CLAUDE_BACKEND=print` 回到 `claude -p`。消息用 tmux 的粘贴打进输入框，多行、`@`、`;` 都按原文进去。`claude` 停在权限确认或选择框上时，回车会选中框里的第一项，所以 bot 打字前先看 `claude` 写的状态文件，停在框上就不打；状态文件比画面晚一点，确认框正好在粘贴和回车之间弹出时仍可能按到。旧版 `claude` 不写这个状态，bot 改成打字前看一眼屏幕上有没有选项菜单。tmux 3.7 起 bot 能看出 `claude` 的输入框什么时候就绪；更早的版本（比如 Ubuntu 24.04 的 3.4）看不出来，改成等 `claude` 空闲 2 秒再打字，3.4 和 3.8 都实测过；`claude` 刚启动时的「信任这个目录」和 bypass 模式确认框由 bot 代为回答，和 `claude -p` 的行为一致。云文档评论和 `/btw` 仍然跑 `claude -p`。bot 重启时常驻的 `claude` 不受影响，下一条消息接着用；电脑重启后它们没了，下一条消息用 `--resume` 重新起。以上在本机用真实的 `claude` 跑过（续接、运行中追加消息、权限卡的批准 / 拒绝 / 在终端里回答、权限框和 `/model` 面板出现时不打字、网页终端、接管和 `/detach`），飞书里还没有真机测过。
+- **`/keys` 按下去的键，`claude` 当场就收。** 它能答选择框，也能答权限确认框：在权限框上按 Enter 等于批准。所以只有主人能发，也只有发的人能按。卡片上的终端画面会发到对话里，群里的人都看得到，画面上有不想给别人看的内容时在私聊里用。按键卡在 bot 重启后失效，重新发 `/keys`。卡上没有 Ctrl+C：连按两次会让 `claude` 退出，要打断这一轮用 `/stop`。对 `/adopt` 接管的 `claude`，键按在你自己 tmux 的那个窗格里。这个命令只在本机用模拟的 `claude` 在真实 tmux 里测过，飞书里还没有真机测过。
+- **上下文比例不一定显示，订阅额度不显示。** 「上下文 45.2k」后面的百分比要知道窗口有多大才算得出：用 `/model`、`WB_CLAUDE_COMMAND` 里的 `--model` 或环境变量 `ANTHROPIC_MODEL` 指定了模型时按 200k 算，模型名以 `[1m]` 结尾或上下文已经超过 200k 时按 1M 算；模型由 `claude` 自己或包装脚本选时两种都有可能，只显示 token 数。5 小时和 7 天的订阅额度还剩多少，卡片上不显示；额度用完时卡片会写「⏳ 额度用完了」，下面是 `claude` 的原话，有恢复时间的话在里面。`claude -p` 的回合没有上下文这一项。
+- **常驻自检查的是装的 `claude` 和 tmux，不是整条链路。** `doctor --resident` 用 `WB_CLAUDE_COMMAND` 原样的命令、在你跑 `doctor` 的这个 shell 的环境里起 `claude`，不带 bot 平时加的 hook 和权限模式，也不经过飞书。它通过，说明 `claude` 能在 tmux 里起来、收下粘贴的消息、写出 bot 认得的会话记录；权限卡、运行卡和装成服务后的环境（PATH、登录状态可能和这个 shell 不同）它查不到。自检的 `claude` 跑在 `<数据目录>/doctor-probe` 里，第一次会代答一次「信任这个目录」。
 - **网页终端的链接拿到就能看。** 链接本身就是凭证，12 小时内谁拿到谁能看这个对话的终端画面，别转发。开到局域网时走的是明文 HTTP，同一网络里的人能截获链接和画面；要在外网看，自己放到带 HTTPS 的反向代理后面，并设 `WB_TERMINAL_URL`。
 - **接管的 `claude` 是你自己开的那个。** bot 不会关它、重启它，也不改它的启动参数，所以 `/model`、`/effort`、`/mode` 对它不起作用，`wb-bot send` 和 `wb-bot cron` 在它里面也用不了。没运行 `wb-bot hooks install` 时，它的权限确认只在电脑上的终端里出现，飞书这边会一直等。窗格关掉后，下一条消息改由 bot 自己的 `claude` 接着这个会话；会话里一条消息都还没有时接不上，会报找不到会话。
 - **`/adopt` 接上后，对话的工作目录跟着换。** Claude Code 按目录找会话，所以接上别的目录的会话时，这个对话的 `/cwd` 会切到那个目录，`/etc`、`~/.ssh` 这类受保护的目录除外。接上之后两边是同一个会话，不要同时在电脑和飞书里用；会话刚写过（2 分钟内）时卡片上会提醒它可能还开着。
@@ -331,10 +355,15 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 | 装成服务后机器人没反应 | 服务启动失败 | 看 `wb-bot service status` 和 `~/.weaverbird/logs/<bot id>/service.err.log` |
 | 卡片报「claude 现在不在等输入」或「claude 没有收下这条消息」，后面跟着几行终端画面 | 常驻的 `claude` 停在某个确认框或报错画面上 | 点「看终端」或在电脑上运行 `tmux -L wb-<bot id> attach` 看它停在哪；处理不了就发 `/reset-context` 或在配置里设 `WB_CLAUDE_BACKEND=print` |
 | 卡片报「claude 正在等一个确认 (权限或选择框), 没有发出这条消息」 | 常驻的 `claude` 停在权限确认或选择框上，这时打字会替你选中其中一项 | 在权限卡上点批准或拒绝，或者点「看终端」、在电脑上 `tmux -L wb-<bot id> attach` 到终端里答复，然后重发 |
+| 运行卡上写着「⏸ claude 在终端里等一个答复」 | 常驻的 `claude` 在终端里弹了一个没有卡片的选择框、面板或确认框 | 主人发 `/keys` 用按键答，或者在电脑上 `tmux -L wb-<bot id> attach` 进去答；不想等就点「停止」 |
+| 卡片报「claude 没启动起来: 停在登录页」（或主题选择页、安全须知页、API key 确认页） | `claude` 没登录，或者在这个环境里从没跑过；这几页要人来答，bot 不代答 | 在这台电脑的终端里用 `WB_CLAUDE_COMMAND` 的命令跑一次 `claude`，走完登录和首次设置，再点「重试」；`wb-bot doctor --resident` 能复现并显示当时的画面 |
+| 卡片报「⏳ 额度用完了, 这一轮没有跑完」 | 订阅额度或余额用完了，卡片上是 `claude` 的原话 | 等额度恢复（原话里有恢复时间的话照它）再点「重试」，或者用 `/model` 换一个模型 |
+| 卡片报「claude 没有登录, 或者凭证失效了」 | 常驻的 `claude` 调接口时被拒绝 | 在这台电脑的终端里跑 `claude`，用 `/login` 重新登录，再点「重试」 |
+| 卡片报「上下文太长, claude 接不下去了」 | 会话超过了模型的上下文窗口 | 发 `/compact` 压缩后重发，或者点「新会话」 |
 | 回复末尾写着「中途发来的 N 条消息没有等到 claude 的答复」 | 运行中追加的消息打进了终端，`claude` 空下来 12 秒后还没有收下 | 看回复里有没有答到，没有就重发 |
 | 运行卡上没有「看终端」 | 没装 tmux、设了 `WB_CLAUDE_BACKEND=print` 或 `WB_TERMINAL=0`，或者端口被占用 | `wb-bot doctor` 会写 tmux 的情况；端口被占时启动日志有一条 `web terminal could not listen`，换个 `WB_TERMINAL_PORT` |
 
-`wb-bot doctor --bot <id>` 能查出大部分配置问题；运行中的状态用飞书里的 `/health` 看。
+`wb-bot doctor --bot <id>` 能查出大部分配置问题，加 `--resident` 再实际起一个 `claude` 跑一轮；运行中的状态用飞书里的 `/health` 看。
 
 ## 从源码运行
 
