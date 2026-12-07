@@ -101,6 +101,16 @@ function sameText(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
+/**
+ * How much claude's context can hold: 1M tokens for a `[1m]` model (or once it holds more than
+ * 200k), 200k for another model named at launch. Not known when claude picked its own default,
+ * which may be either.
+ */
+export function contextWindowOf(model: string | undefined, contextTokens: number): number | undefined {
+  if (contextTokens > 200_000 || /\[1m\]$/i.test(model ?? '')) return 1_000_000;
+  return model ? 200_000 : undefined;
+}
+
 export type TurnOutcome =
   | { kind: 'done' }
   | { kind: 'interrupted' }
@@ -122,6 +132,8 @@ export class TurnTracker {
   outcome: TurnOutcome | null = null;
   private readonly pending: string[] = [];
   private readonly usage = new Map<string, { input: number; output: number }>();
+  /** What the last request of the main conversation read: its context so far. */
+  private contextTokens = 0;
   private apiError: string | null = null;
   private sawAssistant = false;
   private readonly openTools = new Set<string>();
@@ -234,6 +246,10 @@ export class TurnTracker {
           input: typeof usage['input_tokens'] === 'number' ? usage['input_tokens'] : 0,
           output: typeof usage['output_tokens'] === 'number' ? usage['output_tokens'] : 0,
         });
+        const read = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']
+          .reduce((sum, field) => sum + (typeof usage[field] === 'number' ? usage[field] : 0), 0);
+        // A subagent has a context of its own; a message claude made up locally read nothing.
+        if (read > 0 && record['isSidechain'] !== true) this.contextTokens = read;
       }
       if (record['isApiErrorMessage'] === true) {
         this.apiError = contentText(message?.content) ?? 'claude API error';
@@ -252,7 +268,8 @@ export class TurnTracker {
     this.outcome = this.apiError ? { kind: 'error', message: this.apiError } : { kind: 'done' };
   }
 
-  usageEvent(): AgentEvent | null {
+  /** `model`: the model claude was started with, when the bot chose one. */
+  usageEvent(model?: string): AgentEvent | null {
     if (this.usage.size === 0) return null;
     let inputTokens = 0;
     let outputTokens = 0;
@@ -260,6 +277,8 @@ export class TurnTracker {
       inputTokens += entry.input;
       outputTokens += entry.output;
     }
-    return { type: 'usage', inputTokens, outputTokens };
+    if (this.contextTokens === 0) return { type: 'usage', inputTokens, outputTokens };
+    const contextWindow = contextWindowOf(model, this.contextTokens);
+    return { type: 'usage', inputTokens, outputTokens, contextTokens: this.contextTokens, ...(contextWindow ? { contextWindow } : {}) };
   }
 }

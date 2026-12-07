@@ -119,7 +119,7 @@ describe.skipIf(!hasTmux())('resident claude in tmux (fake claude)', () => {
     expect(system).toMatchObject({ type: 'system', cwd: realpathSync(cwd) });
     const token = (system as { continuationToken: string }).continuationToken;
     expect(first.events.at(-1)).toEqual({ type: 'done', continuationToken: token });
-    expect(first.events).toContainEqual({ type: 'usage', inputTokens: 10, outputTokens: 5 });
+    expect(first.events).toContainEqual({ type: 'usage', inputTokens: 10, outputTokens: 5, contextTokens: 10 });
     expect(first.record.turn).toMatchObject({ runId: expect.any(String), replyMessageId: 'om_card' });
     expect(first.record.turn?.endedAt).toBeGreaterThan(0);
 

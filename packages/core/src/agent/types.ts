@@ -55,6 +55,10 @@ export interface ToolDescriptor {
  *   variants — exception to §1.2 freeze, real consumer = W2 Block B5
  *   dynamic workflow card folding. See docs/topics/agent-adapter.md §11.5 #22.
  *
+ * Exception: `contextTokens` / `contextWindow` on `usage` — what the context
+ * holds after the turn and how much it can hold (the window only when it is
+ * known). Real consumer = the wb-bot run card's usage line.
+ *
  * Do NOT add other fields to these variants or introduce new event types
  * until a real flying-feishu product consumer exists.
  * See docs/topics/agent-adapter.md §11.3 (frozen list) + §11.5 (W2 v0.3
@@ -67,7 +71,7 @@ export type AgentEvent =
   | { type: 'tool_use'; id: string; name: string; input: unknown; subagentId?: string }
   | { type: 'tool_progress'; id: string; message?: string; subagentId?: string }
   | { type: 'tool_result'; id: string; output: string; isError: boolean; subagentId?: string }
-  | { type: 'usage'; inputTokens?: number; outputTokens?: number; costUsd?: number }
+  | { type: 'usage'; inputTokens?: number; outputTokens?: number; costUsd?: number; contextTokens?: number; contextWindow?: number }
   | { type: 'consent_required'; id: string; operation: unknown }
   | { type: 'done'; continuationToken?: string }
   | { type: 'error'; message: string; code?: ErrorCode; recoverable?: boolean };

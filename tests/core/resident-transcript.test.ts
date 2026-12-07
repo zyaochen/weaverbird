@@ -2,7 +2,7 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { TranscriptReader, TurnTracker, type TranscriptRecord } from '../../packages/core/src/resident/transcript.js';
+import { contextWindowOf, TranscriptReader, TurnTracker, type TranscriptRecord } from '../../packages/core/src/resident/transcript.js';
 import { detectSetupPage, detectStartupDialog, launchHash } from '../../packages/core/src/resident/session.js';
 import { parseResidentTurnArgs, residentTurnArgs } from '../../packages/core/src/resident/resident-turn-main.js';
 import {
@@ -90,7 +90,7 @@ describe('TurnTracker', () => {
     expect(tracker.ended).toBe(true);
     tracker.finish();
     expect(tracker.outcome).toEqual({ kind: 'done' });
-    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 7, outputTokens: 3 });
+    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 7, outputTokens: 3, contextTokens: 7 });
   });
 
   it('takes the last assistant record claude writes after turn_duration, and stops at the next prompt', () => {
@@ -139,7 +139,7 @@ describe('TurnTracker', () => {
     tracker.push(assistant('m2', [{ type: 'text', text: 'OK' }]));
     tracker.push(turnDuration);
     expect(tracker.ended).toBe(true);
-    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 14, outputTokens: 6 });
+    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 14, outputTokens: 6, contextTokens: 7 });
   });
 
   it('goes on when a prompt is typed ahead just as the turn ended', () => {
@@ -197,7 +197,7 @@ describe('TurnTracker', () => {
     expect(tracker.push(assistant('m1', [{ type: 'text', text: 'KIWI' }]))).toEqual([{ type: 'text', delta: 'KIWI' }]);
     tracker.push(turnDuration);
     expect(tracker.ended).toBe(true);
-    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 7, outputTokens: 3 });
+    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 7, outputTokens: 3, contextTokens: 7 });
   });
 
   it('counts a prompt claude takes in the middle of the turn', () => {
@@ -243,6 +243,34 @@ describe('TurnTracker', () => {
     const tracker = new TurnTracker();
     tracker.push(user('<task-notification>\n<task-id>b1</task-id>'));
     expect(tracker.submitted).toBe(false);
+  });
+});
+
+describe('context use', () => {
+  const reads = (id: string, usage: Record<string, number>, extra: TranscriptRecord = {}): TranscriptRecord => ({
+    type: 'assistant',
+    message: { id, role: 'assistant', content: [{ type: 'text', text: 'x' }], usage },
+    ...extra,
+  });
+
+  it('reports what the last request of the conversation read, cache included', () => {
+    const tracker = new TurnTracker();
+    tracker.push(user('go'));
+    tracker.push(reads('m1', { input_tokens: 10, cache_read_input_tokens: 40_000, cache_creation_input_tokens: 2000, output_tokens: 5 }));
+    tracker.push(reads('m2', { input_tokens: 12, cache_read_input_tokens: 42_000, cache_creation_input_tokens: 988, output_tokens: 6 }));
+    // A subagent's context is its own, and a message claude made up read nothing.
+    tracker.push(reads('s1', { input_tokens: 5, cache_read_input_tokens: 900, output_tokens: 1 }, { isSidechain: true }));
+    tracker.push(reads('m3', { input_tokens: 0, output_tokens: 0 }));
+    expect(tracker.usageEvent('sonnet')).toEqual({ type: 'usage', inputTokens: 27, outputTokens: 12, contextTokens: 43_000, contextWindow: 200_000 });
+    expect(tracker.usageEvent()).toEqual({ type: 'usage', inputTokens: 27, outputTokens: 12, contextTokens: 43_000 });
+  });
+
+  it('knows the window only when the model does', () => {
+    expect(contextWindowOf('opus[1m]', 1000)).toBe(1_000_000);
+    expect(contextWindowOf('sonnet', 1000)).toBe(200_000);
+    expect(contextWindowOf('sonnet', 250_000)).toBe(1_000_000);
+    expect(contextWindowOf(undefined, 1000)).toBeUndefined();
+    expect(contextWindowOf(undefined, 250_000)).toBe(1_000_000);
   });
 });
 

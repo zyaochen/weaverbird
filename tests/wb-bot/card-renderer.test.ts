@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CARD_ELEMENT_IDS, MAIN_TEXT_MAX, answerChunks, renderCard, renderContinuationCard, withoutStreaming } from '../../apps/wb-bot/src/feishu/card-renderer.js';
-import { createInitialState } from '../../apps/wb-bot/src/feishu/stream-state.js';
+import { createInitialState, type StreamState } from '../../apps/wb-bot/src/feishu/stream-state.js';
 import { setAgentIcons } from '../../apps/wb-bot/src/agent-display.js';
 
 describe('card renderer', () => {
@@ -138,6 +138,15 @@ describe('card renderer', () => {
     expect(panel?.elements?.[0]?.content.split('\n')).toHaveLength(6);
     expect(panel?.elements?.[0]?.content).toContain('ENOENT');
     expect(done.body.elements.some((element) => element.content === '新对话 · tokens 12.3k in / 678 out · $0.042')).toBe(true);
+  });
+
+  it('shows how full the context is, with a share only when the window is known', () => {
+    const footer = (usage: NonNullable<StreamState['usage']>) => {
+      const card = renderCard({ ...createInitialState('claude-code', 'Claude Code', 'Claude Code'), terminalState: 'done', usage }) as { body: { elements: Array<{ content?: string }> } };
+      return card.body.elements.map((element) => element.content).find((content) => content?.includes('上下文'));
+    };
+    expect(footer({ inputTokens: 27, outputTokens: 12, contextTokens: 86_400, contextWindow: 200_000 })).toBe('新对话 · tokens 27 in / 12 out · 上下文 86.4k (43%)');
+    expect(footer({ inputTokens: 27, outputTokens: 12, contextTokens: 86_400 })).toBe('新对话 · tokens 27 in / 12 out · 上下文 86.4k');
   });
 
   it('shows input notices and the queued count', () => {
