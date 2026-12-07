@@ -150,13 +150,16 @@ export class Tmux {
 
   /**
    * Pastes text into the pane as one bracketed paste, so newlines, `;` and `@` arrive as typed
-   * text instead of keys. Nothing is pasted into a pane whose process has exited.
+   * text instead of keys. Line ends stay line feeds (`-r`): claude takes a line feed as a line
+   * break and not as Enter, in its input box and on a dialog alike, so a paste that goes out
+   * without brackets (tmux before 3.7 cannot tell whether claude asked for them) is still one
+   * prompt. Nothing is pasted into a pane whose process has exited.
    */
   async paste(target: string, text: string): Promise<void> {
     const clean = text.replace(/\r\n?/g, '\n').replace(CONTROL, '');
     const buffer = `wb-${process.pid}-${Date.now()}`;
     await this.ok(['load-buffer', '-b', buffer, '-'], clean);
-    await this.ok(['if-shell', '-F', '-t', target, '#{pane_dead}', '', `paste-buffer -p -d -b ${buffer} -t ${target}`]);
+    await this.ok(['if-shell', '-F', '-t', target, '#{pane_dead}', '', `paste-buffer -p -r -d -b ${buffer} -t ${target}`]);
     // Left over when the pane was dead.
     await this.run(['delete-buffer', '-b', buffer]);
   }

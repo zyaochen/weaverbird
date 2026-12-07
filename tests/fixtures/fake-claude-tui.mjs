@@ -11,6 +11,8 @@
 //                    Every approval is logged to approvals.log with what gave it.
 //   NOTIFY ...    -> answers, then a background task reports back as a turn of its own
 //   /panel        -> opens a panel (no transcript record) that Esc closes
+//   NOBRACKETS .. -> answers, then turns bracketed paste off, as claude may in the middle of a session
+// Like claude, Enter after a backslash is a line break, and a line feed is one too.
 // A prompt typed while a turn runs is queued and answered as its own turn after it.
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -64,6 +66,7 @@ function finishTurn(prompt, withDuration) {
   }
   busy = false;
   timer = null;
+  if (prompt.startsWith('NOBRACKETS')) process.stdout.write('\x1b[?2004l');
   process.stdout.write(`\r\necho: ${prompt}\r\n❯ `);
   const next = queue.shift();
   if (next !== undefined) {
@@ -167,6 +170,7 @@ process.stdin.on('data', (chunk) => {
       }
       continue;
     }
+    if (ch === '\r' && input.endsWith('\\')) { input = `${input.slice(0, -1)}\n`; continue; }
     if (ch === '\r') { submit(); continue; }
     if (ch === '\x03') {
       // Like claude: clears the input; on an empty one, a second Ctrl+C within a second quits.

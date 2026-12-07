@@ -6,14 +6,20 @@ import { dialogOnScreen, inputBlocked, pasteSettleMs, typeIntoClaude } from '../
 /** A tmux that records what is sent to the pane; `flag` is bracket_paste_flag, `screen` what capture-pane prints. */
 function fakeTmux(options: { flag?: string; screen?: string } = {}) {
   const sent: string[] = [];
-  const runner: TmuxRunner = async (args) => {
+  const pasted: Array<{ text: string; command: string }> = [];
+  let buffer = '';
+  const runner: TmuxRunner = async (args, input) => {
     if (args[0] === 'display-message') return { code: 0, stdout: `${options.flag ?? '1'}\n`, stderr: '' };
     if (args[0] === 'capture-pane') return { code: 0, stdout: options.screen ?? '❯ \n', stderr: '' };
-    if (args[0] === 'if-shell') sent.push('paste');
+    if (args[0] === 'load-buffer') buffer = input ?? '';
+    if (args[0] === 'if-shell') {
+      sent.push('paste');
+      pasted.push({ text: buffer, command: args.at(-1) ?? '' });
+    }
     if (args[0] === 'send-keys') sent.push(...args.slice(3));
     return { code: 0, stdout: '', stderr: '' };
   };
-  return { tmux: new Tmux(runner), sent };
+  return { tmux: new Tmux(runner), sent, pasted };
 }
 
 const state = (status?: string, waitingFor?: string): ClaudeProcessState => ({ pid: 1, sessionId: 's', cwd: '/w', ...(status ? { status } : {}), ...(waitingFor ? { waitingFor } : {}) });
@@ -24,6 +30,21 @@ describe('typing into claude', () => {
   it('pastes the prompt and presses Enter when claude reads prompts', async () => {
     const { tmux, sent } = fakeTmux();
     expect(await typeIntoClaude({ tmux, target: '%1', text: 'hi', readState: () => state('idle'), sleep: noSleep })).toEqual({ typed: true });
+    expect(sent).toEqual(['paste', 'Enter']);
+  });
+
+  it('pastes line ends as line feeds, which claude never takes as Enter', async () => {
+    const { tmux, pasted } = fakeTmux({ flag: '' });
+    expect(await typeIntoClaude({ tmux, target: '%1', text: 'one\r\ntwo\rthree', readState: () => state('idle'), sleep: noSleep })).toEqual({ typed: true });
+    expect(pasted).toHaveLength(1);
+    expect(pasted[0]!.text).toBe('one\ntwo\nthree');
+    expect(pasted[0]!.command).toMatch(/^paste-buffer -p -r /);
+  });
+
+  it('keeps Enter from landing right after a backslash, where it would be a line break', async () => {
+    const { tmux, pasted, sent } = fakeTmux();
+    await typeIntoClaude({ tmux, target: '%1', text: 'C:\\', readState: () => state('idle'), sleep: noSleep });
+    expect(pasted[0]!.text).toBe('C:\\ ');
     expect(sent).toEqual(['paste', 'Enter']);
   });
 

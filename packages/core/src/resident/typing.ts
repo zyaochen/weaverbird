@@ -69,7 +69,8 @@ export async function typeIntoClaude(options: TypeOptions): Promise<TypeOutcome>
   const blocked = await inputBlocked(tmux, target, readState());
   if (blocked) return { typed: false, reason: blocked, pasted: false };
   options.beforePaste?.();
-  await tmux.paste(target, text);
+  // Enter after a backslash is a line break to claude, not a submit.
+  await tmux.paste(target, text.endsWith('\\') ? `${text} ` : text);
   await sleep(pasteSettleMs(text));
   if (waitingOnDialog(readState())) return { typed: false, reason: 'dialog', pasted: true };
   await tmux.sendKeys(target, 'Enter');

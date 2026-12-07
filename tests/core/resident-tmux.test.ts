@@ -252,6 +252,28 @@ describe.skipIf(!hasTmux())('resident claude in tmux (fake claude)', () => {
     expect(readFileSync(transcriptOf(first.record.sessionId!), 'utf8')).not.toContain('are you there');
   }, 30_000);
 
+  it('keeps a pasted prompt in one piece when claude has turned bracketed paste off', async () => {
+    const first = await turn('NOBRACKETS now');
+    const target = '=wb-k1:';
+    // tmux before 3.7 cannot tell; there the fake has had the time of the turn's end to do it.
+    for (let tries = 0; tries < 100 && (await tmux.bracketedPaste(target)) === true; tries++) await new Promise((done) => setTimeout(done, 50));
+    expect(await tmux.bracketedPaste(target)).not.toBe(true);
+    await tmux.paste(target, 'one\ntwo; three\n\nfour');
+    await tmux.sendKeys(target, 'Enter');
+    await waitFor(() => readFileSync(transcriptOf(first.record.sessionId!), 'utf8').includes('echo: one'));
+    const prompts = readFileSync(transcriptOf(first.record.sessionId!), 'utf8').trim().split('\n')
+      .map((line) => JSON.parse(line) as { type: string; message?: { content?: unknown } })
+      .filter((entry) => entry.type === 'user')
+      .map((entry) => entry.message?.content);
+    expect(prompts).toEqual(['NOBRACKETS now', 'one\ntwo; three\n\nfour']);
+  }, 30_000);
+
+  it('submits a prompt that ends with a backslash', async () => {
+    const { result, events } = await turn('path is C:\\');
+    expect(result).toBe('done');
+    expect(texts(events)).toEqual(['echo: path is C:\\ ']);
+  }, 30_000);
+
   it('follows a turn through a permission prompt answered elsewhere', async () => {
     const { result, events } = await turn('ASK 1500 delete it');
     expect(result).toBe('done');
