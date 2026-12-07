@@ -134,6 +134,7 @@ function renderHelp(ctx: CommandContext): string {
     '/btw <问题> — 顺便问一句: 带着当前上下文只读回答, 不打断正在跑的任务, 也不记进会话 (claude-code)',
     '/idlecompact [分钟|off] — 空闲这么久后自动压缩上下文 (claude-code)',
     '/adopt [all|会话 id] — 接上电脑上的 Claude Code 会话 (all: 所有目录), 也给出回电脑接着用的命令',
+    '/keys — 给 claude 的终端按键 (方向键, 回车, Esc, 数字), 答它在终端里弹出的选择框 (claude-code, 仅主人)',
     "/cron add <时间> <内容> — 定时让 agent 做事; /cron once <时间> <内容> 只做一次; --if '<命令>' 先检查 (/cron list · run · pause · resume · rm)",
     '/quote [N] [要求] — 把这个话题最近 N 条消息 (默认 20, 最多 50) 交给 agent, 按要求回答',
     '/summary [要求] — 总结这个话题最近 50 条消息: 结论, 分歧, 待办',
@@ -400,5 +401,5 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   }
   // claude runs its own slash commands (/compact, /context, skills, .claude/commands) in print mode.
   if (isClaudeConversation(ctx)) return null;
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /fork /rewind /btw /idlecompact /adopt /cron /quote /summary /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /upgrade /help`;
+  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /fork /rewind /btw /idlecompact /adopt /keys /cron /quote /summary /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /upgrade /help`;
 }
