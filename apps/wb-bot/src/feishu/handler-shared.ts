@@ -1,4 +1,5 @@
 import pino from 'pino';
+import type { AgentAdapter, AgentRegistry } from '../../../../packages/core/src/index.js';
 import { logSink } from '../boot/log-sink.js';
 import { errorSerializers } from './log-redact.js';
 import type { StreamState } from './stream-state.js';
@@ -39,4 +40,17 @@ export function rememberBounded<V>(map: Map<string, V>, key: string, value: V): 
     const oldest = map.keys().next().value;
     if (oldest !== undefined) map.delete(oldest);
   }
+}
+
+const PREFERRED_AGENT_ORDER = ['claude-code', 'codex'] as const;
+
+export async function resolveDefaultAgent(registry: AgentRegistry): Promise<AgentAdapter | null> {
+  for (const id of PREFERRED_AGENT_ORDER) {
+    const agent = registry.lookup(id);
+    if (agent && await agent.isAvailable()) return agent;
+  }
+  for (const agent of registry.list()) {
+    if (await agent.isAvailable()) return agent;
+  }
+  return null;
 }
