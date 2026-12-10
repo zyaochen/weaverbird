@@ -1,8 +1,7 @@
-import pino from 'pino';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import type { AgentAdapter, AgentEvent, AgentRegistry, AgentRun, ConsentLevel } from '../../../../packages/core/src/index.js';
+import type { AgentAdapter, AgentEvent, AgentRegistry, ConsentLevel } from '../../../../packages/core/src/index.js';
 import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS } from '../../../../packages/core/src/index.js';
 import { nodeEntryCommand } from '../../../../packages/core/src/agent/acp-bridge-main.js';
 import { codexAppServerBridgeArgs, codexAppServerMainPath } from '../../../../packages/core/src/agent/codex-app-server-main.js';
@@ -22,13 +21,12 @@ import { ConcurrencyQueueEntryStatus } from '../../../../packages/core/src/capta
 import { enqueueOrSpawn } from '../../../../packages/core/src/captain/enqueue-or-spawn.js';
 import { isCaptainEnabled } from '../captain/captain-gate.js';
 import { BindingStore, scheduledTaskThreadId, type InflightCard, type ScheduledTask } from '../binding/store.js';
-import type { TaskIndex } from '../binding/task-index.js';
 import { runCommand } from '../commands/router.js';
 import { resolveConsentLevel } from '../commands/mode.js';
 import { EFFORT_LEVELS } from '../commands/model.js';
 import { archiveCurrentSession, validateName } from '../commands/sessions.js';
 import { allocateSessionShortId, createInitialState, reduceStreamState, type StreamState } from './stream-state.js';
-import { CWD_WAIT_SKIP_ACTION, FOLLOW_UP_INTERRUPT_ACTION, RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, buttonRow, callbackButton, renderCard, renderContinuationCard } from './card-renderer.js';
+import { CWD_WAIT_SKIP_ACTION, FOLLOW_UP_INTERRUPT_ACTION, RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, renderCard, renderContinuationCard } from './card-renderer.js';
 import { ARTIFACT_MAX_BYTES, artifactLabel, findArtifacts } from './artifacts.js';
 import { CardPipeline } from './card-pipeline.js';
 import { validateCwd } from '../security/cwd-guard.js';
@@ -81,9 +79,7 @@ import { nearBotCommand } from '../commands/near-miss.js';
 import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, adoptListing, adoptLiveSession, adoptLocalSession, renderAdoptCard, sessionTitle, type LiveSession } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
-import type { ApiMessageItem } from '@larksuiteoapi/node-sdk';
-import type { InboundResource } from './message-parser.js';
-import { MediaCache, type ResourceDownloadType } from './media-cache.js';
+import { MediaCache } from './media-cache.js';
 import { cwdLockEnabled, cwdLockKey } from './cwd-lock.js';
 import { GUEST_REFUSAL, guestPrompt, ownersFromEnv } from '../security/sender-allowlist.js';
 import { buildAgentInput } from './inbound-context.js';
@@ -95,10 +91,8 @@ import {
   MuteRegistry,
   defaultMuteRegistryPath,
 } from '../../../../packages/core/src/reverse-channel/index.js';
-import { errorSerializers } from './log-redact.js';
 import { siblingEntry } from '../boot/entry-path.js';
 import { feishuErrorCode } from './card-transport.js';
-import { logSink } from '../boot/log-sink.js';
 import { writeStopSignal, type StopReason } from '../../../../packages/core/src/runner/stop-signal.js';
 import { UPGRADE_RESTART_TIMEOUT_MS, type ChatUpgradeDeps } from '../commands/upgrade.js';
 import { defaultUpgradeDeps, runsUnderServiceManager } from '../upgrade/upgrade.js';
@@ -107,48 +101,35 @@ import { runningVersion } from '../upgrade/version.js';
 import { requestIdleRestart } from '../service-restart.js';
 import { buildAgentArgs, claudeLaunchArgs, configuredClaudeModel, extractModelFromArgs, injectCodexExecArgs, stripModelArgs, withoutLooseningFlags } from './agent-args.js';
 import { CARRY_SUMMARY_PROMPT, agentSendNote, carrySeedPrompt, sideQuestionPrompt, stripLarkMentionPlaceholders } from './agent-prompts.js';
+import { MESSAGE_WITHDRAWN, logger, rememberBounded, runEndReason, summarizeState } from './handler-shared.js';
+import type {
+  ActiveSession,
+  ActiveSessionSnapshot,
+  CaptainEndReason,
+  CardActionEvent,
+  CommandReceived,
+  ControlPlaneConfig,
+  FeishuClient,
+  FollowUp,
+  MessageEvent,
+  PendingCaptainRun,
+  RunCardOrigin,
+  RunLock,
+  SavedFollowUp,
+  WbRunnerConfig,
+} from './handler-types.js';
+import { renderRestartedCard, renderWatchdogEscalatedCard, renderWatchdogRecoveredCard } from './restart-cards.js';
 
 export { buildAgentArgs, claudeLaunchArgs, extractModelFromArgs, stripModelArgs, withoutLooseningFlags } from './agent-args.js';
 export { CARRY_SUMMARY_PROMPT, agentSendNote, carrySeedPrompt, sideQuestionPrompt, stripLarkMentionPlaceholders } from './agent-prompts.js';
+export { runEndReason } from './handler-shared.js';
+export type { ActiveSessionSnapshot, CardActionEvent, ControlPlaneConfig, FeishuClient, MessageEvent, WbRunnerConfig, WsClientStatusSnapshot } from './handler-types.js';
 
 const PREFERRED_AGENT_ORDER = ['claude-code', 'codex'] as const;
 const STALE_SELF_HEAL_MAX_ATTEMPTS = 1;
 const RUNNER_STARTUP_GRACE_MS = 5_000;
 /** How long a finished runner's events may take to reach the card before the run counts as lost. */
 const RUNNER_DRAIN_GRACE_MS = 60_000;
-
-export type WbRunnerConfig = {
-  dataDir: string;
-  wbRunnerMainPath: string;
-  botId?: string;
-};
-
-export type WsClientStatusSnapshot = {
-  lastEventAt: number | null;
-  /** SDK getConnectionStatus().state; 缺省时 /health 退回只看最近事件时间. */
-  state?: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'failed';
-  lastReconnectAt?: number | null;
-  forcedReconnects?: number;
-};
-
-export type ControlPlaneConfig = {
-  botId: string;
-  dataDir: string;
-  taskIndex: TaskIndex;
-  logFilePath: string;
-  wsClientStatus: () => WsClientStatusSnapshot;
-};
-
-export type ActiveSessionSnapshot = {
-  scopeKey: string;
-  agentId: string;
-  runId: string | undefined;
-  sessionShortId?: string;
-  startedAt: number;
-  stopState: string;
-  terminalState: string;
-  replyMessageId: string;
-};
 
 async function resolveDefaultAgent(registry: AgentRegistry): Promise<AgentAdapter | null> {
   for (const id of PREFERRED_AGENT_ORDER) {
@@ -167,114 +148,10 @@ function transcriber(): { transcribe?: (path: string) => Promise<string> } {
   return config ? { transcribe: (path) => transcribeAudio(path, config) } : {};
 }
 
-export type MessageEvent = {
-  eventId: string;
-  userOpenId: string;
-  threadId: string;
-  messageId: string;
-  text: string;
-  chatId?: string;
-  rootId?: string;
-  /** 飞书 thread_id (消息在话题里时有), 与 scope 用的 threadId 不同; /quote 据此拉话题消息. */
-  larkThreadId?: string;
-  /** 飞书 chat_type (p2p / group / topic); 群级命令据此判断. */
-  chatType?: string;
-  /** 消息里的图片 / 文件 / 音视频 (message-parser.ts 解析), 进 agent 前下载到本地. */
-  resources?: InboundResource[];
-  /** 引用回复的父消息 id; 进 agent 前取父消息正文作为引用上下文. */
-  parentId?: string;
-  /** buildAgentInput 之后的本地附件路径 (images 给 codex `--image`, 二者都已写进 text). */
-  images?: string[];
-  attachments?: string[];
-  /** 组装输入时的告警 (附件下载失败 / 引用读取失败), 展示在运行卡上. */
-  notices?: string[];
-  /** 合并进本条的其他消息 id (连发合并 / 排队合并), 用于撤 Typing 回执. */
-  mergedMessageIds?: string[];
-};
-
-export type CardActionEvent = {
-  eventId: string;
-  userOpenId: string;
-  threadId: string;
-  messageId: string;
-  action: string;
-  shortId?: string;
-  requestId?: string;
-  chatId?: string;
-  /** send_artifact 按钮的产物序号; 提问卡选项按钮的选项序号. */
-  artifactIndex?: number;
-  /** 表单提交 (提问卡) 时各输入组件的值, 键是组件 name. */
-  formValue?: Record<string, unknown>;
-};
-
-export type FeishuClient = {
-  replyCard(messageId: string, card: Record<string, unknown>): Promise<string>;
-  updateCard(messageId: string, card: Record<string, unknown>): Promise<void>;
-  replyText(messageId: string, text: string): Promise<string>;
-  replyCardInThread?(messageId: string, card: Record<string, unknown>): Promise<void>;
-  sendCard?(chatId: string, card: Record<string, unknown>): Promise<void>;
-  /** M13-C: owner DM 通道 (`im.v1.message.create` w/ receive_id_type='open_id')。缺省时不存在 */
-  sendDm?(openId: string, text: string): Promise<void>;
-  /** 下载用户消息里的资源 (`im.v1.messageResource.get`)。缺省时附件只提示不下载 */
-  downloadResource?(messageId: string, fileKey: string, type: ResourceDownloadType): Promise<Buffer>;
-  /** 拉取单条消息 (`im.v1.message.get`), 用于引用回复与合并转发展开 */
-  fetchMessage?(messageId: string): Promise<ApiMessageItem[]>;
-  /** 消息表情回执 (`im.v1.messageReaction.*`); 返回 reaction_id 供撤回 */
-  addReaction?(messageId: string, emojiType: string): Promise<string | undefined>;
-  removeReaction?(messageId: string, reactionId: string): Promise<void>;
-  /** 该消息是 CardKit 流式卡时为 true, 运行卡刷新间隔随之缩短 */
-  isStreamingCard?(messageId: string): boolean;
-  /** 上传本地文件 / 图片并回复到该消息下 (产物回传按钮) */
-  sendLocalFile?(replyToMessageId: string, path: string): Promise<void>;
-  /** 往会话里发一条文字消息, 返回 message_id; 群里的回复挂进它的话题. 定时任务用. */
-  postMessage?(chatId: string, text: string, chatType: string | null): Promise<string>;
-  /** 话题 (给了 threadId) 或会话最近的至多 limit 条消息, 新的在前 (`im.v1.message.list`). /quote 用. */
-  listThreadMessages?(container: { threadId?: string; chatId?: string }, limit: number): Promise<HistoryMessage[]>;
-};
-
-type RunCardOrigin = { sourceMessageId: string; userOpenId: string; threadId: string; agentId: string; cwd: string };
-
-const FOLLOW_UP_MEMORY = 200;
 /** How long claude is given to redraw after a key from a /keys card before its screen is read. */
 const KEYPAD_REDRAW_MS = 400;
 /** 无卡片运行 (云文档评论) 没有停止按钮, 超过这个时长自动停. */
 const HEADLESS_RUN_TIMEOUT_MS = 15 * 60 * 1000;
-
-function rememberBounded<V>(map: Map<string, V>, key: string, value: V): void {
-  map.delete(key);
-  map.set(key, value);
-  if (map.size > FOLLOW_UP_MEMORY) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
-  }
-}
-
-type ActiveSession = {
-  scopeKey: string;
-  threadId: string;
-  homeGroupId: string | null;
-  sourceMessageId: string;
-  replyMessageId: string;
-  run: AgentRun | null;
-  runId?: string;
-  pipeline: CardPipeline;
-  state: StreamState;
-  extraMessageIds: string[];
-  eventsReader?: EventsFileReader;
-  startedAt: number;
-  agentId: string;
-  sessionId?: string;
-  /** The thread already got the one reminder that this run has gone quiet. */
-  quietReminded?: boolean;
-  /** What claude waited on in its terminal at the last sweep, with no card for it. */
-  waitSeen?: string;
-  /** The thread already got the one reminder that claude waits in its terminal. */
-  waitReminded?: boolean;
-  /** The Feishu chat and directory of the run; unknown for a run picked up after a restart. */
-  chatId?: string;
-  chatType?: string;
-  cwd?: string;
-};
 
 const ADOPT_BUSY = '这个对话还有任务在跑, 等它结束或 /stop 之后再接';
 
@@ -286,25 +163,6 @@ export function parseQuietNoticeMs(raw: string | undefined): number {
   return Number.isInteger(value) && value > 0 ? value : DEFAULT_QUIET_NOTICE_MS;
 }
 
-type FollowUp = {
-  event: MessageEvent;
-  agent: AgentAdapter;
-  cwd: string;
-  isAgentOverride: boolean;
-  noticeMessageId?: string;
-  /** Row in the follow_up table that keeps it across restarts. */
-  rowId?: number;
-  /** Its notice already says it waits for the restart. */
-  heldNotice?: boolean;
-  /** Its notice already says it waits for another conversation's run in the same repo. */
-  cwdNotice?: boolean;
-  /** The sender chose not to wait for that run. */
-  ignoreCwdLock?: boolean;
-};
-
-/** The repo or directory a run may write in; writes is false for plan mode, or with the lock off. */
-type RunLock = { lockKey: string; writes: boolean };
-
 function cwdWaitNotice(lockKey: string): string {
   const home = homedir();
   const where = lockKey === home || lockKey.startsWith(`${home}/`) ? `~${lockKey.slice(home.length)}` : lockKey;
@@ -315,8 +173,6 @@ const RESTART_HOLD_NOTICE = '⏳ bot 马上要重启, 这条已排队, 重启后
 
 /** A queued message older than this when the bot comes back is dropped instead of run. */
 const FOLLOW_UP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-type SavedFollowUp = { event: MessageEvent; agentId: string; cwd: string; isAgentOverride: boolean; noticeMessageId?: string };
 
 function followUpPayload(item: FollowUp): string {
   const saved: SavedFollowUp = { event: item.event, agentId: item.agent.id, cwd: item.cwd, isAgentOverride: item.isAgentOverride };
@@ -344,128 +200,6 @@ function parseFollowUpPayload(payload: string): SavedFollowUp | null {
     isAgentOverride: saved.isAgentOverride === true,
     ...(typeof saved.noticeMessageId === 'string' ? { noticeMessageId: saved.noticeMessageId } : {}),
   };
-}
-
-type PendingCaptainRun = {
-  event: MessageEvent;
-  agent: AgentAdapter;
-  cwd: string;
-  scopeKey: string;
-  skipBindingUpdate: boolean;
-  runId: string;
-};
-
-type CommandReceived = {
-  source: 'im' | 'calendar' | 'periodic';
-  requestId: string;
-  sessionId: string;
-  runId: string;
-  revision: number;
-  text: string;
-  userOpenId: string;
-  threadId: string;
-  messageId: string;
-  scheduledAt?: string;
-};
-
-type CaptainEndReason = 'succeeded' | 'failed' | 'cancelled' | 'preempted';
-
-const logger = pino({ level: process.env['LOG_LEVEL'] ?? 'info', serializers: errorSerializers }, logSink);
-/** 回复 / 引用的消息已被撤回. */
-const MESSAGE_WITHDRAWN = 230011;
-
-/**
- * Why a run that ended with an error event ended. Read after reduceStreamState, which has
- * already moved a requested stop from 'stopping' to 'stopped'; checking for 'stopping' alone
- * counted every stop as a failure and sent the "任务异常结束" alert.
- */
-export function runEndReason(state: Pick<StreamState, 'stopState'>): 'cancelled' | 'failed' {
-  return state.stopState === 'running' ? 'failed' : 'cancelled';
-}
-
-function summarizeState(state: StreamState): Record<string, unknown> {
-  return {
-    agentId: state.agentId,
-    cwd: state.cwd ?? '-',
-    hasContext: state.hasContext,
-    stopState: state.stopState,
-    terminalState: state.terminalState,
-    model: state.model ?? '-',
-    toolCount: state.tools.length,
-    textLength: state.text.length,
-    errorMessage: state.errorMessage,
-  };
-}
-
-function renderRestartedCard(mode: 'resumed' | 'lost', runIdShort?: string, agentId?: string, displayName?: string): Record<string, unknown> {
-  if (mode === 'resumed') {
-    const name = displayName ?? agentId ?? 'Weaverbird';
-    const text = `⏳ 服务重启, ${name} 任务 ${runIdShort ?? ''} 仍在运行中, 请稍候`;
-    return renderCard({
-      ...createInitialState(agentId ?? 'system', name, name),
-      text,
-      stopState: 'running',
-      terminalState: 'running',
-    });
-  }
-  // M13-I: "lost" 卡也带 dismiss, 避免"请重发"死胡同.
-  const text = '⚠️ 服务重启了, 这次卡已经断了。\n把你刚才的 prompt 再发一次, 我会当新任务跑。';
-  return renderCardWithButtons({
-    ...createInitialState('system', 'Weaverbird', 'bot'),
-    text,
-    stopState: 'running',
-    terminalState: 'error',
-    errorMessage: '服务重启',
-  }, [
-    { action: 'watchdog_dismiss', label: '知道了', value: runIdShort ? { runId: runIdShort } : {} },
-  ]);
-}
-
-// M13-D (2026-08-04): watchdog/restart 卡带"下一步"按钮 — PRD §2.7 礼仪 "@ 必
-// 带'下一步动作'"。按钮 callback 由 handleCardAction 处理:
-//   - action='watchdog_dismiss': 关卡片
-//   - action='watchdog_retry':  重发原 prompt(当前版本 toast 提示重发;未来接
-//     session/operator 壳回到 handleMessage).
-function renderActionButtons(actions: Array<{ action: string; label: string; primary?: boolean; value?: Record<string, unknown> }>): Record<string, unknown> {
-  return buttonRow(actions.map((button) => callbackButton(
-    button.label,
-    { action: button.action, ...button.value },
-    button.primary ? 'primary_filled' : 'default',
-  )));
-}
-
-function renderCardWithButtons(state: StreamState, actions: Array<{ action: string; label: string; primary?: boolean; value?: Record<string, unknown> }>): Record<string, unknown> {
-  const base = renderCard(state);
-  const baseBody = (base['body'] as { elements?: Array<Record<string, unknown>> }) ?? { elements: [] };
-  baseBody.elements = [...(baseBody.elements ?? []), renderActionButtons(actions)];
-  return base;
-}
-
-function renderWatchdogRecoveredCard(runIdShort?: string, runId?: string): Record<string, unknown> {
-  const text = `⚠️ 任务 ${runIdShort ?? ''} 卡死了, 我帮你把它停了。\n如果想重跑, 直接再发一次 prompt 即可, 不用手动清现场。`;
-  return renderCardWithButtons({
-    ...createInitialState('system', 'Weaverbird', 'bot'),
-    text,
-    stopState: 'stopped',
-    terminalState: 'error',
-    errorMessage: 'watchdog auto-recovered stale run',
-  }, [
-    { action: 'watchdog_dismiss', label: '知道了', value: runId ? { runId } : {} },
-  ]);
-}
-
-function renderWatchdogEscalatedCard(runIdShort?: string, runId?: string): Record<string, unknown> {
-  const text = `⛔ 任务 ${runIdShort ?? ''} 这个人反复卡死, 我已停了自动重试并通知 bot 拥有者。\n需要的话你点下面重试, 或者等 owner 看一下后台。`;
-  return renderCardWithButtons({
-    ...createInitialState('system', 'Weaverbird', 'bot'),
-    text,
-    stopState: 'stopped',
-    terminalState: 'error',
-    errorMessage: 'watchdog auto-recovery disabled after repeated stale detection',
-  }, [
-    { action: 'watchdog_retry', label: '重试', primary: true, value: runId ? { runId } : {} },
-    { action: 'watchdog_dismiss', label: '先这样', value: runId ? { runId } : {} },
-  ]);
 }
 
 export class EventHandler {
