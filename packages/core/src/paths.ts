@@ -223,6 +223,11 @@ export function updateCheckPath(dataDir: string, botId: string): string {
   return join(dataDir, 'service', botId, 'update-check.json');
 }
 
+/** The resident self-check the bot ran for the claude version it saw last, and what came of it. */
+export function residentCheckPath(dataDir: string, botId: string): string {
+  return join(dataDir, 'service', botId, 'resident-check.json');
+}
+
 export function auditWalDir(dataDir: string): string {
   return join(dataDir, 'wal', 'audit');
 }

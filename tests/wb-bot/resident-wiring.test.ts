@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,8 @@ import { parseResidentTurnArgs, residentTurnMainPath } from '../../packages/core
 import { residentSocket } from '../../packages/core/src/resident/registry.js';
 import { BindingStore } from '../../apps/wb-bot/src/binding/store.js';
 import { EventHandler } from '../../apps/wb-bot/src/feishu/event-handler.js';
-import { claudeBackendSetting, residentIdleMinutes, residentMax } from '../../apps/wb-bot/src/resident/manager.js';
+import { claudeBackendSetting, residentIdleMinutes, residentMax, type ResidentClaudes } from '../../apps/wb-bot/src/resident/manager.js';
+import { readResidentCheckState } from '../../apps/wb-bot/src/resident/self-check.js';
 
 function hasTmux(): boolean {
   try {
@@ -41,6 +42,7 @@ afterEach(() => {
   }
   // tmux leaves the socket file behind.
   rmSync(join(process.env['TMUX_TMPDIR'] || '/tmp', `tmux-${process.getuid?.() ?? 0}`, residentSocket(botId)), { force: true });
+  rmSync(join(process.env['TMUX_TMPDIR'] || '/tmp', `tmux-${process.getuid?.() ?? 0}`, `wbcheck-${botId}`), { force: true });
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
   Object.assign(process.env, savedEnv);
@@ -155,6 +157,38 @@ describe.skipIf(!hasTmux())('resident claude through the bot', () => {
       expect(store.getContinuation(botId, 'u1', 't1', 'claude-code')).toBe(token);
       // One claude for the whole conversation.
       expect(readFileSync(join(claudeDir, 'launches.log'), 'utf8').trim().split('\n')).toHaveLength(1);
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  }, 60_000);
+
+  it('checks the resident backend once against the version of the claude it runs', async () => {
+    const dataDir = tempDir('wb-res-check-');
+    const claudeDir = join(dataDir, 'claude-config');
+    process.env['CLAUDE_CONFIG_DIR'] = claudeDir;
+    process.env['WB_CLAUDE_COMMAND'] = `${process.execPath} ${FAKE_TUI}`;
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(join(claudeDir, 'fake-version'), '9.8.7');
+    const { store, handler, cards } = makeHandler(dataDir);
+    const internals = handler as unknown as { residentClaudes: ResidentClaudes; checkClaudeVersions: (resident: ResidentClaudes) => void };
+    const launches = () => readFileSync(join(claudeDir, 'launches.log'), 'utf8').trim().split('\n').length;
+    try {
+      await handler.handleMessage({ eventId: 'e1', userOpenId: 'u1', threadId: 't1', messageId: 'm1', text: 'hello' });
+      await waitFor(() => cards.some((entry) => entry.card.includes('echo: hello')));
+      expect(internals.residentClaudes.claudeVersions()).toEqual(['9.8.7']);
+      expect(readResidentCheckState(dataDir, botId)).toBeNull();
+
+      internals.checkClaudeVersions(internals.residentClaudes);
+      await waitFor(() => readResidentCheckState(dataDir, botId) !== null, 30_000);
+      expect(readResidentCheckState(dataDir, botId)).toMatchObject({ version: '9.8.7', status: 'ok', seen: ['9.8.7'], told: true });
+      // The conversation's claude and the one the check started and stopped.
+      expect(launches()).toBe(2);
+      expect(() => execFileSync('tmux', ['-L', `wbcheck-${botId}`, 'list-sessions'], { stdio: 'ignore' })).toThrow();
+
+      internals.checkClaudeVersions(internals.residentClaudes);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      expect(launches()).toBe(2);
     } finally {
       handler.dispose();
       store.close();

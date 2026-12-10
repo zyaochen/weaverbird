@@ -20,7 +20,7 @@
 // Like claude, Enter after a backslash is a line break, and a line feed is one too.
 // A prompt typed while a turn runs is queued and answered as its own turn after it.
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const config = process.env.CLAUDE_CONFIG_DIR;
@@ -46,7 +46,10 @@ mkdirSync(join(config, 'sessions'), { recursive: true });
 const statePath = join(config, 'sessions', `${process.pid}.json`);
 const transcript = () => join(projectDir, `${sessionId}.jsonl`);
 const write = (record) => appendFileSync(transcript(), `${JSON.stringify({ sessionId, cwd, ...record })}\n`);
-const setStatus = (status, waitingFor) => writeFileSync(statePath, JSON.stringify({ pid: process.pid, sessionId, cwd, status, ...(waitingFor ? { waitingFor } : {}), kind: 'interactive' }));
+// From the env, or from a file for a claude started through wb-runner, which passes on few variables.
+const versionFile = join(config, 'fake-version');
+const version = process.env.FAKE_CLAUDE_VERSION ?? (existsSync(versionFile) ? readFileSync(versionFile, 'utf8').trim() : undefined);
+const setStatus = (status, waitingFor) => writeFileSync(statePath, JSON.stringify({ pid: process.pid, sessionId, cwd, status, ...(waitingFor ? { waitingFor } : {}), ...(version ? { version } : {}), kind: 'interactive' }));
 appendFileSync(join(config, 'launches.log'), `${JSON.stringify(args)}\n`);
 // FAKE_LOG_ENV=NAME: record what that variable arrived as.
 if (process.env.FAKE_LOG_ENV) appendFileSync(join(config, 'env.log'), `${JSON.stringify(process.env[process.env.FAKE_LOG_ENV])}\n`);

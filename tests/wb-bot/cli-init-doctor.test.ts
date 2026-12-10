@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { renderBotEnv, runInit, type Prompter } from '../../apps/wb-bot/src/cli/init.js';
 import { needsSetupChecklist, renderDoctorReport, residentProbeResult, runDoctorChecks, type DoctorDeps, type ResidentProbeInput } from '../../apps/wb-bot/src/cli/doctor.js';
 import type { ResidentProbe } from '../../packages/core/src/resident/probe.js';
+import { writeResidentCheckState } from '../../apps/wb-bot/src/resident/self-check.js';
 import { parseArgs } from '../../apps/wb-bot/src/cli/parse-args.js';
 import { loadBotEnvFromFile } from '../../apps/wb-bot/src/config/bot-env.js';
 
@@ -213,6 +214,25 @@ describe('wb-bot doctor --resident', () => {
 
   it('has no such row unless asked for', async () => {
     writeConfig();
+    expect(row(await runDoctorChecks('default', baseDeps()))).toBeUndefined();
+  });
+
+  it('shows the check the bot ran by itself, until asked to run one now', async () => {
+    writeConfig();
+    const checkedAt = new Date(2026, 11, 10, 9, 5).getTime();
+    writeResidentCheckState(join(dir, 'data'), 'default', {
+      version: '2.2.0', status: 'warn', detail: 'no turn_duration', notes: ['each turn waits 3s more'], checkedAt, previous: '2.1.162', seen: ['2.2.0'], told: true,
+    });
+    expect(row(await runDoctorChecks('default', baseDeps()))).toEqual({
+      name: '常驻自检',
+      status: 'warn',
+      detail: 'bot 在 2026-12-10 09:05 对 claude 2.2.0 自己跑的一轮: no turn_duration',
+      notes: ['each turn waits 3s more', '现在重跑一轮: wb-bot doctor --bot default --resident'],
+    });
+    const results = await runDoctorChecks('default', baseDeps(async () => good));
+    expect(results.filter((r) => r.name === '常驻自检')).toEqual([{ name: '常驻自检', status: 'ok', detail: '起 claude 3.2s, 跑一轮 5.1s, 答复「pong」', notes: [] }]);
+
+    process.env['WB_CLAUDE_BACKEND'] = 'print';
     expect(row(await runDoctorChecks('default', baseDeps()))).toBeUndefined();
   });
 

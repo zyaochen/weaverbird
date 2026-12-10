@@ -75,6 +75,11 @@ describe.skipIf(!hasTmux())('probeResidentClaude', () => {
     expect(transcripts()).toEqual([]);
   }, 30_000);
 
+  it('reports the version claude wrote to its state file', async () => {
+    expect((await probe()).start).not.toHaveProperty('version');
+    expect((await probe({ FAKE_CLAUDE_VERSION: '9.8.7' })).start).toMatchObject({ ok: true, version: '9.8.7' });
+  }, 60_000);
+
   it('names the setup page claude stopped at', async () => {
     const result = await probe({ FAKE_LOGIN_PAGE: '1' });
     expect(result.start).toMatchObject({ ok: false, message: 'claude stopped at a setup page (login)' });
