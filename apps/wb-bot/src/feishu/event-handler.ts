@@ -1,5 +1,4 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { AgentAdapter, AgentEvent, AgentRegistry, ConsentLevel } from '../../../../packages/core/src/index.js';
 import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS } from '../../../../packages/core/src/index.js';
@@ -77,19 +76,17 @@ import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, adoptListing, adoptLiveSession
 import { AGENT_ASK_ANSWER_ACTION, answersFromText } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
 import { MediaCache } from './media-cache.js';
-import { cwdLockEnabled, cwdLockKey } from './cwd-lock.js';
+import { cwdLockEnabled } from './cwd-lock.js';
 import { GUEST_REFUSAL, guestPrompt, ownersFromEnv } from '../security/sender-allowlist.js';
 import { buildAgentInput } from './inbound-context.js';
 import { asrConfigFromEnv, transcribeAudio } from './asr.js';
 import { parseTopicQuote, renderTopicQuote, type HistoryMessage, type TopicQuoteRequest } from './topic-history.js';
 import { AckReactions } from './reaction.js';
-import { mergeMessageEvents } from './pending-queue.js';
 import {
   MuteRegistry,
   defaultMuteRegistryPath,
 } from '../../../../packages/core/src/reverse-channel/index.js';
 import { siblingEntry } from '../boot/entry-path.js';
-import { feishuErrorCode } from './card-transport.js';
 import { writeStopSignal, type StopReason } from '../../../../packages/core/src/runner/stop-signal.js';
 import { UPGRADE_RESTART_TIMEOUT_MS, type ChatUpgradeDeps } from '../commands/upgrade.js';
 import { defaultUpgradeDeps, runsUnderServiceManager } from '../upgrade/upgrade.js';
@@ -98,7 +95,7 @@ import { runningVersion } from '../upgrade/version.js';
 import { requestIdleRestart } from '../service-restart.js';
 import { buildAgentArgs, claudeLaunchArgs, configuredClaudeModel, extractModelFromArgs, injectCodexExecArgs, stripModelArgs, withoutLooseningFlags } from './agent-args.js';
 import { CARRY_SUMMARY_PROMPT, agentSendNote, carrySeedPrompt, sideQuestionPrompt, stripLarkMentionPlaceholders } from './agent-prompts.js';
-import { MESSAGE_WITHDRAWN, logger, rememberBounded, runEndReason, summarizeState } from './handler-shared.js';
+import { logger, rememberBounded, runEndReason, summarizeState } from './handler-shared.js';
 import type {
   ActiveSession,
   ActiveSessionSnapshot,
@@ -112,12 +109,12 @@ import type {
   PendingCaptainRun,
   RunCardOrigin,
   RunLock,
-  SavedFollowUp,
   WbRunnerConfig,
 } from './handler-types.js';
 import { renderRestartedCard } from './restart-cards.js';
 import * as sweeps from './request-sweeps.js';
 import * as staleRuns from './stale-runs.js';
+import * as followUpQueue from './follow-up-queue.js';
 import { STALE_SELF_HEAL_MAX_ATTEMPTS } from './stale-runs.js';
 
 export { buildAgentArgs, claudeLaunchArgs, extractModelFromArgs, stripModelArgs, withoutLooseningFlags } from './agent-args.js';
@@ -159,54 +156,15 @@ export function parseQuietNoticeMs(raw: string | undefined): number {
   return Number.isInteger(value) && value > 0 ? value : DEFAULT_QUIET_NOTICE_MS;
 }
 
-function cwdWaitNotice(lockKey: string): string {
-  const home = homedir();
-  const where = lockKey === home || lockKey.startsWith(`${home}/`) ? `~${lockKey.slice(home.length)}` : lockKey;
-  return `⏳ 另一个对话正在 ${where} 里跑任务, 这条等它结束再开始, 免得两边同时改文件`;
-}
-
-const RESTART_HOLD_NOTICE = '⏳ bot 马上要重启, 这条已排队, 重启后自动处理';
-
-/** A queued message older than this when the bot comes back is dropped instead of run. */
-const FOLLOW_UP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-function followUpPayload(item: FollowUp): string {
-  const saved: SavedFollowUp = { event: item.event, agentId: item.agent.id, cwd: item.cwd, isAgentOverride: item.isAgentOverride };
-  if (item.noticeMessageId) saved.noticeMessageId = item.noticeMessageId;
-  return JSON.stringify(saved);
-}
-
-function parseFollowUpPayload(payload: string): SavedFollowUp | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(payload);
-  } catch {
-    return null;
-  }
-  if (!value || typeof value !== 'object') return null;
-  const saved = value as Partial<SavedFollowUp>;
-  const event = saved.event as Partial<MessageEvent> | undefined;
-  if (!event || typeof event.messageId !== 'string' || typeof event.userOpenId !== 'string'
-    || typeof event.threadId !== 'string' || typeof event.text !== 'string' || typeof event.eventId !== 'string') return null;
-  if (typeof saved.agentId !== 'string' || typeof saved.cwd !== 'string') return null;
-  return {
-    event: event as MessageEvent,
-    agentId: saved.agentId,
-    cwd: saved.cwd,
-    isAgentOverride: saved.isAgentOverride === true,
-    ...(typeof saved.noticeMessageId === 'string' ? { noticeMessageId: saved.noticeMessageId } : {}),
-  };
-}
-
 /**
  * Takes Feishu messages and card actions and runs agents for them. Parts of it live in modules
- * of their own, as functions over the handler (request-sweeps.ts, stale-runs.ts); the members
- * those use are not `private` for that reason only.
+ * of their own, as functions over the handler (request-sweeps.ts, stale-runs.ts,
+ * follow-up-queue.ts); the members those use are not `private` for that reason only.
  */
 export class EventHandler {
   private readonly seen = new Map<string, number>();
   readonly activeSessions = new Map<string, ActiveSession>();
-  private readonly activeSessionsByMessageId = new Map<string, ActiveSession>();
+  readonly activeSessionsByMessageId = new Map<string, ActiveSession>();
   private readonly activeSessionsByShortId = new Map<string, ActiveSession>();
   private readonly reservedSessionShortIds = new Set<string>();
   private readonly pendingCaptainRuns = new Map<string, PendingCaptainRun>();
@@ -226,10 +184,10 @@ export class EventHandler {
   private readonly calendarTransport?: CalendarTransport;
   private readonly muteRegistry: MuteRegistry;
   private mediaCache: MediaCache | null = null;
-  private readonly ackReactions: AckReactions;
-  private readonly followUps = new Map<string, FollowUp[]>();
+  readonly ackReactions: AckReactions;
+  readonly followUps = new Map<string, FollowUp[]>();
   /** 已进入 startAgentRun、session 还没注册的 scope; 值是起跑标记, 防止前一轮的收尾误清后一轮. */
-  private readonly startingScopes = new Map<string, symbol>();
+  readonly startingScopes = new Map<string, symbol>();
   private readonly mergedAckIds = new Map<string, string[]>();
   /** 结束卡按钮要用: 最近处理过的原始消息 (重试) 与运行卡 → 发起上下文 (校验发起人 / 定位 scope). */
   private readonly recentInputs = new Map<string, MessageEvent>();
@@ -253,9 +211,9 @@ export class EventHandler {
   requestSweepInFlight = false;
   draining = false;
   /** `wb-bot service restart` is waiting for the runs to end: new messages queue until the restart. */
-  private heldForRestart = false;
+  heldForRestart = false;
   /** Where each going run may write; a run of another conversation that would write there waits. */
-  private readonly runLocks = new Map<string, RunLock>();
+  readonly runLocks = new Map<string, RunLock>();
   /** `wb-bot send` messages delivered per run, against SEND_MAX_PER_RUN. */
   readonly agentSendCounts = new Map<string, number>();
   /** Source messages of the /btw runs going: read-only, on a fork, and not kept as the session. */
@@ -264,13 +222,13 @@ export class EventHandler {
   private readonly idleCompactTimers = new Map<string, NodeJS.Timeout>();
   /** `wb-bot cron` requests handled per run, against CRON_REQUESTS_PER_RUN. */
   readonly agentCronCounts = new Map<string, number>();
-  private readonly cwdLock = cwdLockEnabled();
+  readonly cwdLock = cwdLockEnabled();
   readonly owners = ownersFromEnv();
   /** Scopes whose running turn is a /new --carry summary: the message that asked for it, and the name for the new session. */
   private readonly carryRequests = new Map<string, { messageId: string; name?: string }>();
 
   constructor(
-    private readonly registry: AgentRegistry,
+    readonly registry: AgentRegistry,
     readonly store: BindingStore,
     readonly feishu: FeishuClient,
     private readonly defaultCwd?: string,
@@ -1140,7 +1098,7 @@ export class EventHandler {
     return `已触发 #${task.id}: 马上会发一条「⏰ 定时任务 #${task.id}」消息${where}, 运行卡挂在它下面`;
   }
 
-  private async startAgentRun(
+  async startAgentRun(
     effectiveEvent: MessageEvent,
     agent: AgentAdapter,
     cwd: string,
@@ -1221,7 +1179,7 @@ export class EventHandler {
   }
 
   /** Shows the scope's queued messages on its running session: count on the card, notices routed to it. */
-  private attachQueue(session: ActiveSession): void {
+  attachQueue(session: ActiveSession): void {
     const queue = this.followUps.get(session.scopeKey);
     if (!queue || queue.length === 0) return;
     session.state = { ...session.state, queuedCount: queue.length };
@@ -1232,240 +1190,21 @@ export class EventHandler {
     }
   }
 
-  private async enqueueFollowUp(scopeKey: string, item: FollowUp): Promise<void> {
-    const queue = this.followUps.get(scopeKey) ?? [];
-    queue.push(item);
-    this.followUps.set(scopeKey, queue);
-    this.saveFollowUp(scopeKey, item);
-    this.ackReactions.add(item.event.messageId);
-    // 起跑中还没有 session: 运行卡上的排队数在 session 注册时补上.
-    const activeSession = this.activeSessions.get(scopeKey);
-    if (activeSession) {
-      activeSession.state = { ...activeSession.state, queuedCount: queue.length };
-      void activeSession.pipeline.flush(renderCard(activeSession.state));
-    }
-    item.heldNotice = this.heldForRestart;
-    const ownRun = this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey);
-    const lock = this.runLock(item.event.userOpenId, item.event.threadId, item.agent.id, item.cwd);
-    item.cwdNotice = !this.heldForRestart && !ownRun && this.cwdHolder(scopeKey, lock) !== null;
-    const noticeId = await this.feishu.replyCard(item.event.messageId, renderCard({
-      ...createInitialState('system', 'Weaverbird', 'bot'),
-      text: this.heldForRestart
-        ? RESTART_HOLD_NOTICE
-        : item.cwdNotice
-          ? cwdWaitNotice(lock.lockKey)
-          : `⏳ ${item.agent.id} 正在处理上一条, 这条已排队 (第 ${queue.length} 条), 结束后自动接着处理`,
-      includeMeta: false,
-      // Interrupting the run in front would not start this one before the restart.
-      followUpNotice: !this.heldForRestart && !item.cwdNotice,
-      cwdWaitNotice: item.cwdNotice,
-      stopState: 'running',
-      terminalState: 'running',
-    }));
-    item.noticeMessageId = noticeId;
-    this.saveFollowUp(scopeKey, item);
-    const current = this.activeSessions.get(scopeKey);
-    if (current) {
-      current.extraMessageIds.push(noticeId);
-      this.activeSessionsByMessageId.set(noticeId, current);
-    }
-  }
+  private enqueueFollowUp(scopeKey: string, item: FollowUp): Promise<void> { return followUpQueue.enqueueFollowUp(this, scopeKey, item); }
 
-  /**
-   * 用户撤回消息. 只处理还没开始跑的排队消息: 从队列移除并改写它的排队提示卡;
-   * 已经在跑的 run 不动 (撤回不等于叫停, 要停请点停止).
-   */
-  async handleMessageRecalled(messageId: string): Promise<boolean> {
-    for (const [scopeKey, queue] of this.followUps) {
-      const index = queue.findIndex((item) => item.event.messageId === messageId);
-      if (index === -1) continue;
-      const [item] = queue.splice(index, 1);
-      if (queue.length === 0) this.followUps.delete(scopeKey);
-      if (item) this.forgetFollowUps([item]);
-      void this.ackReactions.clear(messageId);
-      const active = this.activeSessions.get(scopeKey);
-      if (active) {
-        active.state = { ...active.state, queuedCount: queue.length };
-        void active.pipeline.flush(renderCard(active.state));
-      }
-      if (item?.noticeMessageId) {
-        await this.feishu.updateCard(item.noticeMessageId, renderCard({
-          ...createInitialState('system', 'Weaverbird', 'bot'),
-          text: '↩️ 消息已撤回, 不再处理',
-          includeMeta: false,
-          terminalState: 'done',
-        }));
-      }
-      logger.info({ scopeKey, messageId }, 'dropped recalled follow-up');
-      return true;
-    }
-    return false;
-  }
+  handleMessageRecalled(messageId: string): Promise<boolean> { return followUpQueue.handleMessageRecalled(this, messageId); }
 
-  /**
-   * 排队提示卡上的「停下当前, 先处理这条」: 停掉正在跑的这轮但保留队列, 这轮收尾时
-   * (cleanupSession) 排队的消息照常合并成下一轮.
-   */
-  private async handleFollowUpInterrupt(event: CardActionEvent): Promise<Record<string, unknown>> {
-    const session = this.activeSessionsByMessageId.get(event.messageId);
-    const queued = session ? this.followUps.get(session.scopeKey)?.find((item) => item.noticeMessageId === event.messageId) : undefined;
-    if (!session || !queued) return { toast: { type: 'info', content: '上一条已经结束, 这条会接着处理' } };
-    if (queued.event.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发这条消息的人能打断' } };
-    if (this.heldForRestart) return { toast: { type: 'info', content: 'bot 马上要重启, 这条重启后处理' } };
-    if (session.state.stopState !== 'running' || session.state.terminalState !== 'running') {
-      return { toast: { type: 'info', content: '上一条正在收尾, 这条会接着处理' } };
-    }
-    session.state = { ...session.state, stopState: 'stopping', notices: [...(session.state.notices ?? []), '已停下, 先处理后面排队的消息'] };
-    await session.pipeline.force(renderCard(session.state));
-    void this.stopSession(session, 'user', { keepFollowUps: true }).catch((error: unknown) => {
-      logger.error({ scopeKey: session.scopeKey, error }, 'interrupt for a queued message failed');
-    });
-    return { toast: { type: 'success', content: '已停下当前, 马上处理排队的消息' } };
-  }
+  private handleFollowUpInterrupt(event: CardActionEvent): Promise<Record<string, unknown>> { return followUpQueue.handleFollowUpInterrupt(this, event); }
 
-  /** 停止 = 这个 scope 不再处理: 排队消息一起丢弃, 不在停止后自动起新 run. */
-  private dropFollowUps(scopeKey: string): void {
-    const queue = this.followUps.get(scopeKey);
-    if (!queue) return;
-    this.followUps.delete(scopeKey);
-    this.forgetFollowUps(queue);
-    for (const item of queue) {
-      void this.ackReactions.clear(item.event.messageId);
-      if (!item.noticeMessageId) continue;
-      void this.feishu.updateCard(item.noticeMessageId, renderCard({
-        ...createInitialState('system', 'Weaverbird', 'bot'),
-        text: '⏹ 已随上一条一起停止, 需要的话重新发送',
-        includeMeta: false,
-        terminalState: 'done',
-      })).catch((error: unknown) => logger.warn({ noticeId: item.noticeMessageId, error }, 'follow-up notice update failed'));
-    }
-  }
+  private dropFollowUps(scopeKey: string): void { return followUpQueue.dropFollowUps(this, scopeKey); }
 
-  /** Writes a queued message to the store (again, once its notice card is known). */
-  private saveFollowUp(scopeKey: string, item: FollowUp): void {
-    try {
-      if (item.rowId === undefined) {
-        const rowId = this.store.addFollowUp(this.botId, scopeKey, item.event.messageId, followUpPayload(item));
-        if (rowId !== null) item.rowId = rowId;
-      } else {
-        this.store.updateFollowUp(item.rowId, followUpPayload(item));
-      }
-    } catch (error) {
-      // The queue still works in memory; only a restart before its turn would lose the message.
-      logger.error({ scopeKey, messageId: item.event.messageId, error }, 'saving queued message failed');
-    }
-  }
+  saveFollowUp(scopeKey: string, item: FollowUp): void { return followUpQueue.saveFollowUp(this, scopeKey, item); }
 
-  private forgetFollowUps(items: FollowUp[]): void {
-    try {
-      this.store.deleteFollowUps(items.flatMap((item) => (item.rowId === undefined ? [] : [item.rowId])));
-    } catch (error) {
-      logger.error({ error }, 'removing queued messages from the store failed');
-    }
-  }
+  forgetFollowUps(items: FollowUp[]): void { return followUpQueue.forgetFollowUps(this, items); }
 
-  /**
-   * After a restart: puts the messages queued before it back in their queues. A scope whose run
-   * came back keeps waiting for it; the others start now. Messages older than a day, or for an
-   * agent that is no longer there, are dropped and their queue notice says so.
-   */
-  async restoreFollowUps(now = Date.now()): Promise<void> {
-    const dropped: Array<{ rowId: number; noticeMessageId?: string; messageId?: string }> = [];
-    for (const row of this.store.listFollowUps(this.botId)) {
-      const saved = parseFollowUpPayload(row.payload);
-      const agent = saved ? this.registry.lookup(saved.agentId) : null;
-      if (!saved || !agent || now - row.createdAt > FOLLOW_UP_MAX_AGE_MS) {
-        dropped.push({ rowId: row.id, noticeMessageId: saved?.noticeMessageId, messageId: saved?.event.messageId });
-        continue;
-      }
-      const queue = this.followUps.get(row.scopeKey) ?? [];
-      queue.push({ event: saved.event, agent, cwd: saved.cwd, isAgentOverride: saved.isAgentOverride, noticeMessageId: saved.noticeMessageId, rowId: row.id });
-      this.followUps.set(row.scopeKey, queue);
-      // A redelivered event of this message must not queue it twice.
-      this.isDuplicate(this.messageDedupKey(saved.event));
-      this.ackReactions.add(saved.event.messageId);
-    }
-    this.store.deleteFollowUps(dropped.map((item) => item.rowId));
-    for (const item of dropped) {
-      logger.info({ messageId: item.messageId }, 'dropped a queued message on restart: too old or its agent is gone');
-      if (!item.noticeMessageId) continue;
-      await this.feishu.updateCard(item.noticeMessageId, renderCard({
-        ...createInitialState('system', 'Weaverbird', 'bot'),
-        text: '⌛ bot 重启前排队的这条没处理到, 已超过一天或 agent 不在了, 需要的话重新发送',
-        includeMeta: false,
-        terminalState: 'done',
-      })).catch((error: unknown) => logger.warn({ noticeId: item.noticeMessageId, error }, 'follow-up notice update failed'));
-    }
-    const restored = [...this.followUps.keys()];
-    if (restored.length > 0) logger.info({ scopes: restored.length }, 'restored queued messages after restart');
-    for (const scopeKey of restored) {
-      const active = this.activeSessions.get(scopeKey);
-      if (active) {
-        this.attachQueue(active);
-        void active.pipeline.flush(renderCard(active.state));
-        continue;
-      }
-      // Not awaited: a run may take as long as it takes, and the scopes are independent.
-      void this.drainFollowUps(scopeKey).catch((error: unknown) => logger.error({ scopeKey, error }, 'follow-up drain failed'));
-    }
-  }
+  restoreFollowUps(now = Date.now()): Promise<void> { return followUpQueue.restoreFollowUps(this, now); }
 
-  /** 本轮结束后把排队的消息合并成下一轮. 关停 drain 中则留着 (库里有), 重启后再跑. */
-  private async drainFollowUps(scopeKey: string): Promise<void> {
-    const queue = this.followUps.get(scopeKey);
-    if (!queue || queue.length === 0) return;
-    if (this.activeSessions.has(scopeKey)) return;
-    if (this.draining) {
-      for (const item of queue) void this.ackReactions.clear(item.event.messageId);
-      return;
-    }
-    if (this.heldForRestart) {
-      this.noteHeldForRestart(queue);
-      return;
-    }
-    const last = queue[queue.length - 1]!;
-    if (!queue.some((item) => item.ignoreCwdLock)) {
-      const lock = this.runLock(last.event.userOpenId, last.event.threadId, last.agent.id, last.cwd);
-      if (this.cwdHolder(scopeKey, lock)) {
-        this.noteWaitingForCwd(queue, lock.lockKey);
-        return;
-      }
-    }
-    this.followUps.delete(scopeKey);
-    this.forgetFollowUps(queue);
-    const notices = queue.map((item) => item.noticeMessageId).filter((id): id is string => Boolean(id));
-    for (const noticeId of notices) {
-      void this.feishu.updateCard(noticeId, renderCard({
-        ...createInitialState('system', 'Weaverbird', 'bot'),
-        text: queue.length > 1 ? `▶️ 已合并 ${queue.length} 条排队消息开始处理` : '▶️ 已开始处理这条',
-        includeMeta: false,
-        terminalState: 'done',
-      })).catch((error: unknown) => logger.warn({ noticeId, error }, 'follow-up notice update failed'));
-    }
-    // 运行卡回复在最后一条上. 它已被撤回 (没订阅撤回事件, 或事件晚到) 时回复会报 230011:
-    // 去掉这条, 用剩下的重来.
-    let items = queue;
-    while (items.length > 0) {
-      const last = items[items.length - 1]!;
-      try {
-        await this.startAgentRun(mergeMessageEvents(items.map((item) => item.event)), last.agent, last.cwd, scopeKey, last.isAgentOverride);
-        return;
-      } catch (error) {
-        if (feishuErrorCode(error) !== MESSAGE_WITHDRAWN) throw error;
-        logger.info({ scopeKey, messageId: last.event.messageId }, 'queued message was withdrawn before its turn, skipping');
-        void this.ackReactions.clear(last.event.messageId);
-        if (last.noticeMessageId) {
-          void this.feishu.updateCard(last.noticeMessageId, renderCard({
-            ...createInitialState('system', 'Weaverbird', 'bot'),
-            text: '↩️ 消息已撤回, 不再处理',
-            includeMeta: false,
-            terminalState: 'done',
-          })).catch((noticeError: unknown) => logger.warn({ noticeId: last.noticeMessageId, error: noticeError }, 'follow-up notice update failed'));
-        }
-        items = items.slice(0, -1);
-      }
-    }
-  }
+  drainFollowUps(scopeKey: string): Promise<void> { return followUpQueue.drainFollowUps(this, scopeKey); }
 
   private async handleMessageViaWbRunner(
     event: MessageEvent,
@@ -2117,7 +1856,7 @@ export class EventHandler {
    * Consent for this thread: the /mode override, capped by WB_CLAUDE_CONSENT_LEVEL. Applies to
    * Claude Code, ACP agents and codex behind app-server; `codex exec` ignores it.
    */
-  private consentLevelFor(userOpenId: string, threadId: string, agentId: string): string | undefined {
+  consentLevelFor(userOpenId: string, threadId: string, agentId: string): string | undefined {
     // A guest's runs only read, whatever the agent: claude and ACP agents in plan mode, codex in its read-only sandbox.
     if (!this.owners.isOwner(userOpenId)) return 'plan-only';
     const appliesToAgent = agentId === 'claude-code'
@@ -3222,70 +2961,15 @@ export class EventHandler {
     return new Set([...this.activeSessions.keys(), ...this.startingScopes.keys(), ...this.headlessScopes]).size;
   }
 
-  /** Where a run of this thread would write. Plan mode does not write, so it neither waits nor blocks. */
-  private runLock(userOpenId: string, threadId: string, agentId: string, cwd: string): RunLock {
-    const writes = this.cwdLock && this.consentLevelFor(userOpenId, threadId, agentId) !== 'plan-only';
-    return { lockKey: writes ? cwdLockKey(cwd) : cwd, writes };
-  }
+  runLock(userOpenId: string, threadId: string, agentId: string, cwd: string): RunLock { return followUpQueue.runLock(this, userOpenId, threadId, agentId, cwd); }
 
-  /**
-   * Another conversation's run that may write where this one would, if any. Runs of different
-   * agents in one conversation do not wait for each other: the user started both and sees both.
-   */
-  private cwdHolder(scopeKey: string, lock: RunLock): string | null {
-    if (!lock.writes) return null;
-    const conversation = scopeKey.slice(0, scopeKey.lastIndexOf(':'));
-    for (const [key, held] of this.runLocks) {
-      if (key.slice(0, key.lastIndexOf(':')) !== conversation && held.writes && held.lockKey === lock.lockKey) return key;
-    }
-    return null;
-  }
+  cwdHolder(scopeKey: string, lock: RunLock): string | null { return followUpQueue.cwdHolder(this, scopeKey, lock); }
 
-  private noteWaitingForCwd(queue: FollowUp[], lockKey: string): void {
-    for (const item of queue) {
-      if (item.cwdNotice || !item.noticeMessageId) continue;
-      item.cwdNotice = true;
-      void this.feishu.updateCard(item.noticeMessageId, renderCard({
-        ...createInitialState('system', 'Weaverbird', 'bot'),
-        text: cwdWaitNotice(lockKey),
-        includeMeta: false,
-        cwdWaitNotice: true,
-        stopState: 'running',
-        terminalState: 'running',
-      })).catch((error: unknown) => logger.warn({ noticeId: item.noticeMessageId, error }, 'follow-up notice update failed'));
-    }
-  }
+  noteWaitingForCwd(queue: FollowUp[], lockKey: string): void { return followUpQueue.noteWaitingForCwd(this, queue, lockKey); }
 
-  /** 「不等了, 直接跑」 on a message waiting for another conversation's run in the same repo. */
-  private async handleCwdWaitSkip(event: CardActionEvent): Promise<Record<string, unknown>> {
-    for (const [scopeKey, queue] of this.followUps) {
-      const item = queue.find((queued) => queued.noticeMessageId === event.messageId);
-      if (!item) continue;
-      if (item.event.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发这条消息的人能点' } };
-      if (this.heldForRestart) return { toast: { type: 'info', content: 'bot 马上要重启, 这条重启后处理' } };
-      if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey)) {
-        return { toast: { type: 'info', content: '这条排在本对话上一条后面, 它结束就开始' } };
-      }
-      for (const queued of queue) queued.ignoreCwdLock = true;
-      void this.drainFollowUps(scopeKey).catch((error: unknown) => logger.error({ scopeKey, error }, 'follow-up drain failed'));
-      return { toast: { type: 'success', content: '不等了, 马上开始' } };
-    }
-    return { toast: { type: 'info', content: '这条已经开始, 或者不在队列里了' } };
-  }
+  private handleCwdWaitSkip(event: CardActionEvent): Promise<Record<string, unknown>> { return followUpQueue.handleCwdWaitSkip(this, event); }
 
-  private noteHeldForRestart(queue: FollowUp[]): void {
-    for (const item of queue) {
-      if (item.heldNotice || !item.noticeMessageId) continue;
-      item.heldNotice = true;
-      void this.feishu.updateCard(item.noticeMessageId, renderCard({
-        ...createInitialState('system', 'Weaverbird', 'bot'),
-        text: RESTART_HOLD_NOTICE,
-        includeMeta: false,
-        stopState: 'running',
-        terminalState: 'running',
-      })).catch((error: unknown) => logger.warn({ noticeId: item.noticeMessageId, error }, 'follow-up notice update failed'));
-    }
-  }
+  noteHeldForRestart(queue: FollowUp[]): void { return followUpQueue.noteHeldForRestart(this, queue); }
 
   async stopAllSessions(deadlineMs?: number, reason: StopReason = 'user'): Promise<void> {
     const sessions = Array.from(this.activeSessions.values());
@@ -3497,7 +3181,7 @@ export class EventHandler {
     }
   }
 
-  private isDuplicate(key: string): boolean {
+  isDuplicate(key: string): boolean {
     if (!key) return false;
     if (this.seen.has(key)) return true;
     this.seen.set(key, Date.now());
@@ -3508,7 +3192,7 @@ export class EventHandler {
     return false;
   }
 
-  private messageDedupKey(event: MessageEvent): string {
+  messageDedupKey(event: MessageEvent): string {
     return event.eventId || `${event.threadId}:${event.messageId}`;
   }
 
