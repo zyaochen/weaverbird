@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { AgentAdapter, AgentEvent, AgentRegistry, ConsentLevel } from '../../../../packages/core/src/index.js';
 import { ACP_PASSTHROUGH_KEYS, AcpAgent, CODEX_PASSTHROUGH_KEYS } from '../../../../packages/core/src/index.js';
@@ -8,9 +8,6 @@ import { CODEX_EFFORT_LEVELS } from '../../../../packages/core/src/agent/codex-a
 import { codexUsesAppServer } from '../config/codex-transport.js';
 import {
   resolveDataDir,
-  runDir as resolveRunDir,
-  runEventsPath,
-  runSpecPath,
   runStopSignalPath,
 } from '../../../../packages/core/src/paths.js';
 import type { CaptainService, CaptainConcurrencyContainer } from '../../../../packages/core/src/captain/index.js';
@@ -22,7 +19,7 @@ import { BindingStore, scheduledTaskThreadId, type InflightCard, type ScheduledT
 import { runCommand } from '../commands/router.js';
 import { resolveConsentLevel } from '../commands/mode.js';
 import { EFFORT_LEVELS } from '../commands/model.js';
-import { archiveCurrentSession, validateName } from '../commands/sessions.js';
+import { archiveCurrentSession } from '../commands/sessions.js';
 import { allocateSessionShortId, createInitialState, reduceStreamState, type StreamState } from './stream-state.js';
 import { CWD_WAIT_SKIP_ACTION, FOLLOW_UP_INTERRUPT_ACTION, RUN_FOLLOW_UP_ACTIONS, SEND_ARTIFACT_ACTION, answerChunks, renderCard, renderContinuationCard } from './card-renderer.js';
 import { ARTIFACT_MAX_BYTES, artifactLabel, findArtifacts } from './artifacts.js';
@@ -30,13 +27,12 @@ import { CardPipeline } from './card-pipeline.js';
 import { validateCwd } from '../security/cwd-guard.js';
 import { replayEventsFromNdjson } from '../../../../packages/core/src/runner/event-replay.js';
 import { EventsFileReader } from './events-file-reader.js';
-import { readEventsSync, extractLatestContinuationToken, runnerEventMapper } from './events-file-reader.js';
+import { runnerEventMapper } from './events-file-reader.js';
 import { spawnWbRunner, generateRunId, buildRunSpec } from './wb-runner-spawner.js';
 import { acpPassthroughKeys, buildFilteredEnv, type FilteredEnv } from '../security/env-whitelist.js';
 import { buildApprovalHookEnv } from '../approval-gate/hook-env.js';
 import { sendAdminAlert, type AlertSink } from './admin-alert.js';
 import { shouldPushOnDone, parsePushThresholdMs, formatCompletionMessage } from './completion-push.js';
-import { judgeRunState as judgeRunStatePure } from './run-state.js';
 import {
   handleReverseAtImCommand,
   type ReverseAtAdminRoleResolver,
@@ -69,15 +65,14 @@ import { botResidentProbe } from '../resident/self-check-run.js';
 import { loadTerminalSecret, TerminalServer, terminalSecretPath, terminalSettings } from '../terminal/server.js';
 import type { ResidentRecord } from '../../../../packages/core/src/resident/registry.js';
 import type { SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
-import { claudeHooksInstalled } from '../cli/hooks.js';
-import { RESIDENT_KEY_ACTION, keypadKey, renderKeypadCard } from '../commands/keys.js';
+import { RESIDENT_KEY_ACTION } from '../commands/keys.js';
 import { nearBotCommand } from '../commands/near-miss.js';
-import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, adoptListing, adoptLiveSession, adoptLocalSession, renderAdoptCard, sessionTitle, type LiveSession } from '../commands/adopt.js';
+import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, type LiveSession } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromText } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
 import { MediaCache } from './media-cache.js';
 import { cwdLockEnabled } from './cwd-lock.js';
-import { GUEST_REFUSAL, guestPrompt, ownersFromEnv } from '../security/sender-allowlist.js';
+import { guestPrompt, ownersFromEnv } from '../security/sender-allowlist.js';
 import { buildAgentInput } from './inbound-context.js';
 import { asrConfigFromEnv, transcribeAudio } from './asr.js';
 import { parseTopicQuote, renderTopicQuote, type HistoryMessage, type TopicQuoteRequest } from './topic-history.js';
@@ -94,8 +89,8 @@ import { noticeRecipients, pendingUpdateNotice } from '../upgrade/update-notice.
 import { runningVersion } from '../upgrade/version.js';
 import { requestIdleRestart } from '../service-restart.js';
 import { buildAgentArgs, claudeLaunchArgs, configuredClaudeModel, extractModelFromArgs, injectCodexExecArgs, stripModelArgs, withoutLooseningFlags } from './agent-args.js';
-import { CARRY_SUMMARY_PROMPT, agentSendNote, carrySeedPrompt, sideQuestionPrompt, stripLarkMentionPlaceholders } from './agent-prompts.js';
-import { logger, rememberBounded, runEndReason, summarizeState } from './handler-shared.js';
+import { agentSendNote, sideQuestionPrompt, stripLarkMentionPlaceholders } from './agent-prompts.js';
+import { logger, rememberBounded, resolveDefaultAgent, runEndReason, summarizeState } from './handler-shared.js';
 import type {
   ActiveSession,
   ActiveSessionSnapshot,
@@ -114,26 +109,15 @@ import type {
 import { renderRestartedCard } from './restart-cards.js';
 import * as sweeps from './request-sweeps.js';
 import * as staleRuns from './stale-runs.js';
+import * as sessionTurns from './session-turns.js';
+import * as residentCommands from './resident-commands.js';
+import * as restartRecovery from './restart-recovery.js';
 import * as followUpQueue from './follow-up-queue.js';
-import { STALE_SELF_HEAL_MAX_ATTEMPTS } from './stale-runs.js';
 
 export { buildAgentArgs, claudeLaunchArgs, extractModelFromArgs, stripModelArgs, withoutLooseningFlags } from './agent-args.js';
 export { CARRY_SUMMARY_PROMPT, agentSendNote, carrySeedPrompt, sideQuestionPrompt, stripLarkMentionPlaceholders } from './agent-prompts.js';
 export { runEndReason } from './handler-shared.js';
 export type { ActiveSessionSnapshot, CardActionEvent, ControlPlaneConfig, FeishuClient, MessageEvent, WbRunnerConfig, WsClientStatusSnapshot } from './handler-types.js';
-
-const PREFERRED_AGENT_ORDER = ['claude-code', 'codex'] as const;
-
-async function resolveDefaultAgent(registry: AgentRegistry): Promise<AgentAdapter | null> {
-  for (const id of PREFERRED_AGENT_ORDER) {
-    const agent = registry.lookup(id);
-    if (agent && await agent.isAvailable()) return agent;
-  }
-  for (const agent of registry.list()) {
-    if (await agent.isAvailable()) return agent;
-  }
-  return null;
-}
 
 /** Voice transcription for buildAgentInput, when `WB_ASR_BASE_URL` is set. */
 function transcriber(): { transcribe?: (path: string) => Promise<string> } {
@@ -141,12 +125,8 @@ function transcriber(): { transcribe?: (path: string) => Promise<string> } {
   return config ? { transcribe: (path) => transcribeAudio(path, config) } : {};
 }
 
-/** How long claude is given to redraw after a key from a /keys card before its screen is read. */
-const KEYPAD_REDRAW_MS = 400;
 /** 无卡片运行 (云文档评论) 没有停止按钮, 超过这个时长自动停. */
 const HEADLESS_RUN_TIMEOUT_MS = 15 * 60 * 1000;
-
-const ADOPT_BUSY = '这个对话还有任务在跑, 等它结束或 /stop 之后再接';
 
 const DEFAULT_QUIET_NOTICE_MS = 5 * 60 * 1000;
 
@@ -159,7 +139,8 @@ export function parseQuietNoticeMs(raw: string | undefined): number {
 /**
  * Takes Feishu messages and card actions and runs agents for them. Parts of it live in modules
  * of their own, as functions over the handler (request-sweeps.ts, stale-runs.ts,
- * follow-up-queue.ts); the members those use are not `private` for that reason only.
+ * follow-up-queue.ts, restart-recovery.ts, resident-commands.ts, session-turns.ts); the members
+ * those use are not `private` for that reason only.
  */
 export class EventHandler {
   private readonly seen = new Map<string, number>();
@@ -194,9 +175,9 @@ export class EventHandler {
   private readonly runCards = new Map<string, RunCardOrigin>();
   private readonly runArtifacts = new Map<string, string[]>();
   /** /adopt 列表卡 → 发起人与对话, 按钮回调里定位 scope. */
-  private readonly adoptCards = new Map<string, { userOpenId: string; threadId: string; cwd: string }>();
+  readonly adoptCards = new Map<string, { userOpenId: string; threadId: string; cwd: string }>();
   /** /keys cards by message id: whose conversation they press keys in. */
-  private readonly keypadCards = new Map<string, { userOpenId: string; threadId: string }>();
+  readonly keypadCards = new Map<string, { userOpenId: string; threadId: string }>();
   private readonly headlessScopes = new Set<string>();
   private staleRunSweepTimer: ReturnType<typeof setInterval> | null = null;
   /** Claudes kept running in tmux (WB_CLAUDE_BACKEND, default); absent when claude runs as `claude -p`. */
@@ -217,15 +198,15 @@ export class EventHandler {
   /** `wb-bot send` messages delivered per run, against SEND_MAX_PER_RUN. */
   readonly agentSendCounts = new Map<string, number>();
   /** Source messages of the /btw runs going: read-only, on a fork, and not kept as the session. */
-  private readonly sideQuestions = new Set<string>();
+  readonly sideQuestions = new Set<string>();
   /** /idlecompact timers by `user:thread`. */
-  private readonly idleCompactTimers = new Map<string, NodeJS.Timeout>();
+  readonly idleCompactTimers = new Map<string, NodeJS.Timeout>();
   /** `wb-bot cron` requests handled per run, against CRON_REQUESTS_PER_RUN. */
   readonly agentCronCounts = new Map<string, number>();
   readonly cwdLock = cwdLockEnabled();
   readonly owners = ownersFromEnv();
   /** Scopes whose running turn is a /new --carry summary: the message that asked for it, and the name for the new session. */
-  private readonly carryRequests = new Map<string, { messageId: string; name?: string }>();
+  readonly carryRequests = new Map<string, { messageId: string; name?: string }>();
 
   constructor(
     readonly registry: AgentRegistry,
@@ -514,7 +495,7 @@ export class EventHandler {
   }
 
   /** CardKit 元素流式更新便宜且有打字机缓冲, 刷得勤一些; 消息 patch 维持 800ms 以免频控. */
-  private cardIntervalMs(replyMessageId: string): number {
+  cardIntervalMs(replyMessageId: string): number {
     return this.feishu.isStreamingCard?.(replyMessageId) ? 300 : 800;
   }
 
@@ -531,7 +512,7 @@ export class EventHandler {
     return resolveDataDir({ dataDir: this.runnerConfig?.dataDir ?? this.controlPlane?.dataDir });
   }
 
-  private sessionIdFor(userOpenId: string, threadId: string): string {
+  sessionIdFor(userOpenId: string, threadId: string): string {
     return `${this.botId}:${userOpenId}:${threadId}`;
   }
 
@@ -2257,7 +2238,7 @@ export class EventHandler {
     return 'cancelled';
   };
 
-  private async handleCompletionPush(
+  async handleCompletionPush(
     session: ActiveSession,
     agent: { displayName: string },
     userOpenId: string,
@@ -2328,325 +2309,50 @@ export class EventHandler {
    * claude could not resume the thread's session (its file is gone): drop the continuation so that
    * Retry starts a new session instead of failing the same way again.
    */
-  private forgetMissingSession(output: AgentEvent, userOpenId: string, threadId: string, agentId: string): void {
+  forgetMissingSession(output: AgentEvent, userOpenId: string, threadId: string, agentId: string): void {
     if (output.type !== 'error' || agentId !== 'claude-code' || !isMissingClaudeSession(output.message)) return;
     this.store.clearContinuation(this.botId, userOpenId, threadId, agentId);
     logger.warn({ userOpenId, threadId }, 'claude could not find the session to resume; continuation cleared');
   }
 
-  /**
-   * /new --carry [名字]: like /new, but the new session starts with a summary of the old one. The
-   * old session writes the summary in one more turn (its run card shows it); when that turn ends,
-   * continueCarry archives the old session and hands the summary to a new one.
-   */
-  private async handleCarry(event: MessageEvent, name: string | undefined): Promise<void> {
-    if (name) {
-      const invalid = validateName(name);
-      if (invalid) {
-        await this.replySystemCard(event.messageId, invalid);
-        return;
-      }
-    }
-    if (this.draining || this.heldForRestart) {
-      await this.replySystemCard(event.messageId, 'bot 马上要重启, 重启后再发 /new --carry');
-      return;
-    }
-    const binding = this.store.getThreadBinding(this.botId, event.userOpenId, event.threadId);
-    const agent = (binding?.agentId ? this.registry.lookup(binding.agentId) : null) ?? await resolveDefaultAgent(this.registry);
-    if (!agent) {
-      await this.replySystemCard(event.messageId, '没有可用的 agent');
-      return;
-    }
-    const scopeKey = this.scopeKey(event.userOpenId, event.threadId, agent.id);
-    if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey) || this.followUps.has(scopeKey)) {
-      await this.replySystemCard(event.messageId, '这个对话还有任务在跑或在排队, 等它们结束再用 /new --carry');
-      return;
-    }
-    if (!this.store.getContinuation(this.botId, event.userOpenId, event.threadId, agent.id)) {
-      await this.replySystemCard(event.messageId, '当前会话还没有上下文, 不用带摘要, 直接 /new 就行');
-      return;
-    }
-    if (name && this.store.listSavedSessions(this.botId, event.userOpenId, event.threadId).some((saved) => saved.name === name)) {
-      await this.replySystemCard(event.messageId, `已经有叫「${name}」的会话, 换个名字`);
-      return;
-    }
-    this.carryRequests.set(scopeKey, { messageId: event.messageId, ...(name ? { name } : {}) });
-    try {
-      await this.startAgentRun({ ...event, text: CARRY_SUMMARY_PROMPT }, agent, this.threadCwd(event.userOpenId, event.threadId), scopeKey, false);
-    } catch (error) {
-      this.carryRequests.delete(scopeKey);
-      throw error;
-    }
-  }
+  private handleCarry(event: MessageEvent, name: string | undefined): Promise<void> { return sessionTurns.handleCarry(this, event, name); }
 
-  /** After the summary turn of /new --carry: archive the old session and seed a new one with the summary. */
-  private continueCarry(session: ActiveSession, userOpenId: string, threadId: string): void {
-    const carry = this.carryRequests.get(session.scopeKey);
-    // The turn before the summary can end its card after /new --carry came in; only the summary turn counts.
-    if (!carry || carry.messageId !== session.sourceMessageId) return;
-    this.carryRequests.delete(session.scopeKey);
-    const { state } = session;
-    const summary = state.text.trim();
-    const agent = this.registry.lookup(session.agentId);
-    const finished = state.terminalState === 'done' && state.stopState === 'running' && summary.length > 0;
-    if (!finished || !agent || this.draining || this.heldForRestart) {
-      const why = this.draining || this.heldForRestart ? 'bot 要重启' : '摘要没有写完';
-      void this.feishu.replyText(session.replyMessageId, `${why}, 没有开新会话, 还在原来的会话里`)
-        .catch((error: unknown) => logger.warn({ scopeKey: session.scopeKey, error }, 'carry notice failed'));
-      return;
-    }
-    const archived = archiveCurrentSession({ store: this.store, botId: this.botId, userOpenId, threadId }, session.agentId);
-    if (carry.name) this.store.setSessionName(this.botId, userOpenId, threadId, carry.name);
-    const opened = carry.name ? `已开新会话「${carry.name}」` : '已开新会话';
-    const notice = archived ? `${opened}, 带着上面的摘要; 旧会话存为「${archived}」, /switch ${archived} 可以切回去` : `${opened}, 带着上面的摘要`;
-    const seed: MessageEvent = {
-      eventId: `carry:${session.replyMessageId}`,
-      userOpenId,
-      threadId,
-      messageId: session.replyMessageId,
-      text: carrySeedPrompt(summary),
-      notices: [notice],
-    };
-    this.startAgentRun(seed, agent, this.threadCwd(userOpenId, threadId), session.scopeKey, false).catch((error: unknown) => {
-      logger.error({ scopeKey: session.scopeKey, error }, 'starting the carried-over session failed');
-    });
-  }
+  private continueCarry(session: ActiveSession, userOpenId: string, threadId: string): void { return sessionTurns.continueCarry(this, session, userOpenId, threadId); }
 
   /** The cwd the next run of the thread would use. */
-  private threadCwd(userOpenId: string, threadId: string): string {
+  threadCwd(userOpenId: string, threadId: string): string {
     return this.store.getThreadBinding(this.botId, userOpenId, threadId)?.cwd ?? this.defaultCwd ?? process.cwd();
   }
 
-  /**
-   * /btw <问题>: answered next to whatever the conversation is running, on a read-only fork of its
-   * claude session; the answer is not kept, so the conversation goes on as if it was not asked.
-   */
-  private async handleSideQuestion(event: MessageEvent, question: string): Promise<void> {
-    if (!question) {
-      await this.replySystemCard(event.messageId, 'Usage: /btw <问题>');
-      return;
-    }
-    const agentId = this.store.getThreadBinding(this.botId, event.userOpenId, event.threadId)?.agentId ?? 'claude-code';
-    const agent = this.registry.lookup('claude-code');
-    if (agentId !== 'claude-code' || !agent) {
-      await this.replySystemCard(event.messageId, '/btw 只对 claude-code 生效');
-      return;
-    }
-    // Forking needs claude's command line, which only runs through wb-runner build.
-    if (!this.runnerConfig) {
-      await this.replySystemCard(event.messageId, '/btw 需要 wb-runner, 这个 bot 的运行方式不支持');
-      return;
-    }
-    if (this.draining || this.heldForRestart) {
-      await this.replySystemCard(event.messageId, 'bot 马上要重启, 重启后再问');
-      return;
-    }
-    const scopeKey = `${this.scopeKey(event.userOpenId, event.threadId, agent.id)}:btw`;
-    if (this.activeSessions.has(scopeKey) || this.startingScopes.has(scopeKey)) {
-      await this.replySystemCard(event.messageId, '上一个 /btw 还没答完, 等它结束再问');
-      return;
-    }
-    this.sideQuestions.add(event.messageId);
-    try {
-      await this.startAgentRun(event, agent, this.threadCwd(event.userOpenId, event.threadId), scopeKey, true);
-    } catch (error) {
-      if (!this.activeSessions.has(scopeKey)) this.sideQuestions.delete(event.messageId);
-      throw error;
-    }
+  private handleSideQuestion(event: MessageEvent, question: string): Promise<void> { return sessionTurns.handleSideQuestion(this, event, question); }
+
+  private scheduleIdleCompact(userOpenId: string, threadId: string): void { return sessionTurns.scheduleIdleCompact(this, userOpenId, threadId); }
+
+  cancelIdleCompact(userOpenId: string, threadId: string): void { return sessionTurns.cancelIdleCompact(this, userOpenId, threadId); }
+
+  idleCompact(userOpenId: string, threadId: string): Promise<void> { return sessionTurns.idleCompact(this, userOpenId, threadId); }
+
+  private handleAdopt(event: MessageEvent, key: string | undefined): Promise<void> { return residentCommands.handleAdopt(this, event, key); }
+
+  liveSessions(): Promise<LiveSession[]> { return residentCommands.liveSessions(this); }
+
+  handleAdoptPaneAction(event: CardActionEvent, origin: { userOpenId: string; threadId: string; cwd: string }): Promise<Record<string, unknown>> {
+    return residentCommands.handleAdoptPaneAction(this, event, origin);
   }
 
-  /** /idlecompact: after a claude run of the thread ends, compact its session once it has been idle long enough. */
-  private scheduleIdleCompact(userOpenId: string, threadId: string): void {
-    const minutes = this.store.getThreadBinding(this.botId, userOpenId, threadId)?.idleCompactMinutes;
-    this.cancelIdleCompact(userOpenId, threadId);
-    if (!minutes) return;
-    const timer = setTimeout(() => {
-      this.idleCompactTimers.delete(`${userOpenId}:${threadId}`);
-      this.idleCompact(userOpenId, threadId).catch((error: unknown) => logger.warn({ userOpenId, threadId, error }, 'idle compact failed'));
-    }, minutes * 60_000);
-    timer.unref?.();
-    this.idleCompactTimers.set(`${userOpenId}:${threadId}`, timer);
-  }
+  private handleDetach(event: MessageEvent): Promise<void> { return residentCommands.handleDetach(this, event); }
 
-  private cancelIdleCompact(userOpenId: string, threadId: string): void {
-    const key = `${userOpenId}:${threadId}`;
-    const timer = this.idleCompactTimers.get(key);
-    if (!timer) return;
-    clearTimeout(timer);
-    this.idleCompactTimers.delete(key);
-  }
+  private handleKeys(event: MessageEvent): Promise<void> { return residentCommands.handleKeys(this, event); }
 
-  private async idleCompact(userOpenId: string, threadId: string): Promise<void> {
-    if (this.draining || this.heldForRestart) return;
-    const binding = this.store.getThreadBinding(this.botId, userOpenId, threadId);
-    // A pending /fork or /rewind cuts the session as it is; compacting it first would move the cut.
-    if (!binding?.idleCompactMinutes || binding.agentId !== 'claude-code' || binding.forkAt) return;
-    if (this.activeSessionsForThread(userOpenId, threadId).length > 0) return;
-    if ([...this.followUps.keys()].some((key) => key.startsWith(`${userOpenId}:${threadId}:`))) return;
-    if (!this.store.getContinuation(this.botId, userOpenId, threadId, 'claude-code')) return;
-    // A claude kept running has the session open: compact it there, not in a second claude.
-    const residentKey = this.residentClaudes?.keyFor(userOpenId, threadId, this.botId);
-    if (residentKey && this.residentClaudes?.record(residentKey)) {
-      const typed = await this.residentClaudes.typeWhenIdle(residentKey, '/compact');
-      logger.info({ userOpenId, threadId, typed }, typed ? 'compacting an idle resident claude' : 'resident claude busy; idle compact skipped');
-      return;
-    }
-    const result = await this.runHeadless({ userOpenId, threadId, prompt: '/compact' });
-    if (result.error) logger.warn({ userOpenId, threadId, error: result.error }, 'idle compact did not finish');
-    else logger.info({ userOpenId, threadId }, 'compacted an idle claude session');
-  }
+  private handleKeyAction(event: CardActionEvent): Promise<Record<string, unknown>> { return residentCommands.handleKeyAction(this, event); }
 
-  private async handleAdopt(event: MessageEvent, key: string | undefined): Promise<void> {
-    // The sessions listed are the owner's own, on this computer.
-    if (!this.owners.isOwner(event.userOpenId)) {
-      await this.replySystemCard(event.messageId, GUEST_REFUSAL);
-      return;
-    }
-    if (!this.registry.lookup('claude-code')) {
-      await this.replySystemCard(event.messageId, '/adopt 只接 Claude Code 的会话, 这个机器人没有启用 claude-code');
-      return;
-    }
-    const cwd = this.threadCwd(event.userOpenId, event.threadId);
-    const subcommand = key?.toLowerCase();
-    if (key && subcommand !== 'list' && subcommand !== 'ls' && subcommand !== 'all') {
-      const busy = this.activeSessionsForThread(event.userOpenId, event.threadId).length > 0;
-      await this.replySystemCard(event.messageId, busy ? ADOPT_BUSY : adoptLocalSession(this.adoptScope(event.userOpenId, event.threadId), cwd, key));
-      return;
-    }
-    const currentId = this.store.getContinuation(this.botId, event.userOpenId, event.threadId, 'claude-code');
-    const wantAll = subcommand === 'all';
-    const live = await this.liveSessions();
-    const cardId = await this.feishu.replyCard(event.messageId, renderAdoptCard(adoptListing(cwd, currentId, wantAll), Date.now(), wantAll, live));
-    rememberBounded(this.adoptCards, cardId, { userOpenId: event.userOpenId, threadId: event.threadId, cwd });
-  }
+  private postSideTurn(record: ResidentRecord, turn: SideTurn): Promise<void> { return residentCommands.postSideTurn(this, record, turn); }
 
-  /** claudes running in the owner's own tmux panes, for /adopt to take over. */
-  private async liveSessions(): Promise<LiveSession[]> {
-    if (!this.residentClaudes) return [];
-    try {
-      return (await this.residentClaudes.livePanes()).map(({ pane, where, state }) => ({
-        pane,
-        where,
-        sessionId: state.sessionId,
-        cwd: state.cwd,
-        title: sessionTitle(state.cwd, state.sessionId),
-        busy: state.status === 'busy',
-      }));
-    } catch (error) {
-      logger.warn({ error }, 'listing claudes in tmux failed');
-      return [];
-    }
-  }
+  adoptScope(userOpenId: string, threadId: string) { return residentCommands.adoptScope(this, userOpenId, threadId); }
 
-  private async handleAdoptPaneAction(event: CardActionEvent, origin: { userOpenId: string; threadId: string; cwd: string }): Promise<Record<string, unknown>> {
-    const resident = this.residentClaudes;
-    const pane = event.requestId!;
-    const live = (await this.liveSessions()).find((session) => session.pane === pane);
-    if (!resident || !live) return { toast: { type: 'info', content: '那个窗格里的 claude 已经不在了, 重新发 /adopt' } };
-    const scope = this.adoptScope(origin.userOpenId, origin.threadId);
-    const bound = adoptLiveSession(scope, origin.cwd, live);
-    if (!bound.ok) return { toast: { type: 'error', content: bound.text } };
-    const key = resident.keyFor(origin.userOpenId, origin.threadId, this.botId);
-    const owner = {
-      dataDir: this.runnerConfig?.dataDir ?? this.alertDataDir,
-      botId: this.botId,
-      sessionId: this.sessionIdFor(origin.userOpenId, origin.threadId),
-      userOpenId: origin.userOpenId,
-      threadId: origin.threadId,
-      agentId: 'claude-code',
-    };
-    if (!(await resident.adopt(key, pane, owner, event.messageId))) return { toast: { type: 'info', content: '那个窗格里的 claude 已经不在了, 重新发 /adopt' } };
-    this.adoptCards.delete(event.messageId);
-    const hooks = claudeHooksInstalled() ? [] : ['那边的权限确认要弹卡的话, 在电脑上运行一次 `wb-bot hooks install`'];
-    const text = [bound.text, ...hooks].join('\n');
-    const card = renderCard({ ...createInitialState('system', 'Weaverbird', 'bot'), text, includeMeta: false, terminalState: 'done' });
-    return { toast: { type: 'success', content: '已接管' }, card: { type: 'raw', data: card } };
-  }
+  private handleAdoptAction(event: CardActionEvent): Promise<Record<string, unknown>> { return residentCommands.handleAdoptAction(this, event); }
 
-  private async handleDetach(event: MessageEvent): Promise<void> {
-    if (!this.owners.isOwner(event.userOpenId)) {
-      await this.replySystemCard(event.messageId, GUEST_REFUSAL);
-      return;
-    }
-    const resident = this.residentClaudes;
-    const detached = resident?.detach(resident.keyFor(event.userOpenId, event.threadId, this.botId)) ?? false;
-    await this.replySystemCard(event.messageId, detached
-      ? '已断开, 电脑上的 claude 继续跑。这个对话的下一条消息由机器人自己的 claude 接着这个会话, 两边不要同时用'
-      : '这个对话没有接管电脑上的 claude');
-  }
-
-  private async handleKeys(event: MessageEvent): Promise<void> {
-    // A key answers a permission prompt as well as a picker.
-    if (!this.owners.isOwner(event.userOpenId)) {
-      await this.replySystemCard(event.messageId, GUEST_REFUSAL);
-      return;
-    }
-    const resident = this.residentClaudes;
-    if (!resident) {
-      await this.replySystemCard(event.messageId, '这个机器人的 claude 不是常驻在终端里的 (WB_CLAUDE_BACKEND=print 或没有 tmux), 没有可以按键的画面');
-      return;
-    }
-    const residentKey = resident.keyFor(event.userOpenId, event.threadId, this.botId);
-    const screen = await resident.screenText(residentKey);
-    if (screen === null) {
-      await this.replySystemCard(event.messageId, '这个对话现在没有在跑的 claude 终端, 发一条消息它才会启动');
-      return;
-    }
-    const cardId = await this.feishu.replyCard(event.messageId, renderKeypadCard(screen, Date.now(), undefined, resident.onDialog(residentKey)));
-    rememberBounded(this.keypadCards, cardId, { userOpenId: event.userOpenId, threadId: event.threadId });
-  }
-
-  private async handleKeyAction(event: CardActionEvent): Promise<Record<string, unknown>> {
-    const origin = this.keypadCards.get(event.messageId);
-    const key = keypadKey(event.requestId);
-    if (!origin || !key) return { toast: { type: 'info', content: '这张卡已经过期, 重新发 /keys' } };
-    if (origin.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发 /keys 的人能按' } };
-    if (!this.owners.isOwner(event.userOpenId)) return { toast: { type: 'error', content: GUEST_REFUSAL } };
-    const resident = this.residentClaudes;
-    const residentKey = resident?.keyFor(origin.userOpenId, origin.threadId, this.botId);
-    if (!resident || !residentKey) return { toast: { type: 'info', content: '这个对话现在没有在跑的 claude 终端' } };
-    if (key.tmux !== null) {
-      if (!(await resident.pressKey(residentKey, key.tmux))) return { toast: { type: 'info', content: '这个对话的 claude 已经不在跑了' } };
-      logger.info({ userOpenId: event.userOpenId, threadId: origin.threadId, key: key.tmux }, 'key pressed in a resident claude from a /keys card');
-      // claude redraws after the key; the card shows what came of it.
-      await new Promise((resolve) => setTimeout(resolve, KEYPAD_REDRAW_MS));
-    }
-    const screen = await resident.screenText(residentKey);
-    if (screen === null) return { toast: { type: 'info', content: '这个对话的 claude 已经不在跑了' } };
-    const card = renderKeypadCard(screen, Date.now(), key.tmux === null ? undefined : key.label, resident.onDialog(residentKey));
-    return { toast: { type: 'success', content: key.tmux === null ? '已刷新' : `已按 ${key.label}` }, card: { type: 'raw', data: card } };
-  }
-
-  /** A turn of a resident claude that no run started (typed on the computer, a background task's report), posted to its conversation. */
-  private async postSideTurn(record: ResidentRecord, turn: SideTurn): Promise<void> {
-    const target = record.turn?.replyMessageId ?? record.replyTo;
-    if (!target) return;
-    const clip = (text: string, max: number) => ([...text].length <= max ? text : `${[...text].slice(0, max).join('')}…`);
-    const reply = clip(turn.text.trim(), 4000) || '(没有文字回复)';
-    const text = turn.kind === 'task'
-      ? `📬 后台任务有结果了\n\n${reply}`
-      : `💻 电脑上的一轮\n${clip(turn.prompt, 300).split('\n').map((line) => `> ${line}`).join('\n')}\n\n${reply}`;
-    await this.feishu.replyCard(target, renderCard({ ...createInitialState('system', 'Weaverbird', 'bot'), text, includeMeta: false, terminalState: 'done' }));
-  }
-
-  private adoptScope(userOpenId: string, threadId: string) {
-    return { store: this.store, botId: this.botId, userOpenId, threadId };
-  }
-
-  private async handleAdoptAction(event: CardActionEvent): Promise<Record<string, unknown>> {
-    const origin = this.adoptCards.get(event.messageId);
-    if (!origin || !event.requestId) return { toast: { type: 'info', content: '这张卡已经过期, 重新发 /adopt' } };
-    if (origin.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发 /adopt 的人能接' } };
-    if (!this.owners.isOwner(event.userOpenId)) return { toast: { type: 'error', content: GUEST_REFUSAL } };
-    if (this.activeSessionsForThread(origin.userOpenId, origin.threadId).length > 0) return { toast: { type: 'info', content: ADOPT_BUSY } };
-    if (event.action === ADOPT_PANE_ACTION) return this.handleAdoptPaneAction(event, origin);
-    const text = adoptLocalSession(this.adoptScope(origin.userOpenId, origin.threadId), origin.cwd, event.requestId);
-    this.adoptCards.delete(event.messageId);
-    const card = renderCard({ ...createInitialState('system', 'Weaverbird', 'bot'), text, includeMeta: false, terminalState: 'done' });
-    return { toast: { type: 'success', content: '已接上' }, card: { type: 'raw', data: card } };
-  }
-
-  private async replySystemCard(messageId: string, text: string): Promise<void> {
+  async replySystemCard(messageId: string, text: string): Promise<void> {
     await this.feishu.replyCard(messageId, renderCard({
       ...createInitialState('system', 'Weaverbird', 'bot'),
       text,
@@ -2984,180 +2690,19 @@ export class EventHandler {
     }
   }
 
-  async recoverInflightCards(): Promise<void> {
-    const cards = this.store.listInflightCards(this.botId);
-    for (const card of cards) {
-      try {
-        if (card.runId) {
-          const dataDir = resolveDataDir({ dataDir: this.runnerConfig?.dataDir });
-          const botId = this.runnerConfig?.botId ?? 'default';
-          const runDir = resolveRunDir(dataDir, card.runId, botId);
-          const recovered = this.judgeRunState(card.runId, botId);
+  recoverInflightCards(): Promise<void> { return restartRecovery.recoverInflightCards(this); }
 
-          let agentId: string | undefined = card.agentId;
-          let displayName: string | undefined;
-          let runStartedAt: number | undefined;
-          let continuedSession = false;
-          let specCwd: string | undefined;
-          try {
-            const specRaw = readFileSync(runSpecPath(dataDir, card.runId, botId), 'utf8');
-            const spec = JSON.parse(specRaw) as Record<string, unknown>;
-            agentId = (spec['agentId'] as string) ?? agentId;
-            const specStartedAt = typeof spec['startedAt'] === 'string' ? Date.parse(spec['startedAt']) : Number.NaN;
-            if (Number.isFinite(specStartedAt)) runStartedAt = specStartedAt;
-            continuedSession = typeof spec['continuationToken'] === 'string';
-            if (typeof spec['cwd'] === 'string') specCwd = spec['cwd'];
-            const agent = agentId ? this.registry.lookup(agentId) : null;
-            displayName = agent?.displayName;
-          } catch { /* spec.json may not exist */ }
-
-          if (recovered === 'resumed') {
-            const shortId = card.runId.slice(0, 12);
-            await this.feishu.updateCard(card.replyMessageId, renderRestartedCard('resumed', shortId, agentId, displayName));
-            logger.info({ runId: card.runId, agentId, replyMessageId: card.replyMessageId }, 'run resumed after restart (heartbeat fresh)');
-
-            if (this.runnerConfig) {
-              const agent = agentId ? this.registry.lookup(agentId) : null;
-              const caps = agent ? await agent.getCapabilities() : null;
-              if (caps?.tokenRotation === 'rotating' && agentId) {
-                const mapEvent = runnerEventMapper(agentId, { cwd: dataDir });
-                const historicalEvents = readEventsSync(runEventsPath(dataDir, card.runId, botId))
-                  .flatMap((raw) => mapEvent(raw) as unknown as Array<Record<string, unknown>>);
-                const latestToken = extractLatestContinuationToken(historicalEvents);
-                if (latestToken) {
-                  this.store.upsertContinuation(this.botId, card.userOpenId, card.threadId, agentId, latestToken);
-                  logger.info({
-                    runId: card.runId,
-                    agentId,
-                    tokenSuffix: latestToken.slice(-8),
-                  }, 'F6 backfill: updated store with latest continuationToken from events.ndjson');
-                }
-              }
-              this.reattachEventsStream(card, runDir, agentId, runStartedAt, continuedSession);
-              // The run came back: it still holds its repo against other conversations' runs.
-              if (specCwd) {
-                this.runLocks.set(this.scopeKey(card.userOpenId, card.threadId, agentId ?? 'system'), this.runLock(card.userOpenId, card.threadId, agentId ?? 'system', specCwd));
-              }
-            }
-          } else {
-            const gate = this.reserveStaleSelfHeal(card);
-            if (gate.kind === 'blocked') {
-              await this.handleBlockedStaleSelfHeal(card, 'restart', gate.attempts, gate.shouldEscalate);
-              logger.warn({ runId: card.runId, attempts: gate.attempts, replyMessageId: card.replyMessageId }, 'restart recovery stale-run auto-recovery disabled after attempt limit');
-            } else {
-              writeFileSync(runStopSignalPath(dataDir, card.runId, botId), String(Date.now()));
-              this.reconcileLostCaptainRun(card.userOpenId, card.threadId, card.runId);
-              await this.feishu.updateCard(card.replyMessageId, renderRestartedCard('lost'));
-              await sendAdminAlert(
-                this.alertSink,
-                this.alertDataDir,
-                `restart recovery auto-stopped stale run: ${card.runId} (attempt=${gate.attempts}/${STALE_SELF_HEAL_MAX_ATTEMPTS})`,
-                'warn',
-              );
-              logger.info({ runId: card.runId, replyMessageId: card.replyMessageId, attempts: gate.attempts }, 'run lost after restart (heartbeat stale), stop.signal written');
-            }
-          }
-        } else {
-          await this.feishu.updateCard(card.replyMessageId, renderRestartedCard('lost'));
-          logger.info({
-            sourceMessageId: card.sourceMessageId,
-            replyMessageId: card.replyMessageId,
-            threadId: card.threadId,
-          }, 'patched pre-W2 stale in-flight card after restart');
-        }
-      } catch (error) {
-        logger.error({
-          sourceMessageId: card.sourceMessageId,
-          replyMessageId: card.replyMessageId,
-          threadId: card.threadId,
-          error,
-        }, 'failed to patch stale in-flight card after restart');
-        void sendAdminAlert(this.alertSink, this.alertDataDir, `recover inflight card failed: ${card.replyMessageId}`, 'error');
-      } finally {
-        if (this.activeSessionsForThread(card.userOpenId, card.threadId).length === 0) {
-          this.store.clearInflightCard(this.botId, card.userOpenId, card.threadId, card.agentId);
-        }
-      }
-    }
-  }
-
-  private reattachEventsStream(
+  reattachEventsStream(
     card: { userOpenId: string; threadId: string; runId?: string | null; replyMessageId: string },
     runDir: string,
     agentId?: string,
     runStartedAt?: number,
     continuedSession = false,
   ): void {
-    const ndjsonPath = join(runDir, 'events.ndjson');
-    const eventsReader = new EventsFileReader(ndjsonPath, 0, runnerEventMapper(agentId, { cwd: runDir }));
-    const scopeKey = this.scopeKey(card.userOpenId, card.threadId, agentId ?? 'system');
-    const pipeline = new CardPipeline((c) => this.feishu.updateCard(card.replyMessageId, c), {
-      logger,
-      label: `reply:${card.replyMessageId}`,
-      minIntervalMs: this.cardIntervalMs(card.replyMessageId),
-    });
-    const agent = agentId ? this.registry.lookup(agentId) : null;
-    // 耗时和完成推送门槛按 run 真正的开始时间算, 不从 bot 重启那一刻重新计.
-    const startedAt = runStartedAt ?? Date.now();
-    const state = {
-      ...createInitialState(agentId ?? 'system', agent?.displayName ?? 'Weaverbird', agent?.displayName ?? 'Weaverbird'),
-      startedAt,
-      hasContext: continuedSession,
-      // What the run did before the restart is unknown: count quiet time from the restart, not from its start.
-      lastProgressAt: Date.now(),
-    };
-    const activeSession: ActiveSession = {
-      scopeKey,
-      threadId: card.threadId,
-      homeGroupId: null,
-      sourceMessageId: card.replyMessageId,
-      replyMessageId: card.replyMessageId,
-      run: null,
-      runId: card.runId ?? undefined,
-      pipeline,
-      state,
-      extraMessageIds: [],
-      eventsReader,
-      startedAt,
-      agentId: agentId ?? 'system',
-      sessionId: this.sessionIdFor(card.userOpenId, card.threadId),
-    };
-    this.activeSessions.set(scopeKey, activeSession);
-    this.activeSessionsByMessageId.set(card.replyMessageId, activeSession);
-
-    eventsReader.start();
-    void (async () => {
-      try {
-        for await (const output of eventsReader.events()) {
-          const newState = reduceStreamState(activeSession.state, output);
-          activeSession.state = newState;
-          if (agentId) this.forgetMissingSession(output, card.userOpenId, card.threadId, agentId);
-          if ((output.type === 'done' || output.type === 'system') && (output as any).continuationToken && agentId) {
-            this.store.upsertContinuation(this.botId, card.userOpenId, card.threadId, agentId, (output as any).continuationToken);
-          }
-          await (output.type === 'tool_use' || output.type === 'tool_result' || output.type === 'done' || output.type === 'error'
-            ? pipeline.force(renderCard(newState))
-            : pipeline.flush(renderCard(newState)));
-          if (output.type === 'done') {
-            const recoveryAgent = agentId ? this.registry.lookup(agentId) : null;
-            if (recoveryAgent) {
-              await this.handleCompletionPush(activeSession, recoveryAgent, card.userOpenId, card.threadId);
-            }
-            break;
-          }
-          if (output.type === 'error') break;
-        }
-      } finally {
-        eventsReader.stop();
-        this.cleanupSession(activeSession, card.userOpenId, card.threadId);
-      }
-    })();
+    return restartRecovery.reattachEventsStream(this, card, runDir, agentId, runStartedAt, continuedSession);
   }
 
-  judgeRunState(runId: string, botId: string): 'resumed' | 'lost' {
-    const staleMs = parseInt(process.env['WB_HEARTBEAT_STALE_MS'] ?? '240000', 10);
-    return judgeRunStatePure(botId, runId, { dataDir: this.alertDataDir, staleMs });
-  }
+  judgeRunState(runId: string, botId: string): 'resumed' | 'lost' { return restartRecovery.judgeRunState(this, runId, botId); }
 
   private isL1HeartbeatFresh(runDir: string, now: number, staleMs: number): boolean {
     const hbPath = join(runDir, 'heartbeat');
@@ -3196,11 +2741,11 @@ export class EventHandler {
     return event.eventId || `${event.threadId}:${event.messageId}`;
   }
 
-  private scopeKey(userOpenId: string, threadId: string, agentId: string): string {
+  scopeKey(userOpenId: string, threadId: string, agentId: string): string {
     return `${userOpenId}:${threadId}:${agentId}`;
   }
 
-  private activeSessionsForThread(userOpenId: string, threadId: string): ActiveSession[] {
+  activeSessionsForThread(userOpenId: string, threadId: string): ActiveSession[] {
     const prefix = `${userOpenId}:${threadId}:`;
     const result: ActiveSession[] = [];
     for (const [key, session] of this.activeSessions) {
