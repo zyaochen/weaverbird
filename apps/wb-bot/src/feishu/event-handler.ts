@@ -12,7 +12,6 @@ import {
   runDir as resolveRunDir,
   runEventsPath,
   runSpecPath,
-  runStatusPath,
   runStopSignalPath,
 } from '../../../../packages/core/src/paths.js';
 import type { CaptainService, CaptainConcurrencyContainer } from '../../../../packages/core/src/captain/index.js';
@@ -49,22 +48,20 @@ import {
 } from './reverse-at-im-handler.js';
 import { resolveReverseAtCancelTargetFromSession } from './session-short-id.js';
 import { parseReverseAt } from '../../../../packages/core/src/reverse-channel/reverse-at-handler.js';
-import { resolveCliPid } from '../../../../packages/core/src/reverse-channel/pid-resolver.js';
-import { sendControlSignal } from '../../../../packages/core/src/reverse-channel/ipc-control-handler.js';
 import { ProgressStore, ProgressCollector } from '../../../../packages/core/src/run-observability/index.js';
 import { wireRunObservability } from '../run-observability/orchestrator.js';
 import { closeCalendarBlock, openCalendarBlock } from '../../../../packages/core/src/calendar-hook/service.js';
 import type { CalendarHookConfig, CalendarTransport } from '../../../../packages/core/src/calendar-hook/contracts.js';
 import { ApprovalRequestStore } from '../approval-gate/store.js';
-import { HOOK_GONE_REASON, RUN_ENDED_REASON, renderApprovalRequestCard, renderApprovalResolvedCard, renderApprovalCountdownText } from '../approval-gate/cards.js';
+import { renderApprovalRequestCard, renderApprovalResolvedCard, renderApprovalCountdownText } from '../approval-gate/cards.js';
 import { approverNotifyChatId, createCardApprovalNotifier, type ApprovalNotifier } from '../approval-gate/notifier.js';
 import { writeApprovalAudit } from '../approval-gate/audit.js';
 import { APPROVAL_GATE_ANCHORS, APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
-import { dropSendRequests, sendRequestProblem, SEND_MAX_PER_RUN, takeSendRequests, type SendRequest } from '../agent-send/outbox.js';
-import { CRON_REQUESTS_PER_RUN, dropCronRequests, takeCronRequests, type CronRequest } from '../agent-cron/requests.js';
-import { addedLine, createTask, describeTask, removeTask, scheduleLabel } from '../commands/cron.js';
+import { dropSendRequests, SEND_MAX_PER_RUN } from '../agent-send/outbox.js';
+import { CRON_REQUESTS_PER_RUN, dropCronRequests, type CronRequest } from '../agent-cron/requests.js';
+import { scheduleLabel } from '../commands/cron.js';
 import { isMissingClaudeSession, restoreLegacyClaudeSession } from './claude-session-files.js';
 import { residentTurnArgs, residentTurnMainPath } from '../../../../packages/core/src/resident/resident-turn-main.js';
 import { claudeBackendSetting, residentIdleMinutes, residentMax, resolveTmux, ResidentClaudes } from '../resident/manager.js';
@@ -77,7 +74,7 @@ import { claudeHooksInstalled } from '../cli/hooks.js';
 import { RESIDENT_KEY_ACTION, keypadKey, renderKeypadCard } from '../commands/keys.js';
 import { nearBotCommand } from '../commands/near-miss.js';
 import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, adoptListing, adoptLiveSession, adoptLocalSession, renderAdoptCard, sessionTitle, type LiveSession } from '../commands/adopt.js';
-import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
+import { AGENT_ASK_ANSWER_ACTION, answersFromText } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
 import { MediaCache } from './media-cache.js';
 import { cwdLockEnabled, cwdLockKey } from './cwd-lock.js';
@@ -118,7 +115,10 @@ import type {
   SavedFollowUp,
   WbRunnerConfig,
 } from './handler-types.js';
-import { renderRestartedCard, renderWatchdogEscalatedCard, renderWatchdogRecoveredCard } from './restart-cards.js';
+import { renderRestartedCard } from './restart-cards.js';
+import * as sweeps from './request-sweeps.js';
+import * as staleRuns from './stale-runs.js';
+import { STALE_SELF_HEAL_MAX_ATTEMPTS } from './stale-runs.js';
 
 export { buildAgentArgs, claudeLaunchArgs, extractModelFromArgs, stripModelArgs, withoutLooseningFlags } from './agent-args.js';
 export { CARRY_SUMMARY_PROMPT, agentSendNote, carrySeedPrompt, sideQuestionPrompt, stripLarkMentionPlaceholders } from './agent-prompts.js';
@@ -126,10 +126,6 @@ export { runEndReason } from './handler-shared.js';
 export type { ActiveSessionSnapshot, CardActionEvent, ControlPlaneConfig, FeishuClient, MessageEvent, WbRunnerConfig, WsClientStatusSnapshot } from './handler-types.js';
 
 const PREFERRED_AGENT_ORDER = ['claude-code', 'codex'] as const;
-const STALE_SELF_HEAL_MAX_ATTEMPTS = 1;
-const RUNNER_STARTUP_GRACE_MS = 5_000;
-/** How long a finished runner's events may take to reach the card before the run counts as lost. */
-const RUNNER_DRAIN_GRACE_MS = 60_000;
 
 async function resolveDefaultAgent(registry: AgentRegistry): Promise<AgentAdapter | null> {
   for (const id of PREFERRED_AGENT_ORDER) {
@@ -202,9 +198,14 @@ function parseFollowUpPayload(payload: string): SavedFollowUp | null {
   };
 }
 
+/**
+ * Takes Feishu messages and card actions and runs agents for them. Parts of it live in modules
+ * of their own, as functions over the handler (request-sweeps.ts, stale-runs.ts); the members
+ * those use are not `private` for that reason only.
+ */
 export class EventHandler {
   private readonly seen = new Map<string, number>();
-  private readonly activeSessions = new Map<string, ActiveSession>();
+  readonly activeSessions = new Map<string, ActiveSession>();
   private readonly activeSessionsByMessageId = new Map<string, ActiveSession>();
   private readonly activeSessionsByShortId = new Map<string, ActiveSession>();
   private readonly reservedSessionShortIds = new Set<string>();
@@ -216,10 +217,10 @@ export class EventHandler {
   /** How long after a deny the run is stopped; the approval hook polls its answer every second. */
   private denyStopDelayMs = 1_500;
   /** The run card notes a run gone quiet after this long; the thread gets one reminder at three times it. */
-  private readonly quietNoticeMs = parseQuietNoticeMs(process.env['WB_QUIET_NOTICE_MS']);
-  private readonly approvalRequests: ApprovalRequestStore;
-  private readonly askRequests: AskRequestStore;
-  private readonly approvalNotifier: ApprovalNotifier;
+  readonly quietNoticeMs = parseQuietNoticeMs(process.env['WB_QUIET_NOTICE_MS']);
+  readonly approvalRequests: ApprovalRequestStore;
+  readonly askRequests: AskRequestStore;
+  readonly approvalNotifier: ApprovalNotifier;
   private readonly approvalHookFiles?: ApprovalHookFiles;
   private readonly calendarHookConfig?: CalendarHookConfig;
   private readonly calendarTransport?: CalendarTransport;
@@ -241,40 +242,40 @@ export class EventHandler {
   private readonly headlessScopes = new Set<string>();
   private staleRunSweepTimer: ReturnType<typeof setInterval> | null = null;
   /** Claudes kept running in tmux (WB_CLAUDE_BACKEND, default); absent when claude runs as `claude -p`. */
-  private readonly residentClaudes?: ResidentClaudes;
+  readonly residentClaudes?: ResidentClaudes;
   private residentReapTimer: ReturnType<typeof setInterval> | null = null;
   private residentSelfCheck: ResidentSelfCheck | null = null;
   private sideTurnTimer: ReturnType<typeof setInterval> | null = null;
   /** Read-only web view of the resident claudes (WB_TERMINAL_*). */
   private terminal: TerminalServer | null = null;
-  private staleRunSweepInFlight = false;
+  staleRunSweepInFlight = false;
   /** Posting a card can take longer than the sweep interval; without this the next sweep posts it again. */
-  private requestSweepInFlight = false;
-  private draining = false;
+  requestSweepInFlight = false;
+  draining = false;
   /** `wb-bot service restart` is waiting for the runs to end: new messages queue until the restart. */
   private heldForRestart = false;
   /** Where each going run may write; a run of another conversation that would write there waits. */
   private readonly runLocks = new Map<string, RunLock>();
   /** `wb-bot send` messages delivered per run, against SEND_MAX_PER_RUN. */
-  private readonly agentSendCounts = new Map<string, number>();
+  readonly agentSendCounts = new Map<string, number>();
   /** Source messages of the /btw runs going: read-only, on a fork, and not kept as the session. */
   private readonly sideQuestions = new Set<string>();
   /** /idlecompact timers by `user:thread`. */
   private readonly idleCompactTimers = new Map<string, NodeJS.Timeout>();
   /** `wb-bot cron` requests handled per run, against CRON_REQUESTS_PER_RUN. */
-  private readonly agentCronCounts = new Map<string, number>();
+  readonly agentCronCounts = new Map<string, number>();
   private readonly cwdLock = cwdLockEnabled();
-  private readonly owners = ownersFromEnv();
+  readonly owners = ownersFromEnv();
   /** Scopes whose running turn is a /new --carry summary: the message that asked for it, and the name for the new session. */
   private readonly carryRequests = new Map<string, { messageId: string; name?: string }>();
 
   constructor(
     private readonly registry: AgentRegistry,
-    private readonly store: BindingStore,
-    private readonly feishu: FeishuClient,
+    readonly store: BindingStore,
+    readonly feishu: FeishuClient,
     private readonly defaultCwd?: string,
     private readonly claudeConsentLevel?: string,
-    private readonly runnerConfig?: WbRunnerConfig,
+    readonly runnerConfig?: WbRunnerConfig,
     private readonly controlPlane?: ControlPlaneConfig,
     private readonly captainService?: CaptainService,
     private readonly captainConcurrency?: CaptainConcurrencyContainer,
@@ -372,7 +373,7 @@ export class EventHandler {
     return resident;
   }
 
-  private get botId(): string {
+  get botId(): string {
     return this.runnerConfig?.botId ?? this.controlPlane?.botId ?? 'default';
   }
 
@@ -532,7 +533,7 @@ export class EventHandler {
       .sort();
   };
 
-  private get alertSink(): AlertSink {
+  get alertSink(): AlertSink {
     return {
       sendText: async (chatId, text) => {
         await this.feishu.replyCard(chatId, renderCard({
@@ -568,7 +569,7 @@ export class EventHandler {
     return this.mediaCache;
   }
 
-  private get alertDataDir(): string {
+  get alertDataDir(): string {
     return resolveDataDir({ dataDir: this.runnerConfig?.dataDir ?? this.controlPlane?.dataDir });
   }
 
@@ -2136,7 +2137,7 @@ export class EventHandler {
     return buildAgentArgs(agentId, prompt, cwd, continuationToken, consentLevel, model, images, extras);
   }
 
-  private reconcileLostCaptainRun(userOpenId: string, threadId: string, runId: string): void {
+  reconcileLostCaptainRun(userOpenId: string, threadId: string, runId: string): void {
     if (!this.captainConcurrency) return;
     const sessionId = `${this.botId}:${userOpenId}:${threadId}`;
     if (!this.captainConcurrency.index.listRunning(sessionId).includes(runId)) return;
@@ -2252,41 +2253,13 @@ export class EventHandler {
     );
   }
 
-  // Waits for the sweep to settle, then confirms the runner process actually stopped before
-  // clearing state. If the CLI subprocess is still alive (e.g. it ignored the cancel signal or
-  // the heartbeat writer stalled while the agent kept running), keep the session/card so the
-  // busy check blocks duplicate runs and the next sweep can retry instead of orphaning them.
-  private finalizeLostRun(activeSession: ActiveSession | undefined, card: InflightCard, stopResult: { pid: number | null }): 'cleared' | 'still-running' {
-    if (!this.isRunnerProcessStopped(stopResult.pid)) {
-      logger.warn({ runId: card.runId, pid: stopResult.pid }, 'watchdog keeping state: runner process still alive after cancel signal');
-      void sendAdminAlert(
-        this.alertSink,
-        this.alertDataDir,
-        `watchdog retained stale-run state, runner ${stopResult.pid ?? 'unknown'} still alive: ${card.runId}`,
-        'warn',
-      );
-      return 'still-running';
-    }
-    if (activeSession) {
-      this.cleanupSession(activeSession, card.userOpenId, card.threadId);
-    } else {
-      this.store.clearInflightCard(this.botId, card.userOpenId, card.threadId, card.agentId);
-    }
-    return 'cleared';
+  finalizeLostRun(activeSession: ActiveSession | undefined, card: InflightCard, stopResult: { pid: number | null }): 'cleared' | 'still-running' {
+    return staleRuns.finalizeLostRun(this, activeSession, card, stopResult);
   }
 
-  private isRunnerProcessStopped(pid: number | null | undefined): boolean {
-    if (!pid) return true;
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (error) {
-      // ESRCH = no such process -> stopped; EPERM = exists but not ours -> still alive.
-      return (error as NodeJS.ErrnoException).code === 'ESRCH';
-    }
-  }
+  isRunnerProcessStopped(pid: number | null | undefined): boolean { return staleRuns.isRunnerProcessStopped(pid); }
 
-  private cleanupSession(session: ActiveSession, userOpenId: string, threadId: string): void {
+  cleanupSession(session: ActiveSession, userOpenId: string, threadId: string): void {
     void this.ackReactions.clear(session.sourceMessageId);
     for (const id of this.mergedAckIds.get(session.sourceMessageId) ?? []) void this.ackReactions.clear(id);
     this.mergedAckIds.delete(session.sourceMessageId);
@@ -2440,62 +2413,22 @@ export class EventHandler {
     }
   }
 
-  private findActiveSessionByRunId(runId: string): ActiveSession | undefined {
+  findActiveSessionByRunId(runId: string): ActiveSession | undefined {
     for (const session of this.activeSessions.values()) {
       if (session.runId === runId) return session;
     }
     return undefined;
   }
 
-  private isFreshRunnerStartupSession(session: ActiveSession, now = Date.now()): boolean {
-    // wb-runner sessions persist the inflight card before the detached runner process finishes
-    // writing spec/status/heartbeat. Skip the first watchdog window so a new run is not
-    // misclassified as lost during this startup race.
-    if (session.run !== null) return false;
-    if (session.state.terminalState !== 'running') return false;
-    return (now - session.startedAt) < RUNNER_STARTUP_GRACE_MS;
-  }
+  isFreshRunnerStartupSession(session: ActiveSession, now = Date.now()): boolean { return staleRuns.isFreshRunnerStartupSession(session, now); }
 
-  private isFreshRunnerStartupRun(runId: string, botId: string, now = Date.now()): boolean {
-    try {
-      const specRaw = readFileSync(runSpecPath(this.alertDataDir, runId, botId), 'utf8');
-      const spec = JSON.parse(specRaw) as { startedAt?: string };
-      if (!spec.startedAt) return false;
-      const startedAt = Date.parse(spec.startedAt);
-      if (!Number.isFinite(startedAt)) return false;
-      return (now - startedAt) < RUNNER_STARTUP_GRACE_MS;
-    } catch {
-      return false;
-    }
-  }
+  isFreshRunnerStartupRun(runId: string, botId: string, now = Date.now()): boolean { return staleRuns.isFreshRunnerStartupRun(this, runId, botId, now); }
 
-  /**
-   * The runner wrote its final status a moment ago, but the live session is still working through
-   * the last events (card patches can lag the file). The run ended normally; it is not lost.
-   */
-  private isRunnerJustFinished(runId: string, botId: string, now = Date.now()): boolean {
-    try {
-      const statusPath = runStatusPath(this.alertDataDir, runId, botId);
-      if (readFileSync(statusPath, 'utf8').trim() === 'running') return false;
-      return (now - statSync(statusPath).mtimeMs) < RUNNER_DRAIN_GRACE_MS;
-    } catch {
-      return false;
-    }
-  }
+  isRunnerJustFinished(runId: string, botId: string, now = Date.now()): boolean { return staleRuns.isRunnerJustFinished(this, runId, botId, now); }
 
-  private staleSelfHealStore(card: InflightCard): ProgressStore | null {
-    if (!card.runId) return null;
-    return new ProgressStore({
-      dataDir: this.alertDataDir,
-      botId: this.botId,
-      runId: card.runId,
-      sessionId: `${this.botId}:${card.userOpenId}:${card.threadId}`,
-      originMessageId: card.sourceMessageId,
-      cardMessageId: card.replyMessageId,
-    });
-  }
+  staleSelfHealStore(card: InflightCard): ProgressStore | null { return staleRuns.staleSelfHealStore(this, card); }
 
-  private reserveStaleSelfHeal(card: InflightCard): {
+  reserveStaleSelfHeal(card: InflightCard): {
     kind: 'allowed';
     attempts: number;
   } | {
@@ -2503,496 +2436,63 @@ export class EventHandler {
     attempts: number;
     shouldEscalate: boolean;
   } {
-    const store = this.staleSelfHealStore(card);
-    const now = new Date().toISOString();
-    if (!store) return { kind: 'allowed', attempts: 0 };
-
-    const entry = store.readOrInitEntry(now);
-    if (entry.stale_self_heal_attempts >= STALE_SELF_HEAL_MAX_ATTEMPTS) {
-      const shouldEscalate = entry.stale_self_heal_escalated_at == null;
-      if (shouldEscalate) {
-        entry.stale_self_heal_escalated_at = now;
-        store.saveEntry(entry);
-      }
-      return {
-        kind: 'blocked',
-        attempts: entry.stale_self_heal_attempts,
-        shouldEscalate,
-      };
-    }
-
-    entry.stale_self_heal_attempts += 1;
-    entry.stale_self_heal_last_attempt_at = now;
-    store.saveEntry(entry);
-    return {
-      kind: 'allowed',
-      attempts: entry.stale_self_heal_attempts,
-    };
+    return staleRuns.reserveStaleSelfHeal(this, card);
   }
 
-  private async handleBlockedStaleSelfHeal(
+  handleBlockedStaleSelfHeal(
     card: InflightCard,
     source: 'watchdog' | 'restart',
     attempts: number,
     shouldEscalate: boolean,
   ): Promise<void> {
-    if (!card.runId) return;
-    await this.feishu.updateCard(card.replyMessageId, renderWatchdogEscalatedCard(card.runId.slice(0, 12), card.runId));
-    if (!shouldEscalate) return;
-    const sourceLabel = source === 'watchdog' ? 'watchdog' : 'restart recovery';
-    await sendAdminAlert(
-      this.alertSink,
-      this.alertDataDir,
-      `${sourceLabel} stale-run auto-recovery disabled after limit: ${card.runId} (attempts=${attempts}/${STALE_SELF_HEAL_MAX_ATTEMPTS})`,
-      'error',
-    );
+    return staleRuns.handleBlockedStaleSelfHeal(this, card, source, attempts, shouldEscalate);
   }
 
-  private async bestEffortStopLostRun(runId: string): Promise<{ pid: number | null; stopSignalWritten: boolean; signalSent: boolean }> {
-    const botId = this.botId;
-    const stopSignalPath = runStopSignalPath(this.alertDataDir, runId, botId);
-    let stopSignalWritten = false;
-    if (!existsSync(stopSignalPath)) {
-      writeFileSync(stopSignalPath, String(Date.now()));
-      stopSignalWritten = true;
-    }
-
-    const pid = resolveCliPid(this.alertDataDir, runId);
-    let signalSent = false;
-    if (pid) {
-      try {
-        await sendControlSignal('cancel', pid);
-        signalSent = true;
-      } catch (error) {
-        logger.warn({ runId, pid, error }, 'watchdog cancel signal failed');
-      }
-    }
-
-    return { pid, stopSignalWritten, signalSent };
+  bestEffortStopLostRun(runId: string): Promise<{ pid: number | null; stopSignalWritten: boolean; signalSent: boolean }> {
+    return staleRuns.bestEffortStopLostRun(this, runId);
   }
 
-  /**
-   * A run that ended while an approval was pending leaves nothing to approve: resolve the request
-   * as a deny (the hook, if still waiting, exits) and turn its card into a voided one.
-   */
-  private async voidRunApprovals(runId: string): Promise<void> {
-    for (const pending of this.approvalRequests.listPending()) {
-      if (pending.runId !== runId) continue;
-      const request = this.approvalRequests.resolve(pending.requestId, {
-        status: APPROVAL_REQUEST_STATUS.EXPIRED,
-        reason: RUN_ENDED_REASON,
-        resolvedAt: new Date().toISOString(),
-      });
-      writeApprovalAudit({ dataDir: this.alertDataDir, request, phase: 'resolved', nowIso: request.resolvedAt });
-      if (!request.carrierMessageId) continue;
-      try {
-        await this.feishu.updateCard(request.carrierMessageId, renderApprovalResolvedCard(request));
-      } catch (patchError) {
-        logger.warn({ requestId: request.requestId, patchError }, 'voided approval card refresh failed');
-      }
-    }
+  private voidRunApprovals(runId: string): Promise<void> { return sweeps.voidRunApprovals(this, runId); }
+
+  closeUnawaitedApprovals(): Promise<void> { return sweeps.closeUnawaitedApprovals(this); }
+
+  private questionWaitingOn(scopeKey: string): AskRequestRecord | undefined { return sweeps.questionWaitingOn(this, scopeKey); }
+
+  answerQuestion(request: AskRequestRecord, answers: Record<string, string>, userOpenId: string, clickedMessageId?: string): Promise<Record<string, unknown> | null> {
+    return sweeps.answerQuestion(this, request, answers, userOpenId, clickedMessageId);
   }
 
-  /**
-   * Requests whose hook is no longer waiting: it gave up because the prompt was answered in the
-   * terminal, or claude stopped it. Their cards are closed; the run goes on.
-   */
-  private async closeUnawaitedApprovals(): Promise<void> {
-    for (const pending of this.approvalRequests.listPending()) {
-      if (!pending.hookPid || !this.isRunnerProcessStopped(pending.hookPid)) continue;
-      const request = this.approvalRequests.resolve(pending.requestId, {
-        status: APPROVAL_REQUEST_STATUS.EXPIRED,
-        reason: HOOK_GONE_REASON,
-        resolvedAt: new Date().toISOString(),
-      });
-      writeApprovalAudit({ dataDir: this.alertDataDir, request, phase: 'resolved', nowIso: request.resolvedAt });
-      if (!request.carrierMessageId) continue;
-      await this.feishu.updateCard(request.carrierMessageId, renderApprovalResolvedCard(request)).catch((error: unknown) => {
-        logger.warn({ requestId: request.requestId, error }, 'unawaited approval card refresh failed');
-      });
-    }
-  }
+  private handleAskAnswer(event: CardActionEvent): Promise<Record<string, unknown>> { return sweeps.handleAskAnswer(this, event); }
 
-  /** A question the scope's run asked and that is posted, waiting for an answer. */
-  private questionWaitingOn(scopeKey: string): AskRequestRecord | undefined {
-    const runId = this.activeSessions.get(scopeKey)?.runId;
-    if (!runId) return undefined;
-    const request = this.askRequests.pendingForRun(runId);
-    return request?.status === 'pending_answer' ? request : undefined;
-  }
+  sweepAgentSends(): Promise<void> { return sweeps.sweepAgentSends(this); }
 
-  /** Hands the answers to the waiting hook and turns the question card into a record of them. */
-  private async answerQuestion(request: AskRequestRecord, answers: Record<string, string>, userOpenId: string, clickedMessageId?: string): Promise<Record<string, unknown> | null> {
-    const resolved = this.askRequests.resolve(request.requestId, 'answered', { answers, answeredBy: userOpenId });
-    if (!resolved) return null;
-    const card = renderAskResolvedCard(resolved);
-    // Feishu locks the clicked card until the callback returns: that one is replaced by the response.
-    if (resolved.carrierMessageId && resolved.carrierMessageId === clickedMessageId) return card;
-    if (resolved.carrierMessageId) {
-      await this.feishu.updateCard(resolved.carrierMessageId, card).catch((error: unknown) => {
-        logger.warn({ requestId: resolved.requestId, error }, 'answered question card refresh failed');
-      });
-    }
-    return null;
-  }
+  deliverAgentSends(session: ActiveSession): Promise<void> { return sweeps.deliverAgentSends(this, session); }
 
-  private async handleAskAnswer(event: CardActionEvent): Promise<Record<string, unknown>> {
-    const request = event.requestId ? this.askRequests.get(event.requestId) : undefined;
-    if (!request || (request.status !== 'pending_answer' && request.status !== 'pending_dispatch')) {
-      return { toast: { type: 'info', content: '这个问题已经结束了' } };
-    }
-    if (event.userOpenId !== request.userOpenId) return { toast: { type: 'error', content: '只有发起这次任务的人能回答' } };
-    let answers: Record<string, string> | null = null;
-    if (event.formValue) {
-      const parsed = answersFromForm(request, event.formValue);
-      if ('missing' in parsed) return { toast: { type: 'info', content: `第 ${parsed.missing} 题还没选` } };
-      answers = parsed.answers;
-    } else if (event.artifactIndex !== undefined) {
-      answers = answersFromOption(request, event.artifactIndex);
-    }
-    if (!answers) return { toast: { type: 'error', content: '没读到你的选择, 可以直接回复文字作答' } };
-    const card = await this.answerQuestion(request, answers, event.userOpenId, event.messageId);
-    const toast = { type: 'success', content: '已回答, 它接着做' };
-    return card ? { toast, card: { type: 'raw', data: card } } : { toast };
-  }
+  sweepAgentCrons(): Promise<void> { return sweeps.sweepAgentCrons(this); }
 
-  /** A run that ended while asking leaves nothing to answer: the hook, if still waiting, gives up. */
-  /** Messages the agents queued with `wb-bot send`, posted under each run's source message. */
-  private async sweepAgentSends(): Promise<void> {
-    for (const session of this.activeSessions.values()) await this.deliverAgentSends(session);
-  }
+  applyAgentCrons(session: ActiveSession): Promise<void> { return sweeps.applyAgentCrons(this, session); }
 
-  private async deliverAgentSends(session: ActiveSession): Promise<void> {
-    if (!session.runId) return;
-    let requests: SendRequest[];
-    try {
-      requests = takeSendRequests(this.alertDataDir, session.runId);
-    } catch (error) {
-      logger.warn({ runId: session.runId, error }, 'cannot read the wb-bot send outbox');
-      return;
-    }
-    for (const request of requests) {
-      const sent = this.agentSendCounts.get(session.runId) ?? 0;
-      if (sent >= SEND_MAX_PER_RUN) {
-        logger.warn({ runId: session.runId, sent }, 'dropped a wb-bot send over the per-run limit');
-        continue;
-      }
-      this.agentSendCounts.set(session.runId, sent + 1);
-      try {
-        if ('text' in request) await this.feishu.replyText(session.sourceMessageId, request.text);
-        else if (this.feishu.sendLocalFile && !sendRequestProblem(request)) await this.feishu.sendLocalFile(session.sourceMessageId, request.path);
-        else logger.warn({ runId: session.runId, path: request.path }, 'dropped a wb-bot send file that cannot be sent');
-      } catch (error) {
-        logger.warn({ runId: session.runId, error }, 'wb-bot send delivery failed');
-      }
-    }
-  }
+  applyAgentCron(session: ActiveSession, userOpenId: string, request: CronRequest): string { return sweeps.applyAgentCron(this, session, userOpenId, request); }
 
-  /** Scheduled tasks the agents asked for with `wb-bot cron`, applied for each run's owner and conversation. */
-  private async sweepAgentCrons(): Promise<void> {
-    for (const session of this.activeSessions.values()) await this.applyAgentCrons(session);
-  }
+  private voidRunQuestions(runId: string): Promise<void> { return sweeps.voidRunQuestions(this, runId); }
 
-  private async applyAgentCrons(session: ActiveSession): Promise<void> {
-    if (!session.runId) return;
-    let requests: CronRequest[];
-    try {
-      requests = takeCronRequests(this.alertDataDir, session.runId);
-    } catch (error) {
-      logger.warn({ runId: session.runId, error }, 'cannot read the wb-bot cron spool');
-      return;
-    }
-    if (requests.length === 0) return;
-    const userOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
-    // Only an owner may add tasks (/cron is owner-only too); a guest's run is not told about the command.
-    if (!this.owners.isOwner(userOpenId)) {
-      logger.warn({ runId: session.runId, userOpenId, count: requests.length }, 'dropped wb-bot cron requests from a guest run');
-      return;
-    }
-    for (const request of requests) {
-      const handled = this.agentCronCounts.get(session.runId) ?? 0;
-      if (handled >= CRON_REQUESTS_PER_RUN) {
-        logger.warn({ runId: session.runId, handled }, 'dropped a wb-bot cron request over the per-run limit');
-        continue;
-      }
-      this.agentCronCounts.set(session.runId, handled + 1);
-      const notice = this.applyAgentCron(session, userOpenId, request);
-      logger.info({ runId: session.runId, op: request.op, notice }, 'applied a wb-bot cron request');
-      await this.feishu.replyText(session.sourceMessageId, notice).catch((error: unknown) => {
-        logger.warn({ runId: session.runId, error }, 'wb-bot cron notice failed');
-      });
-    }
-  }
+  sweepRequestsOnce(): Promise<void> { return sweeps.sweepRequestsOnce(this); }
 
-  /** Carries out one `wb-bot cron` request; returns the notice for the conversation. */
-  private applyAgentCron(session: ActiveSession, userOpenId: string, request: CronRequest): string {
-    if (request.op === 'remove') {
-      const task = this.store.getScheduledTask(this.botId, request.id);
-      if (!task || task.ownerOpenId !== userOpenId) return `agent 想删除定时任务 #${request.id}, 但你没有这个编号的任务`;
-      removeTask(this.store, this.botId, task);
-      return `agent 删除了定时任务 #${task.id}\n${describeTask(task, new Date()).slice(1).join('\n')}`;
-    }
-    const chatId = session.chatId ?? session.homeGroupId;
-    if (!chatId) return 'agent 想建定时任务, 但这次任务是重启后接上的, 不知道结果该发到哪个对话, 没有建; 可以用 /cron add 自己建';
-    const binding = this.store.getThreadBinding(this.botId, userOpenId, session.threadId);
-    const now = new Date();
-    const created = createTask(this.store, this.botId, {
-      spec: request.spec,
-      ownerOpenId: userOpenId,
-      chatId,
-      chatType: session.chatType ?? null,
-      // The task's session starts from this run's agent, directory and /mode.
-      seed: {
-        agentId: session.agentId,
-        cwd: session.cwd ?? binding?.cwd ?? null,
-        ...(binding?.consentLevel ? { consentLevel: binding.consentLevel } : {}),
-      },
-    }, now);
-    if (typeof created === 'string') return `agent 想建定时任务, 但没建成: ${created.replace(/^❌ /, '')}`;
-    const { task, next } = created;
-    return [
-      `⏰ agent 建了定时任务 ${addedLine(task, next)}`,
-      ...describeTask(task, now).slice(1),
-      `/cron list 查看 · /cron rm ${task.id} 删除`,
-    ].join('\n');
-  }
+  sweepQuietRuns(now = Date.now()): Promise<void> { return sweeps.sweepQuietRuns(this, now); }
 
-  private async voidRunQuestions(runId: string): Promise<void> {
-    for (const pending of this.askRequests.listPending()) {
-      if (pending.runId !== runId) continue;
-      const request = this.askRequests.resolve(pending.requestId, 'cancelled');
-      if (!request?.carrierMessageId) continue;
-      await this.feishu.updateCard(request.carrierMessageId, renderAskResolvedCard(request)).catch((error: unknown) => {
-        logger.warn({ requestId: request.requestId, error }, 'voided question card refresh failed');
-      });
-    }
-  }
+  residentWaitingFor(session: ActiveSession): string | null { return sweeps.residentWaitingFor(this, session); }
 
-  private async sweepRequestsOnce(): Promise<void> {
-    if (this.requestSweepInFlight) return;
-    this.requestSweepInFlight = true;
-    try {
-      await this.sweepApprovalRequests();
-      await this.sweepAskRequests();
-      await this.sweepAgentSends();
-      await this.sweepAgentCrons();
-      await this.sweepQuietRuns();
-    } finally {
-      this.requestSweepInFlight = false;
-    }
-  }
+  noteTerminalWait(session: ActiveSession, carded: boolean): Promise<string | null> { return sweeps.noteTerminalWait(this, session, carded); }
 
-  /**
-   * A run that shows no progress for a while gets a line on its card, and once a reminder in the
-   * thread, so a long command is told apart from a stuck run. Runs waiting on an approval or on an
-   * answer are not quiet, they are waiting for the user. Nothing is retried or stopped.
-   */
-  private async sweepQuietRuns(now = Date.now()): Promise<void> {
-    const waiting = new Set([...this.approvalRequests.listPending(), ...this.askRequests.listPending()].map((request) => request.runId));
-    for (const session of new Set(this.activeSessions.values())) {
-      if (session.state.agentId === 'system' || session.state.terminalState !== 'running' || session.state.stopState !== 'running') continue;
-      const carded = Boolean(session.runId && waiting.has(session.runId));
-      const onDialog = await this.noteTerminalWait(session, carded);
-      const { state } = session;
-      const quietMs = now - (state.lastProgressAt ?? session.startedAt);
-      const isQuiet = quietMs >= this.quietNoticeMs && !carded && !onDialog;
-      const minutes = isQuiet ? Math.max(1, Math.floor(quietMs / 60_000)) : undefined;
-      if (minutes !== state.quietMinutes) {
-        const { quietMinutes: _previous, ...rest } = state;
-        session.state = minutes ? { ...rest, quietMinutes: minutes } : rest;
-        void session.pipeline.flush(renderCard(session.state)).catch((error: unknown) => {
-          logger.warn({ scopeKey: session.scopeKey, error }, 'quiet run card refresh failed');
-        });
-      }
-      if (!minutes || session.quietReminded || quietMs < this.quietNoticeMs * 3) continue;
-      session.quietReminded = true;
-      const userOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
-      await this.feishu.replyText(
-        session.replyMessageId,
-        `<at user_id="${userOpenId}"></at> ⏳ ${session.agentId} 已经 ${minutes} 分钟没有新输出了。可能在跑耗时的命令, 也可能卡住了; 不想等就点运行卡上的停止。`,
-      ).catch((error: unknown) => logger.warn({ scopeKey: session.scopeKey, error }, 'quiet run reminder failed'));
-    }
-  }
+  sweepAskRequests(): Promise<void> { return sweeps.sweepAskRequests(this); }
 
-  /** What the run's resident claude waits on in its terminal; null for any other run. */
-  private residentWaitingFor(session: ActiveSession): string | null {
-    if (!this.residentClaudes || !session.runId || session.agentId !== 'claude-code') return null;
-    const userOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
-    return this.residentClaudes.waitingFor(this.residentClaudes.keyFor(userOpenId, session.threadId, this.botId), session.runId);
-  }
+  sweepApprovalRequests(): Promise<void> { return sweeps.sweepApprovalRequests(this); }
 
-  /**
-   * A dialog in claude's terminal that no card answers (a picker, a prompt of a session whose
-   * hooks do not reach the bot) goes on the run card, with one reminder in the thread. It has to
-   * be up over two sweeps: a permission prompt is up a moment before its card request arrives.
-   * Returns the dialog shown on the card.
-   */
-  private async noteTerminalWait(session: ActiveSession, carded: boolean): Promise<string | null> {
-    const dialog = carded ? null : this.residentWaitingFor(session);
-    const shown = dialog && session.waitSeen === dialog ? dialog : null;
-    session.waitSeen = dialog ?? undefined;
-    if ((session.state.waitingFor ?? null) !== shown) {
-      const { waitingFor: _previous, quietMinutes: _quiet, ...rest } = session.state;
-      session.state = shown ? { ...rest, waitingFor: shown } : rest;
-      void session.pipeline.flush(renderCard(session.state)).catch((error: unknown) => {
-        logger.warn({ scopeKey: session.scopeKey, error }, 'terminal wait card refresh failed');
-      });
-    }
-    if (shown && !session.waitReminded) {
-      session.waitReminded = true;
-      const userOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
-      await this.feishu.replyText(
-        session.replyMessageId,
-        `<at user_id="${userOpenId}"></at> ⏸ claude 在终端里等一个答复, 这里没有它的卡片 (详见运行卡)。主人可以发 /keys 用按键答, 或到电脑上答。`,
-      ).catch((error: unknown) => logger.warn({ scopeKey: session.scopeKey, error }, 'terminal wait reminder failed'));
-    }
-    return shown;
-  }
+  endRunOnDeny(session: ActiveSession, reason: string, clicked = false): Promise<void> { return sweeps.endRunOnDeny(this, session, reason, clicked); }
 
-  private async sweepAskRequests(): Promise<void> {
-    for (const request of this.askRequests.listPending()) {
-      if (request.status !== 'pending_dispatch') continue;
-      try {
-        const carrierMessageId = await this.feishu.replyCard(request.replyMessageId, renderAskCard(request));
-        this.askRequests.markDispatched(request.requestId, carrierMessageId);
-      } catch (error) {
-        // Nobody can answer a question that was not posted: let the agent ask in its reply instead.
-        this.askRequests.resolve(request.requestId, 'expired');
-        logger.error({ requestId: request.requestId, error }, 'question card dispatch failed');
-      }
-    }
-    for (const request of this.askRequests.expireOverdue()) {
-      if (!request.carrierMessageId) continue;
-      await this.feishu.updateCard(request.carrierMessageId, renderAskResolvedCard(request)).catch((error: unknown) => {
-        logger.warn({ requestId: request.requestId, error }, 'expired question card refresh failed');
-      });
-    }
-  }
+  private sweepStaleRuns(): Promise<void> { return staleRuns.sweepStaleRuns(this); }
 
-  private async sweepApprovalRequests(): Promise<void> {
-    for (const request of this.approvalRequests.listPending()) {
-      if (request.status !== APPROVAL_REQUEST_STATUS.PENDING_DISPATCH) continue;
-      try {
-        const approvalMessageId = await this.feishu.replyCard(request.replyMessageId, renderApprovalRequestCard(request));
-        const dispatched = this.approvalRequests.markDispatched(request.requestId, request.carrier ?? 'group_card', approvalMessageId);
-        writeApprovalAudit({ dataDir: this.alertDataDir, request: dispatched, phase: 'dispatched', nowIso: dispatched.createdAt });
-        // F22: 通知所有 allowed approvers。卡片本身已经渲染了 <at id=...>，
-        // 但 approval card 挂在 replyMessageId 下，只有 requester 会被 ping；让 notifier
-        // 用 home-group sendCard 再发一条让其他审批人真收到 @。
-        await this.approvalNotifier.notifyApprovers(dispatched).catch((notifyError) => {
-          logger.warn({ requestId: dispatched.requestId, notifyError }, 'approval approver notify failed');
-        });
-      } catch (approvalError) {
-        const failed = this.approvalRequests.resolve(request.requestId, {
-          status: APPROVAL_REQUEST_STATUS.FAILED_CLOSED,
-          reason: 'approval dispatch failed',
-          resolvedAt: new Date().toISOString(),
-        });
-        writeApprovalAudit({ dataDir: this.alertDataDir, request: failed, phase: 'resolved', nowIso: failed.resolvedAt });
-        logger.error({ requestId: request.requestId, approvalError }, 'approval gate card dispatch failed');
-      }
-    }
-
-    await this.closeUnawaitedApprovals();
-
-    // F22 countdown self-update: 对所有还在 PENDING_APPROVAL 的卡，每一次 sweep
-    // 都 patch 一次倒计时，让卡片始终显示剩余秒数，到点显示默认拒绝文案。失败不阻塞。
-    for (const request of this.approvalRequests.listPending()) {
-      if (request.status !== APPROVAL_REQUEST_STATUS.PENDING_APPROVAL) continue;
-      if (!request.carrierMessageId) continue;
-      try {
-        await this.feishu.updateCard(request.carrierMessageId, renderApprovalRequestCard(request));
-      } catch (countdownError) {
-        logger.warn({ requestId: request.requestId, countdownError }, 'approval countdown card refresh failed');
-      }
-    }
-
-    for (const request of this.approvalRequests.expireOverdue()) {
-      writeApprovalAudit({ dataDir: this.alertDataDir, request, phase: 'resolved', nowIso: request.resolvedAt });
-      const session = this.findActiveSessionByRunId(request.runId);
-      if (request.carrierMessageId) {
-        // 超时卡翻新为 resolved 文案，让审批人看到"已默认拒绝"，而不是一直 pending。
-        try {
-          await this.feishu.updateCard(request.carrierMessageId, renderApprovalResolvedCard(request));
-        } catch (patchError) {
-          logger.warn({ requestId: request.requestId, patchError }, 'approval expiry card refresh failed');
-        }
-      }
-      if (!session || request.anchor === APPROVAL_GATE_ANCHORS.TOOL_PERMISSION) continue;
-      // Expire = fail-closed deny: the run must not linger as a zombie holding the scopeKey busy check.
-      await this.endRunOnDeny(session, request.resolutionReason ?? 'approval timeout');
-    }
-  }
-
-  /**
-   * A denied (or expired) approval ends the run, as the approval card says. The card shows the
-   * reason; the runner is signalled to stop and the events-stream finally cleans the session up
-   * once it drains the terminal event. A deny someone clicked counts as a stop, not a failure, so
-   * it sends no "任务异常结束" alert; an expiry still does, since nobody may be watching.
-   */
-  private async endRunOnDeny(session: ActiveSession, reason: string, clicked = false): Promise<void> {
-    if (session.state.terminalState !== 'running' || session.state.stopState !== 'running') return;
-    session.state = { ...session.state, terminalState: 'error', errorMessage: reason, ...(clicked ? { stopState: 'stopping' as const } : {}) };
-    await session.pipeline.force(renderCard(session.state));
-    await this.stopSession(session);
-  }
-
-  private async sweepStaleRuns(): Promise<void> {
-    if (!this.runnerConfig || this.draining) return;
-    await this.sweepRequestsOnce();
-    if (this.staleRunSweepInFlight) return;
-    this.staleRunSweepInFlight = true;
-    try {
-      const botId = this.botId;
-      const now = Date.now();
-      const cards = this.store.listInflightCards(botId);
-      for (const card of cards) {
-        if (!card.runId) continue;
-        const activeSession = this.findActiveSessionByRunId(card.runId);
-        if (activeSession && activeSession.state.terminalState !== 'running') continue;
-        if ((activeSession && this.isFreshRunnerStartupSession(activeSession, now)) || this.isFreshRunnerStartupRun(card.runId, botId, now)) continue;
-        if (activeSession && this.isRunnerJustFinished(card.runId, botId, now)) continue;
-        if (this.judgeRunState(card.runId, botId) !== 'lost') continue;
-        activeSession?.eventsReader?.stop();
-
-        try {
-          const gate = this.reserveStaleSelfHeal(card);
-          if (gate.kind === 'blocked') {
-            await this.handleBlockedStaleSelfHeal(card, 'watchdog', gate.attempts, gate.shouldEscalate);
-            logger.warn({ runId: card.runId, attempts: gate.attempts, replyMessageId: card.replyMessageId }, 'watchdog stale-run auto-recovery disabled after attempt limit');
-            // Blocked escalation still tears the run down. If the runner is actually gone,
-            // drop the card now; if it is alive beyond the attempt limit, leave state so a
-            // human-approved retry has something to act on.
-            this.finalizeLostRun(activeSession, card, { pid: resolveCliPid(this.alertDataDir, card.runId) });
-            continue;
-          }
-
-          const stopResult = await this.bestEffortStopLostRun(card.runId);
-          this.reconcileLostCaptainRun(card.userOpenId, card.threadId, card.runId);
-          await this.feishu.updateCard(card.replyMessageId, renderWatchdogRecoveredCard(card.runId.slice(0, 12), card.runId));
-          await sendAdminAlert(
-            this.alertSink,
-            this.alertDataDir,
-            `watchdog auto-recovered stale run: ${card.runId} (attempt=${gate.attempts}/${STALE_SELF_HEAL_MAX_ATTEMPTS} signalSent=${stopResult.signalSent} stopSignalWritten=${stopResult.stopSignalWritten}${stopResult.pid ? ` pid=${stopResult.pid}` : ''})`,
-            'warn',
-          );
-          logger.info({ runId: card.runId, stopResult, replyMessageId: card.replyMessageId, attempts: gate.attempts }, 'watchdog auto-recovered stale run');
-          this.finalizeLostRun(activeSession, card, stopResult);
-        } catch (error) {
-          logger.error({ runId: card.runId, replyMessageId: card.replyMessageId, error }, 'watchdog stale-run recovery failed');
-          void sendAdminAlert(this.alertSink, this.alertDataDir, `watchdog stale-run recovery failed: ${card.runId}`, 'warn');
-          // Best-effort stop already ran (or pid-file lookup failed). Only drop the card once
-          // the runner is actually gone; a live runner must keep state so the scope stays armed.
-          const pid = resolveCliPid(this.alertDataDir, card.runId);
-          this.finalizeLostRun(activeSession, card, { pid });
-        }
-      }
-    } finally {
-      this.staleRunSweepInFlight = false;
-    }
-  }
-
-  private async stopSession(session: ActiveSession, reason: StopReason = 'user', options: { keepFollowUps?: boolean } = {}): Promise<void> {
+  async stopSession(session: ActiveSession, reason: StopReason = 'user', options: { keepFollowUps?: boolean } = {}): Promise<void> {
     // A shutdown is not the user calling the scope off: what is queued runs after the restart.
     if (!options.keepFollowUps && reason !== 'shutdown') this.dropFollowUps(session.scopeKey);
     if (session.run) {
@@ -3970,7 +3470,7 @@ export class EventHandler {
     })();
   }
 
-  private judgeRunState(runId: string, botId: string): 'resumed' | 'lost' {
+  judgeRunState(runId: string, botId: string): 'resumed' | 'lost' {
     const staleMs = parseInt(process.env['WB_HEARTBEAT_STALE_MS'] ?? '240000', 10);
     return judgeRunStatePure(botId, runId, { dataDir: this.alertDataDir, staleMs });
   }
