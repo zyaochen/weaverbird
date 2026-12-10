@@ -12,6 +12,8 @@ import type { AgentEvent, ErrorCode } from '../agent/types.js';
  *   `dequeue` / `remove` when claude takes it.
  * - `attachment` of type `queued_command`: a queued prompt claude took in the middle of a turn.
  * - `system` / `turn_duration`: written when a turn ends.
+ * - `system` / `local_command`: what a slash command claude ran itself printed, in
+ *   `<local-command-stdout>`; such a command writes no assistant record and no turn_duration.
  */
 
 export type TranscriptRecord = Record<string, unknown>;
@@ -123,6 +125,15 @@ export function apiErrorCode(message: string): ErrorCode {
   return 'crashed';
 }
 
+const LOCAL_OUTPUT = /<local-command-(?:stdout|stderr)>([\s\S]*?)<\/local-command-(?:stdout|stderr)>/g;
+const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
+
+/** What a slash command claude ran itself (/cost, /reload-plugins) printed: the whole of its answer. */
+export function localCommandOutput(content: unknown): string {
+  if (typeof content !== 'string') return '';
+  return [...content.matchAll(LOCAL_OUTPUT)].map((match) => match[1]!.replace(ANSI, '').trim()).filter(Boolean).join('\n');
+}
+
 export type TurnOutcome =
   | { kind: 'done' }
   | { kind: 'interrupted' }
@@ -149,6 +160,8 @@ export class TurnTracker {
   private apiError: string | null = null;
   private sawAssistant = false;
   private readonly openTools = new Set<string>();
+  /** Text has gone out: a local command's output after it starts a paragraph of its own. */
+  private wroteText = false;
 
   /** Our prompt queued behind a turn that is not ours; nothing is the turn's until claude takes it. */
   private behind: string | null = null;
@@ -221,6 +234,14 @@ export class TurnTracker {
       if (record['subtype'] === 'turn_duration' && record['isSidechain'] !== true && this.submitted && this.pending.length === 0) {
         this.ended = true;
       }
+      if (record['subtype'] === 'local_command' && this.submitted && this.behind === null) {
+        const output = localCommandOutput(record['content']);
+        if (output) {
+          const delta = this.wroteText ? `\n\n${output}` : output;
+          this.wroteText = true;
+          return [{ type: 'text', delta }];
+        }
+      }
       return [];
     }
     if (type === 'user') {
@@ -268,7 +289,10 @@ export class TurnTracker {
         return [];
       }
       const events = mapClaudeStreamEvent(record);
-      for (const event of events) if (event.type === 'tool_use' && !event.subagentId) this.openTools.add(event.id);
+      for (const event of events) {
+        if (event.type === 'tool_use' && !event.subagentId) this.openTools.add(event.id);
+        if (event.type === 'text') this.wroteText = true;
+      }
       return events;
     }
     return [];

@@ -11,6 +11,11 @@
 //                    Every approval is logged to approvals.log with what gave it.
 //   NOTIFY ...    -> answers, then a background task reports back as a turn of its own
 //   /panel        -> opens a panel (no transcript record) that Esc closes
+//   /reload-plugins -> a command it runs itself: a local_command record with what it printed, no answer
+//   /other ...    -> "Unknown command" on the screen only, with no transcript record
+// A slash command alone in the input box gets a list of commands above it, as claude shows one:
+// those starting with what was typed, else those with its first letter in the name. Enter runs
+// the first of the list, whatever was typed. Backspace takes a character back.
 //   NOBRACKETS .. -> answers, then turns bracketed paste off, as claude may in the middle of a session
 // Like claude, Enter after a backslash is a line break, and a line feed is one too.
 // A prompt typed while a turn runs is queued and answered as its own turn after it.
@@ -60,6 +65,26 @@ let timer = null;
 let dialog = null;
 const queue = [];
 const delay = Number(process.env.FAKE_DELAY_MS ?? 300);
+const COMMANDS = ['/clear', '/panel', '/reload-plugins', '/compact'];
+// What the list on the screen was drawn for.
+let listedFor = '';
+
+function matching(typed) {
+  const prefixed = COMMANDS.filter((name) => name.startsWith(typed));
+  return prefixed.length > 0 ? prefixed : COMMANDS.filter((name) => name.includes(typed[1] ?? ' '));
+}
+
+function drawInput() {
+  if (input === listedFor) return;
+  if (/^\/[^\s/]\S*$/.test(input)) {
+    const names = matching(input);
+    const list = names.length > 0 ? names.map((name) => `  ${name.padEnd(30)}  does ${name.slice(1)}`).join('\r\n') : `  No commands match "${input}"\r\n`;
+    process.stdout.write(`\r\n\r\n${list}\r\n${'─'.repeat(40)}\r\n❯ ${input}`);
+  } else if (listedFor && input === '') {
+    process.stdout.write('\r\n❯ ');
+  }
+  listedFor = /^\/[^\s/]\S*$/.test(input) ? input : '';
+}
 
 function finishTurn(prompt, withDuration) {
   const id = `msg_${randomUUID()}`;
@@ -105,6 +130,18 @@ function startTurn(prompt) {
     process.stdout.write('\r\nStatus panel\r\n  Esc to close\r\n');
     return;
   }
+  if (prompt === '/reload-plugins') {
+    write({ type: 'user', isMeta: true, message: { role: 'user', content: '<local-command-caveat>Caveat: generated while running local commands.</local-command-caveat>' } });
+    write({ type: 'user', message: { role: 'user', content: '<command-name>/reload-plugins</command-name>\n<command-message>reload-plugins</command-message>\n<command-args></command-args>' } });
+    write({ type: 'system', subtype: 'local_command', content: '<local-command-stdout>\u001b[1mReloaded:\u001b[22m 0 plugins</local-command-stdout>', isMeta: false });
+    setStatus('idle');
+    process.stdout.write('\r\n❯ ');
+    return;
+  }
+  if (prompt.startsWith('/') && !COMMANDS.includes(prompt.split(/\s/)[0])) {
+    process.stdout.write(`\r\n⏺ Unknown command: ${prompt.split(/\s/)[0]}\r\n\r\n❯ `);
+    return;
+  }
   busy = true;
   setStatus('busy');
   write({ type: 'user', message: { role: 'user', content: prompt } });
@@ -127,8 +164,10 @@ function startTurn(prompt) {
 }
 
 function submit() {
-  const prompt = input;
+  // The first of the list is what runs.
+  const prompt = listedFor && input === listedFor ? matching(input)[0] ?? input : input;
   input = '';
+  listedFor = '';
   if (!prompt.trim()) return;
   if (busy) {
     queue.push(prompt);
@@ -188,6 +227,7 @@ process.stdin.on('data', (chunk) => {
       lastCtrlC = Date.now();
       continue;
     }
+    if (ch === '\x7f') { input = input.slice(0, -1); continue; }
     if (ch === '\x1b') {
       if (busy && timer) {
         clearTimeout(timer);
@@ -200,6 +240,7 @@ process.stdin.on('data', (chunk) => {
     }
     input += ch;
   }
+  if (!dialog && trusted) drawInput();
   if (input === '/exit') {
     rmSync(statePath, { force: true });
     process.exit(0);

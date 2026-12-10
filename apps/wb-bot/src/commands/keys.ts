@@ -49,14 +49,16 @@ export function screenBottom(screen: string, lines = SCREEN_LINES): string {
 
 /**
  * `stamp` goes into every button, so that two presses of one key on two renderings of the card
- * are two callbacks to tell apart, and one callback delivered twice is one key.
+ * are two callbacks to tell apart, and one callback delivered twice is one key. `onDialog` false:
+ * claude shows nothing a key would answer, and the card says where a key goes then.
  */
-export function renderKeypadCard(screen: string, stamp: number, pressed?: string): Record<string, unknown> {
+export function renderKeypadCard(screen: string, stamp: number, pressed?: string, onDialog: boolean | null = null): Record<string, unknown> {
   const bottom = screenBottom(screen);
+  const idle = onDialog === false ? ' claude 现在没有弹确认框或选择框: 按键会落进它的输入框, 下一条消息发出前会清掉。' : '';
   const elements: Array<Record<string, unknown>> = [
     { tag: 'markdown', content: bottom ? `\`\`\`\n${bottom}\n\`\`\`` : '(画面是空的)' },
     ...ROWS.map((row) => buttonRow(row.map((name) => callbackButton(KEYS[name]!.label, { action: RESIDENT_KEY_ACTION, requestId: `${name}:${stamp}` })))),
-    { tag: 'markdown', content: `${pressed ? `刚按了 ${pressed}。` : ''}每按一下就是在 claude 的终端里按一个键, 画面是按键后的样子; 只有发 /keys 的人能按。`, text_size: 'notation' },
+    { tag: 'markdown', content: `${pressed ? `刚按了 ${pressed}。` : ''}每按一下就是在 claude 的终端里按一个键, 画面是按键后的样子; 只有发 /keys 的人能按。${idle}`, text_size: 'notation' },
   ];
   return {
     schema: '2.0',

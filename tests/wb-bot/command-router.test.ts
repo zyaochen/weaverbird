@@ -45,7 +45,8 @@ describe('command router', () => {
     // On claude an unknown slash command is claude's own (/compact, skills); elsewhere it is an error.
     await expect(runCommand('/nope', ctx())).resolves.toBeNull();
     store.setCurrentAgent('default', 'u1', 't1', 'codex');
-    await expect(runCommand('/nope', ctx())).resolves.toContain('未知命令 /nope');
+    await expect(runCommand('/nope', ctx())).resolves.toContain('未知命令 /nope, 支持的命令: /use ');
+    await expect(runCommand('/adop', ctx())).resolves.toContain('未知命令 /adop (是不是想发 /adopt?), 支持的命令: ');
   });
 
   it('rejects protected cwd targets and explains why', async () => {

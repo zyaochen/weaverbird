@@ -138,6 +138,8 @@ export class ResidentClaudes {
   async typeAhead(key: string, text: string): Promise<void> {
     const record = this.record(key);
     if (!record || !(await this.alive(record))) throw new Error('claude is not running');
+    // A key from a /keys card may sit in the input box, and it cannot be cleared while claude works.
+    if (record.dirty) throw new Error("claude's input box may hold a leftover");
     const { tmux, target } = this.paneOf(record);
     const pid = record.claudePid;
     let announced = false;
@@ -162,6 +164,7 @@ export class ResidentClaudes {
     });
     if (outcome.typed) return;
     takeBack();
+    if (outcome.reason === 'no-command') throw new Error('claude has no such slash command');
     throw new Error(outcome.reason === 'dialog' ? 'claude is waiting on a dialog' : 'claude is not reading input');
   }
 
@@ -236,14 +239,28 @@ export class ResidentClaudes {
   }
 
   /**
+   * Whether the conversation's claude shows a dialog a key would answer; false when it reads
+   * prompts or works, null when it is not running or its version does not say.
+   */
+  onDialog(key: string): boolean | null {
+    const pid = this.record(key)?.claudePid;
+    const status = pid ? readClaudeProcessState(pid)?.status : undefined;
+    return status === undefined ? null : status === 'waiting';
+  }
+
+  /**
    * Presses one key in the conversation's claude, as someone at its terminal would: it answers
-   * whatever claude shows. False when that claude is not running.
+   * whatever claude shows. With no dialog up the key lands in claude's input box (a digit, a
+   * prompt recalled with ↑), which is then cleared before the next prompt goes in. False when
+   * that claude is not running.
    */
   async pressKey(key: string, tmuxKey: string): Promise<boolean> {
     const record = this.record(key);
     if (!record || !(await this.alive(record))) return false;
     const { tmux, target } = this.paneOf(record);
+    const onDialog = this.onDialog(key) === true;
     await tmux.sendKeys(target, tmuxKey);
+    if (!onDialog) updateResidentRecord(this.paths.dir, key, { dirty: true });
     return true;
   }
 

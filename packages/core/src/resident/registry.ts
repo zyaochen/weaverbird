@@ -32,7 +32,7 @@ export type ResidentRecord = {
   lastUsedAt: number;
   /** The turn running now, or the last one. */
   turn: ResidentTurn | null;
-  /** Esc may have put an unanswered prompt back into claude's input box. */
+  /** claude's input box may hold a leftover: a prompt Esc put back, or a key pressed with no dialog up. */
   dirty?: boolean;
   /**
    * A claude the user runs in their own tmux, taken over with /adopt: `pane` is its tmux pane id

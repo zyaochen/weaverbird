@@ -2,7 +2,7 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { apiErrorCode, contextWindowOf, TranscriptReader, TurnTracker, type TranscriptRecord } from '../../packages/core/src/resident/transcript.js';
+import { apiErrorCode, contextWindowOf, localCommandOutput, TranscriptReader, TurnTracker, type TranscriptRecord } from '../../packages/core/src/resident/transcript.js';
 import { detectSetupPage, detectStartupDialog, launchHash } from '../../packages/core/src/resident/session.js';
 import { parseResidentTurnArgs, residentTurnArgs } from '../../packages/core/src/resident/resident-turn-main.js';
 import {
@@ -218,6 +218,38 @@ describe('TurnTracker', () => {
     expect(tracker.submitted).toBe(false);
     tracker.push({ type: 'queue-operation', operation: 'enqueue', content: 'hello' });
     expect(tracker.submitted).toBe(true);
+  });
+
+  it('shows what a command claude ran itself printed', () => {
+    const command = user('<command-name>/reload-plugins</command-name>\n<command-message>reload-plugins</command-message>\n<command-args></command-args>');
+    const printed = (content: string): TranscriptRecord => ({ type: 'system', subtype: 'local_command', content, isMeta: false });
+    const tracker = new TurnTracker();
+    // Of a command run before this turn.
+    expect(tracker.push(printed('<local-command-stdout>old</local-command-stdout>'))).toEqual([]);
+    tracker.push(command);
+    expect(tracker.submitted).toBe(true);
+    expect(tracker.push(printed('<local-command-stdout>\u001b[1mReloaded:\u001b[22m 0 plugins · 6 agents</local-command-stdout>'))).toEqual([
+      { type: 'text', delta: 'Reloaded: 0 plugins · 6 agents' },
+    ]);
+    expect(tracker.push(printed('<local-command-stdout></local-command-stdout>'))).toEqual([]);
+    expect(tracker.push(printed('<local-command-stderr>no such plugin</local-command-stderr>'))).toEqual([{ type: 'text', delta: '\n\nno such plugin' }]);
+    expect(tracker.ended).toBe(false);
+
+    const afterAnswer = new TurnTracker();
+    afterAnswer.push(user('hi'));
+    afterAnswer.push(assistant('m1', [{ type: 'text', text: 'hello' }]));
+    expect(afterAnswer.push(printed('<local-command-stdout>done</local-command-stdout>'))).toEqual([{ type: 'text', delta: '\n\ndone' }]);
+
+    expect(localCommandOutput('<local-command-stdout> a \n</local-command-stdout><local-command-stderr>b</local-command-stderr>')).toBe('a\nb');
+    expect(localCommandOutput('<command-name>/cost</command-name>')).toBe('');
+    expect(localCommandOutput([{ type: 'text', text: 'x' }])).toBe('');
+  });
+
+  it('takes nothing a command printed in the turn our prompt queued behind', () => {
+    const tracker = new TurnTracker();
+    tracker.expectBehind('Which word?');
+    tracker.push({ type: 'queue-operation', operation: 'enqueue', content: 'Which word?' });
+    expect(tracker.push({ type: 'system', subtype: 'local_command', content: '<local-command-stdout>Compacted</local-command-stdout>' })).toEqual([]);
   });
 
   it('ends as interrupted on the Esc marker', () => {
