@@ -11,6 +11,7 @@ import { commandExists, splitCommand } from '../agent-registry.js';
 import { loadBotEnvFromFile, type BotConfig } from '../config/bot-env.js';
 import { botEnvPath } from '../config/config-paths.js';
 import { claudeBackendSetting, resolveTmux } from '../resident/manager.js';
+import { readResidentCheckState } from '../resident/self-check.js';
 import { createLarkBotIdentityFetcher, type BotIdentity } from '../feishu/bot-identity.js';
 import { SETUP_PAGES } from '../feishu/error-text.js';
 import { CWD_DENYLIST, validateCwd } from '../security/cwd-guard.js';
@@ -311,7 +312,9 @@ export async function runDoctorChecks(botId: string, deps: DoctorDeps): Promise<
     }
     results.push(...checkAgents(config, deps.commandExists));
     results.push(checkClaudeBackend(config, deps.commandExists));
-    if (deps.probeResident) results.push(await checkResidentProbe(config, config.extraEnv['WB_DATA_DIR']?.trim() || deps.dataDir, deps));
+    const dataDir = config.extraEnv['WB_DATA_DIR']?.trim() || deps.dataDir;
+    if (deps.probeResident) results.push(await checkResidentProbe(config, dataDir, deps));
+    else results.push(...lastSelfCheck(config, dataDir, botId));
     results.push(checkAllowlist(config));
     if (config.defaultCwd) {
       const cwd = validateCwd(config.defaultCwd, [config.defaultCwd], CWD_DENYLIST);
@@ -366,12 +369,30 @@ function larkClient(appId: string, appSecret: string): Lark.Client {
   return new Lark.Client({ appId, appSecret, loggerLevel: Lark.LoggerLevel.error });
 }
 
+const pad = (value: number) => String(value).padStart(2, '0');
+
+/** The check the bot ran by itself when it last met a new claude version; no row before the first one. */
+function lastSelfCheck(config: BotConfig, dataDir: string, botId: string): CheckResult[] {
+  if (!config.agentAllowed.includes('claude-code')) return [];
+  if (claudeBackendSetting({ WB_CLAUDE_BACKEND: config.extraEnv['WB_CLAUDE_BACKEND'] ?? process.env['WB_CLAUDE_BACKEND'] }) === 'print') return [];
+  const state = readResidentCheckState(dataDir, botId);
+  if (!state) return [];
+  const at = new Date(state.checkedAt);
+  const when = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
+  return [{
+    name: '常驻自检',
+    status: state.status,
+    detail: `bot 在 ${when} 对 claude ${state.version} 自己跑的一轮: ${state.detail}`,
+    notes: [...state.notes, `现在重跑一轮: wb-bot doctor --bot ${botId} --resident`],
+  }];
+}
+
 /** The probe on a tmux server and in files of its own, both gone afterwards. */
-async function probeResident(input: ResidentProbeInput): Promise<ResidentProbe> {
+export async function probeResident(input: ResidentProbeInput, socket = `wb-doctor-${process.pid}`): Promise<ResidentProbe> {
   const dir = mkdtempSync(join(tmpdir(), 'wb-doctor-'));
   try {
     return await probeResidentClaude({
-      socket: `wb-doctor-${process.pid}`,
+      socket,
       tmuxBin: resolveTmux({ ...process.env, WB_TMUX_BIN: input.tmux }) ?? input.tmux,
       dir,
       cwd: input.cwd,

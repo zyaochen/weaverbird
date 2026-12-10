@@ -57,7 +57,9 @@ wb-bot doctor · bot default
 ✅ 常驻自检           起 claude 0.9s, 跑一轮 3.6s, 答复「pong」
 ```
 
-`claude` 没登录或者停在首次设置页时，这一行会写它停在哪一页，并附上当时的终端画面。升级 `claude` 或 tmux 之后也值得跑一次。
+`claude` 没登录或者停在首次设置页时，这一行会写它停在哪一页，并附上当时的终端画面。升级 tmux 之后值得再跑一次。
+
+升级 `claude` 之后不用手动跑。bot 起的 `claude` 报出一个它没查过的版本时，bot 会在一分钟内自己跑同样的一轮，也用掉一次很短的对话。通过只记日志；没通过或有提醒时私聊每位主人一次，写明哪一步不对。没通过的版本每 6 小时重查一次，之后通过了会再说一声。最近一次的结果写在不带 `--resident` 的 `wb-bot doctor` 里。不想让它自己跑，设 `WB_RESIDENT_SELFCHECK=0`。
 
 启动后，在飞书里私聊机器人，发：
 
@@ -305,6 +307,7 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `WB_UPDATE_CHECK` | 开 | 设为 `0` 时不查新版本 |
 | `WB_CLAUDE_BACKEND` | 无（常驻在 tmux 里） | 设为 `print` 时每条消息跑一次 `claude -p`；没装 tmux 时也是这样 |
 | `WB_RESIDENT_MAX` / `WB_RESIDENT_IDLE_MINUTES` | `8` / `120` | 最多同时常驻几个 `claude`，空闲多少分钟后关掉 |
+| `WB_RESIDENT_SELFCHECK` | 开 | 设为 `0` 时，bot 见到新版本的 `claude` 不自己跑常驻自检 |
 | `WB_TMUX_BIN` | `tmux` | tmux 命令，不在 PATH 上时写绝对路径 |
 | `WB_TERMINAL` | 开 | 设为 `0` 时不开网页终端，运行卡上没有「看终端」 |
 | `WB_TERMINAL_HOST` / `WB_TERMINAL_PORT` | `127.0.0.1` / `7690` | 网页终端监听的地址和端口；`0.0.0.0` 让局域网能访问 |
@@ -332,7 +335,7 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 - **上下文比例不一定显示，订阅额度不显示。** 「上下文 45.2k」后面的百分比要知道窗口有多大才算得出：用 `/model`、`WB_CLAUDE_COMMAND` 里的 `--model` 或环境变量 `ANTHROPIC_MODEL` 指定了模型时按 200k 算，模型名以 `[1m]` 结尾或上下文已经超过 200k 时按 1M 算；模型由 `claude` 自己或包装脚本选时两种都有可能，只显示 token 数。5 小时和 7 天的订阅额度还剩多少，卡片上不显示；额度用完时卡片会写「⏳ 额度用完了」，下面是 `claude` 的原话，有恢复时间的话在里面。`claude -p` 的回合没有上下文这一项。
 - **命令名的核对，读的是终端画面。** bot 认的是 `claude` 2.1.162 的候选列表样式；读不出列表时照原样发出。带参数的命令 `claude` 不出候选列表，打错时 bot 把它在终端里答的那行 `Unknown command` 放到卡片上。`claude` 不在候选列表里显示的命令，不能单独发。这部分用真实的 `claude` 在 tmux 里核对过，飞书里还没有真机测过。
 
-- **常驻自检查的是装的 `claude` 和 tmux，不是整条链路。** `doctor --resident` 用 `WB_CLAUDE_COMMAND` 原样的命令、在你跑 `doctor` 的这个 shell 的环境里起 `claude`，不带 bot 平时加的 hook 和权限模式，也不经过飞书。它通过，说明 `claude` 能在 tmux 里起来、收下粘贴的消息、写出 bot 认得的会话记录；权限卡、运行卡和装成服务后的环境（PATH、登录状态可能和这个 shell 不同）它查不到。自检的 `claude` 跑在 `<数据目录>/doctor-probe` 里，第一次会代答一次「信任这个目录」。
+- **常驻自检查的是装的 `claude` 和 tmux，不是整条链路。** `doctor --resident` 用 `WB_CLAUDE_COMMAND` 原样的命令、在你跑 `doctor` 的这个 shell 的环境里起 `claude`，不带 bot 平时加的 hook 和权限模式，也不经过飞书。它通过，说明 `claude` 能在 tmux 里起来、收下粘贴的消息、写出 bot 认得的会话记录；权限卡、运行卡和装成服务后的环境（PATH、登录状态可能和这个 shell 不同）它查不到。bot 自己跑的那一轮用的是服务的环境，PATH 和登录状态查得到，hook、权限卡和飞书仍然不经过；它只在 `claude` 的版本号变了时跑，只升级 tmux 不会触发。自检的 `claude` 跑在 `<数据目录>/doctor-probe` 里，第一次会代答一次「信任这个目录」。
 - **网页终端的链接拿到就能看。** 链接本身就是凭证，12 小时内谁拿到谁能看这个对话的终端画面，别转发。开到局域网时走的是明文 HTTP，同一网络里的人能截获链接和画面；要在外网看，自己放到带 HTTPS 的反向代理后面，并设 `WB_TERMINAL_URL`。
 - **接管的 `claude` 是你自己开的那个。** bot 不会关它、重启它，也不改它的启动参数，所以 `/model`、`/effort`、`/mode` 对它不起作用，`wb-bot send` 和 `wb-bot cron` 在它里面也用不了。没运行 `wb-bot hooks install` 时，它的权限确认只在电脑上的终端里出现，飞书这边会一直等。窗格关掉后，下一条消息改由 bot 自己的 `claude` 接着这个会话；会话里一条消息都还没有时接不上，会报找不到会话。
 - **`/adopt` 接上后，对话的工作目录跟着换。** Claude Code 按目录找会话，所以接上别的目录的会话时，这个对话的 `/cwd` 会切到那个目录，`/etc`、`~/.ssh` 这类受保护的目录除外。接上之后两边是同一个会话，不要同时在电脑和飞书里用；会话刚写过（2 分钟内）时卡片上会提醒它可能还开着。

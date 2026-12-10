@@ -71,6 +71,8 @@ import { addedLine, createTask, describeTask, removeTask, scheduleLabel } from '
 import { isMissingClaudeSession, restoreLegacyClaudeSession } from './claude-session-files.js';
 import { residentTurnArgs, residentTurnMainPath } from '../../../../packages/core/src/resident/resident-turn-main.js';
 import { claudeBackendSetting, residentIdleMinutes, residentMax, resolveTmux, ResidentClaudes } from '../resident/manager.js';
+import { ResidentSelfCheck } from '../resident/self-check.js';
+import { botResidentProbe } from '../resident/self-check-run.js';
 import { loadTerminalSecret, TerminalServer, terminalSecretPath, terminalSettings } from '../terminal/server.js';
 import type { ResidentRecord } from '../../../../packages/core/src/resident/registry.js';
 import type { SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
@@ -101,7 +103,7 @@ import { logSink } from '../boot/log-sink.js';
 import { writeStopSignal, type StopReason } from '../../../../packages/core/src/runner/stop-signal.js';
 import { UPGRADE_RESTART_TIMEOUT_MS, type ChatUpgradeDeps } from '../commands/upgrade.js';
 import { defaultUpgradeDeps, runsUnderServiceManager } from '../upgrade/upgrade.js';
-import { pendingUpdateNotice } from '../upgrade/update-notice.js';
+import { noticeRecipients, pendingUpdateNotice } from '../upgrade/update-notice.js';
 import { runningVersion } from '../upgrade/version.js';
 import { requestIdleRestart } from '../service-restart.js';
 
@@ -784,6 +786,7 @@ export class EventHandler {
   /** Claudes kept running in tmux (WB_CLAUDE_BACKEND, default); absent when claude runs as `claude -p`. */
   private readonly residentClaudes?: ResidentClaudes;
   private residentReapTimer: ReturnType<typeof setInterval> | null = null;
+  private residentSelfCheck: ResidentSelfCheck | null = null;
   private sideTurnTimer: ReturnType<typeof setInterval> | null = null;
   /** Read-only web view of the resident claudes (WB_TERMINAL_*). */
   private terminal: TerminalServer | null = null;
@@ -852,6 +855,13 @@ export class EventHandler {
     }
   }
 
+  /** A claude version the bot has not checked the resident backend against gets one check. */
+  private checkClaudeVersions(resident: ResidentClaudes): void {
+    for (const version of resident.claudeVersions()) {
+      this.residentSelfCheck?.observe(version).catch((error: unknown) => logger.warn({ version, error }, 'resident self-check failed'));
+    }
+  }
+
   /** Resident claudes unless WB_CLAUDE_BACKEND=print or tmux is missing; then each message runs `claude -p`. */
   private startResidentClaudes(): ResidentClaudes | undefined {
     if (claudeBackendSetting() !== 'resident') return undefined;
@@ -865,7 +875,19 @@ export class EventHandler {
       .then((orphans) => { if (orphans.length > 0) logger.info({ orphans }, 'stopped resident claudes no record knows about'); })
       .catch((error: unknown) => logger.warn({ error }, 'resident claude reconcile failed'));
     const idleMs = residentIdleMinutes() * 60_000;
+    const { probe, abort } = botResidentProbe({ dataDir: this.alertDataDir, botId: this.botId, tmuxBin });
+    this.residentSelfCheck = new ResidentSelfCheck({
+      dataDir: this.alertDataDir,
+      botId: this.botId,
+      env: process.env,
+      probe,
+      abort,
+      send: (openId, text) => this.sendDirectMessage(openId, text),
+      recipients: noticeRecipients(process.env),
+      log: logger,
+    });
     this.residentReapTimer = setInterval(() => {
+      this.checkClaudeVersions(resident);
       const activeRunIds = new Set([...this.activeSessions.values()].flatMap((session) => (session.runId ? [session.runId] : [])));
       resident.reap(idleMs, activeRunIds)
         .then((stopped) => { if (stopped.length > 0) logger.info({ stopped }, 'stopped idle resident claudes'); })
@@ -970,6 +992,8 @@ export class EventHandler {
       clearInterval(this.residentReapTimer);
       this.residentReapTimer = null;
     }
+    this.residentSelfCheck?.stop();
+    this.residentSelfCheck = null;
     if (this.sideTurnTimer) {
       clearInterval(this.sideTurnTimer);
       this.sideTurnTimer = null;

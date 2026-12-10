@@ -45,6 +45,8 @@ export type ProbeStart =
     status?: string;
     /** What tmux says of bracketed paste; null when it cannot tell (before tmux 3.7). */
     bracketedPaste: boolean | null;
+    /** The version claude's state file names; absent on versions that do not write it. */
+    version?: string;
   }
   | { ok: false; message: string; screen: string };
 
@@ -114,6 +116,7 @@ export async function probeResidentClaude(options: ProbeOptions): Promise<Reside
       ok: true,
       ms: clock.now() - startedAt,
       ...(state.status ? { status: state.status } : {}),
+      ...(state.version ? { version: state.version } : {}),
       bracketedPaste: await tmux.bracketedPaste(paneTarget(NAME)),
     };
     transcript = transcriptPath(state.cwd, state.sessionId);

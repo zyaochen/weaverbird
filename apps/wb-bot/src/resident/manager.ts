@@ -209,6 +209,17 @@ export class ResidentClaudes {
     return stopped;
   }
 
+  /** The versions of the claudes the bot started that are running now. An adopted claude may be another install. */
+  claudeVersions(): string[] {
+    const versions = new Set<string>();
+    for (const record of listResidentRecords(this.paths.dir)) {
+      if (record.adopted || record.claudePid === null) continue;
+      const version = readClaudeProcessState(record.claudePid)?.version;
+      if (version) versions.add(version);
+    }
+    return [...versions];
+  }
+
   /** At startup: stops claudes on the bot's tmux server that no record knows about. */
   async reconcile(): Promise<string[]> {
     const known = new Set(listResidentRecords(this.paths.dir).map((record) => record.name));

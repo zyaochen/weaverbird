@@ -43,6 +43,8 @@ export type ClaudeProcessState = {
   /** With `waiting`: what the dialog is. */
   waitingFor?: string;
   updatedAt?: number;
+  /** The claude that wrote the file, e.g. `2.1.162`. */
+  version?: string;
 };
 
 export function readClaudeProcessState(pid: number, env: NodeJS.ProcessEnv = process.env): ClaudeProcessState | null {
@@ -58,6 +60,7 @@ export function readClaudeProcessState(pid: number, env: NodeJS.ProcessEnv = pro
       ...(typeof raw['status'] === 'string' ? { status: raw['status'] } : {}),
       ...(typeof raw['waitingFor'] === 'string' ? { waitingFor: raw['waitingFor'] } : {}),
       ...(typeof raw['updatedAt'] === 'number' ? { updatedAt: raw['updatedAt'] } : {}),
+      ...(typeof raw['version'] === 'string' && raw['version'] ? { version: raw['version'] } : {}),
     };
   } catch {
     // being rewritten

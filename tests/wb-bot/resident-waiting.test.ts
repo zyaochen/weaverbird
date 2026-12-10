@@ -47,6 +47,26 @@ describe('what a resident claude waits on', () => {
   });
 });
 
+describe('the claude versions a bot runs', () => {
+  it('are those of the claudes it started, not of one it took over', () => {
+    const resident = new ResidentClaudes(join(root, 'data'), 'default', 'tmux');
+    const base = { cwd: '/repo', launchHash: 'h', sessionId: 's1', createdAt: 1, lastUsedAt: 1, turn: null };
+    writeResidentRecord(resident.paths.dir, { ...base, key: 'a', name: 'wb-a', claudePid: 4301 });
+    writeResidentRecord(resident.paths.dir, { ...base, key: 'b', name: 'wb-b', claudePid: 4302 });
+    writeResidentRecord(resident.paths.dir, { ...base, key: 'c', name: 'wb-c', claudePid: 4303 });
+    writeResidentRecord(resident.paths.dir, { ...base, key: 'd', name: 'wb-d', claudePid: 4304, adopted: { socket: 'default', pane: '%1' } });
+    writeResidentRecord(resident.paths.dir, { ...base, key: 'e', name: 'wb-e', claudePid: null });
+    claudeState(4301, { status: 'idle', version: '2.1.162' });
+    claudeState(4302, { status: 'busy', version: '2.1.162' });
+    claudeState(4303, { status: 'idle' });
+    claudeState(4304, { status: 'idle', version: '2.0.9' });
+    expect(resident.claudeVersions()).toEqual(['2.1.162']);
+
+    claudeState(4303, { status: 'idle', version: '2.2.0' });
+    expect(resident.claudeVersions().sort()).toEqual(['2.1.162', '2.2.0']);
+  });
+});
+
 describe('a key pressed in a resident claude', () => {
   /** A tmux that has every session and logs what it is asked to do. */
   function loggingTmux(): { bin: string; calls: () => string[] } {
