@@ -76,6 +76,7 @@ import type { ResidentRecord } from '../../../../packages/core/src/resident/regi
 import type { SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
 import { claudeHooksInstalled } from '../cli/hooks.js';
 import { RESIDENT_KEY_ACTION, keypadKey, renderKeypadCard } from '../commands/keys.js';
+import { nearBotCommand } from '../commands/near-miss.js';
 import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, adoptListing, adoptLiveSession, adoptLocalSession, renderAdoptCard, sessionTitle, type LiveSession } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromForm, answersFromOption, answersFromText, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import { toChatTopicKey } from './topic-key.js';
@@ -2624,6 +2625,9 @@ export class EventHandler {
     const level = this.consentLevelFor(event.userOpenId, event.threadId, agentId);
     if (!this.owners.isOwner(event.userOpenId)) notices.push('你不是这个机器人的主人, agent 只读不改');
     else if (level === 'plan-only' && this.claudeConsentLevel !== 'plan-only') notices.push('这个对话是 plan 模式, 只出方案不动手; /mode default 恢复');
+    // Not a command of the bot, so it is handled as one of claude's; it may be a typo of one.
+    const near = agentId === 'claude-code' ? nearBotCommand(event.text) : null;
+    if (near) notices.push(`weaverbird 没有 ${event.text.trim().split(/\s+/)[0]} 这条命令, 按 claude 的命令处理; 想发的如果是 ${near}, 请重发`);
     return notices.length > 0 ? { notices } : {};
   }
 
@@ -3862,12 +3866,13 @@ export class EventHandler {
       await this.replySystemCard(event.messageId, '这个机器人的 claude 不是常驻在终端里的 (WB_CLAUDE_BACKEND=print 或没有 tmux), 没有可以按键的画面');
       return;
     }
-    const screen = await resident.screenText(resident.keyFor(event.userOpenId, event.threadId, this.botId));
+    const residentKey = resident.keyFor(event.userOpenId, event.threadId, this.botId);
+    const screen = await resident.screenText(residentKey);
     if (screen === null) {
       await this.replySystemCard(event.messageId, '这个对话现在没有在跑的 claude 终端, 发一条消息它才会启动');
       return;
     }
-    const cardId = await this.feishu.replyCard(event.messageId, renderKeypadCard(screen, Date.now()));
+    const cardId = await this.feishu.replyCard(event.messageId, renderKeypadCard(screen, Date.now(), undefined, resident.onDialog(residentKey)));
     rememberBounded(this.keypadCards, cardId, { userOpenId: event.userOpenId, threadId: event.threadId });
   }
 
@@ -3888,7 +3893,7 @@ export class EventHandler {
     }
     const screen = await resident.screenText(residentKey);
     if (screen === null) return { toast: { type: 'info', content: '这个对话的 claude 已经不在跑了' } };
-    const card = renderKeypadCard(screen, Date.now(), key.tmux === null ? undefined : key.label);
+    const card = renderKeypadCard(screen, Date.now(), key.tmux === null ? undefined : key.label, resident.onDialog(residentKey));
     return { toast: { type: 'success', content: key.tmux === null ? '已刷新' : `已按 ${key.label}` }, card: { type: 'raw', data: card } };
   }
 

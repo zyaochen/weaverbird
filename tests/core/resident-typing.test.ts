@@ -1,16 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import type { ClaudeProcessState } from '../../packages/core/src/resident/claude-files.js';
 import { Tmux, type TmuxRunner } from '../../packages/core/src/resident/tmux.js';
-import { dialogOnScreen, inputBlocked, pasteSettleMs, typeIntoClaude } from '../../packages/core/src/resident/typing.js';
+import { bareSlashCommand, dialogOnScreen, inputBlocked, pasteSettleMs, slashMenu, typeIntoClaude } from '../../packages/core/src/resident/typing.js';
 
-/** A tmux that records what is sent to the pane; `flag` is bracket_paste_flag, `screen` what capture-pane prints. */
-function fakeTmux(options: { flag?: string; screen?: string } = {}) {
+/**
+ * A tmux that records what is sent to the pane; `flag` is bracket_paste_flag, `screen` what
+ * capture-pane prints, `screens` what it prints from one capture to the next (the last one stays).
+ */
+function fakeTmux(options: { flag?: string; screen?: string; screens?: string[] } = {}) {
   const sent: string[] = [];
   const pasted: Array<{ text: string; command: string }> = [];
+  const screens = [...(options.screens ?? [])];
+  const counts = { captures: 0 };
   let buffer = '';
   const runner: TmuxRunner = async (args, input) => {
     if (args[0] === 'display-message') return { code: 0, stdout: `${options.flag ?? '1'}\n`, stderr: '' };
-    if (args[0] === 'capture-pane') return { code: 0, stdout: options.screen ?? '❯ \n', stderr: '' };
+    if (args[0] === 'capture-pane') {
+      counts.captures += 1;
+      const screen = screens.length > 1 ? screens.shift() : screens[0];
+      return { code: 0, stdout: screen ?? options.screen ?? '❯ \n', stderr: '' };
+    }
     if (args[0] === 'load-buffer') buffer = input ?? '';
     if (args[0] === 'if-shell') {
       sent.push('paste');
@@ -19,12 +28,108 @@ function fakeTmux(options: { flag?: string; screen?: string } = {}) {
     if (args[0] === 'send-keys') sent.push(...args.slice(3));
     return { code: 0, stdout: '', stderr: '' };
   };
-  return { tmux: new Tmux(runner), sent, pasted };
+  return { tmux: new Tmux(runner), sent, pasted, counts };
 }
 
 const state = (status?: string, waitingFor?: string): ClaudeProcessState => ({ pid: 1, sessionId: 's', cwd: '/w', ...(status ? { status } : {}), ...(waitingFor ? { waitingFor } : {}) });
 const noSleep = async () => {};
 const PERMISSION = ['Bash command', '  rm -rf build', 'Do you want to proceed?', '❯ 1. Yes', "  2. Yes, and don't ask again", '  3. No'].join('\n');
+
+const RULE = '─'.repeat(60);
+/** claude's screen with `typed` in the input box and its list of commands above it. */
+const listed = (typed: string, entries: string[]) => ['⏺ an earlier answer', '', ...entries, RULE, `❯ ${typed}`, RULE, '  ? for shortcuts'].join('\n');
+const EMPTY_BOX = ['⏺ an earlier answer', '', RULE, '❯ ', RULE, '  ? for shortcuts'].join('\n');
+const RELOAD = '  /reload-plugins                 Activate pending plugin changes in the current session';
+const CLEAR = ['  /clear                          Start a new session with empty context; previous session stays', '                                  on disk (resume with /resume)'];
+const COMPACT = '  /compact                        Clear conversation history but keep a summary in context';
+const NOTES = ['  /tidy-notes                     Tidy the notes of a project: merge duplicates, drop what is', '                                  stale, keep /compact summaries apart'];
+
+describe('the list of commands above the input box', () => {
+  it('reads the commands in the order claude would run them', () => {
+    expect(slashMenu(listed('/clea', [...CLEAR, ...NOTES]), '/clea')).toEqual(['/clear', '/tidy-notes']);
+    expect(slashMenu(listed('/adop', [RELOAD, ...NOTES]), '/adop')).toEqual(['/reload-plugins', '/tidy-notes']);
+    expect(slashMenu(listed('/compact', [COMPACT, ...NOTES]), '/compact')).toEqual(['/compact', '/tidy-notes']);
+  });
+
+  it('takes a command listed under the alias that was typed for what was typed', () => {
+    const aliased = '  /clear (reset, new)             Start a new session with empty context';
+    expect(slashMenu(listed('/reset', [aliased, ...NOTES]), '/reset')).toEqual(['/reset', '/tidy-notes']);
+    expect(slashMenu(listed('/rese', [aliased]), '/rese')).toEqual(['/clear']);
+  });
+
+  it('is empty when claude says no command matches', () => {
+    expect(slashMenu(listed('/zzqq', ['  No commands match "/zzqq"', '']), '/zzqq')).toEqual([]);
+  });
+
+  it('is null when there is no list for what was typed', () => {
+    expect(slashMenu(EMPTY_BOX, '/adop')).toBeNull();
+    expect(slashMenu(listed('/adop', []), '/adop')).toBeNull();
+    // Still drawn for what the box held a moment ago.
+    expect(slashMenu(listed('/ado', [RELOAD]), '/adop')).toBeNull();
+    // Lines of an answer that look like entries are not a list: a blank line and no rule in between.
+    expect(slashMenu(['  /adopt    takes over a session', '', RULE, '❯ /adop', RULE].join('\n'), '/adop')).toBeNull();
+    expect(slashMenu(['  /adopt    takes over a session', '❯ /adop'].join('\n'), '/adop')).toBeNull();
+    expect(slashMenu('', '/adop')).toBeNull();
+  });
+
+  it('knows a slash command that stands alone', () => {
+    expect(bareSlashCommand('/adop')).toBe('/adop');
+    expect(bareSlashCommand('  /plugin:skill\n')).toBe('/plugin:skill');
+    for (const text of ['/compact keep the plan', '/tmp/notes.md', '//adop', '/', 'adop', 'see /adop']) expect(bareSlashCommand(text)).toBeNull();
+  });
+});
+
+describe('typing a slash command into claude', () => {
+  const type = (tmux: Tmux, text: string) => typeIntoClaude({ tmux, target: '%1', text, readState: () => state('idle'), sleep: noSleep });
+
+  it('does not press Enter on a command claude would complete to another one, and takes it out again', async () => {
+    const { tmux, sent } = fakeTmux({ screens: [listed('/adop', [RELOAD, ...NOTES]), EMPTY_BOX] });
+    expect(await type(tmux, '/adop')).toEqual({ typed: false, reason: 'no-command', pasted: false, offered: ['/reload-plugins', '/tidy-notes'] });
+    expect(sent).toEqual(['paste', 'BSpace', 'BSpace', 'BSpace', 'BSpace', 'BSpace']);
+  });
+
+  it('does not press Enter on a command claude does not have', async () => {
+    const { tmux, sent } = fakeTmux({ screens: [listed('/zzqq', ['  No commands match "/zzqq"', '']), EMPTY_BOX] });
+    expect(await type(tmux, '/zzqq')).toEqual({ typed: false, reason: 'no-command', pasted: false, offered: [] });
+    expect(sent).not.toContain('Enter');
+  });
+
+  it('reports the command as left in the input box when the backspaces did not empty it', async () => {
+    const { tmux } = fakeTmux({ screens: [listed('/adop', [RELOAD])] });
+    expect(await type(tmux, '/adop')).toMatchObject({ typed: false, reason: 'no-command', pasted: true });
+  });
+
+  it('waits for the list to come up', async () => {
+    const { tmux, sent } = fakeTmux({ screens: [EMPTY_BOX, listed('/ado', [COMPACT]), listed('/adop', [RELOAD]), EMPTY_BOX] });
+    expect(await type(tmux, '/adop')).toMatchObject({ typed: false, reason: 'no-command', offered: ['/reload-plugins'] });
+    expect(sent).not.toContain('Enter');
+  });
+
+  it('submits a command claude lists first, by its name or by an alias', async () => {
+    const exact = fakeTmux({ screens: [listed('/compact', [COMPACT, ...NOTES])] });
+    expect(await type(exact.tmux, '/compact')).toEqual({ typed: true });
+    expect(exact.sent).toEqual(['paste', 'Enter']);
+    const alias = fakeTmux({ screens: [listed('/reset', ['  /clear (reset)                  Start a new session with empty context'])] });
+    expect(await type(alias.tmux, '/reset')).toEqual({ typed: true });
+    expect(alias.sent).toEqual(['paste', 'Enter']);
+  });
+
+  it('submits as typed when no list can be read off the screen', async () => {
+    const { tmux, sent, counts } = fakeTmux();
+    expect(await type(tmux, '/compact')).toEqual({ typed: true });
+    expect(sent).toEqual(['paste', 'Enter']);
+    expect(counts.captures).toBe(8);
+  });
+
+  it('does not look for a list when the command has arguments or the prompt is no command', async () => {
+    for (const text of ['/compact keep the plan', '/tmp/notes.md', 'hi']) {
+      const { tmux, sent, counts } = fakeTmux({ screens: [listed('/compact', [RELOAD])] });
+      expect(await type(tmux, text)).toEqual({ typed: true });
+      expect(sent).toEqual(['paste', 'Enter']);
+      expect(counts.captures).toBe(0);
+    }
+  });
+});
 
 describe('typing into claude', () => {
   it('pastes the prompt and presses Enter when claude reads prompts', async () => {

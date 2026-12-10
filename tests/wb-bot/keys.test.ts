@@ -30,4 +30,13 @@ describe('/keys card', () => {
     expect(card.match(new RegExp(`"action":"${RESIDENT_KEY_ACTION}"`, 'g'))).toHaveLength(14);
     expect(JSON.stringify(renderKeypadCard('', 1))).toContain('画面是空的');
   });
+
+  it('says where a key goes when claude shows no dialog', () => {
+    const note = '按键会落进它的输入框';
+    expect(JSON.stringify(renderKeypadCard('❯ ', 1, undefined, false))).toContain(note);
+    expect(JSON.stringify(renderKeypadCard('❯ 1. Yes', 1, undefined, true))).not.toContain(note);
+    // Not known (an older claude): no claim either way.
+    expect(JSON.stringify(renderKeypadCard('❯ ', 1, undefined, null))).not.toContain(note);
+    expect(JSON.stringify(renderKeypadCard('❯ ', 1))).not.toContain(note);
+  });
 });

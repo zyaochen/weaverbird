@@ -47,7 +47,50 @@ export async function inputBlocked(tmux: Tmux, target: string, state: ClaudeProc
   return null;
 }
 
-export type TypeOutcome = { typed: true } | { typed: false; reason: InputBlock; pasted: boolean };
+const RULE = /^[─━]{10,}/;
+/** `  /name    description`, or `  /clear (reset)    description` when an alias was typed. */
+const MENU_ENTRY = /^\s{1,4}(\/\S+)(?: \(([^)]+)\))?(?:\s{2,}\S.*)?$/;
+
+/**
+ * The commands claude lists above its input box for the slash command typed there, best match
+ * first: Enter runs the first one, whatever was typed (`/clea` runs /clear). A command listed
+ * under the alias that was typed counts as what was typed. Empty when claude says none match;
+ * null when the screen shows no such list for `typed` (yet).
+ */
+export function slashMenu(screen: string, typed: string): string[] | null {
+  const lines = screen.split('\n').map((line) => line.trimEnd());
+  let input = -1;
+  for (let index = lines.length - 1; index >= 0 && input < 0; index--) {
+    if (lines[index]!.startsWith('❯') && lines[index]!.slice(1).trim() === typed) input = index;
+  }
+  if (input < 2 || !RULE.test(lines[input - 1]!)) return null;
+  // "No commands match" stands a blank line above the rule, the list of commands right on it.
+  if (lines[input - 2] === '' && /^\s*No commands match/.test(lines[input - 3] ?? '')) return [];
+  const names: string[] = [];
+  for (let index = input - 2; index >= 0 && lines[index] !== ''; index--) {
+    if (/^\s*No commands match/.test(lines[index]!)) return [];
+    const entry = MENU_ENTRY.exec(lines[index]!);
+    if (entry) names.unshift(entry[2]?.split(',').some((alias) => `/${alias.trim()}` === typed) ? typed : entry[1]!);
+  }
+  return names.length > 0 ? names : null;
+}
+
+/** `/name` and nothing else: what claude completes from its list. With arguments, or for a path, it shows no list. */
+export function bareSlashCommand(text: string): string | null {
+  const trimmed = text.trim();
+  return /^\/[^\s/]+$/.test(trimmed) ? trimmed : null;
+}
+
+/** The list comes up a moment after the paste; without one, the command goes out as typed. */
+const MENU_POLLS = 8;
+const MENU_POLL_MS = 120;
+const CLEAR_SETTLE_MS = 300;
+
+export type TypeOutcome =
+  | { typed: true }
+  | { typed: false; reason: InputBlock; pasted: boolean }
+  /** claude has no such command; `offered`: what it would run instead, best match first. */
+  | { typed: false; reason: 'no-command'; pasted: boolean; offered: string[] };
 
 export type TypeOptions = {
   tmux: Tmux;
@@ -60,8 +103,9 @@ export type TypeOptions = {
 };
 
 /**
- * Pastes a prompt and presses Enter, unless claude is on a dialog. `pasted` tells whether the
- * text went out before a dialog came up: it may then sit in the input box.
+ * Pastes a prompt and presses Enter, unless claude is on a dialog, or the prompt is a slash
+ * command claude would complete to another one. `pasted` tells whether the text may still sit in
+ * the input box.
  */
 export async function typeIntoClaude(options: TypeOptions): Promise<TypeOutcome> {
   const { tmux, target, text, readState } = options;
@@ -73,6 +117,21 @@ export async function typeIntoClaude(options: TypeOptions): Promise<TypeOutcome>
   await tmux.paste(target, text.endsWith('\\') ? `${text} ` : text);
   await sleep(pasteSettleMs(text));
   if (waitingOnDialog(readState())) return { typed: false, reason: 'dialog', pasted: true };
+  const command = bareSlashCommand(text);
+  if (command) {
+    let menu: string[] | null = null;
+    for (let poll = 0; poll < MENU_POLLS && menu === null; poll++) {
+      if (poll > 0) await sleep(MENU_POLL_MS);
+      menu = slashMenu(await tmux.capture(target).catch(() => ''), command);
+    }
+    if (menu !== null && menu[0] !== command) {
+      // Taken out of the input box again; backspaces, since Ctrl+C or Esc would stop a running turn.
+      await tmux.sendKeys(target, ...Array.from({ length: [...command].length }, () => 'BSpace'));
+      await sleep(CLEAR_SETTLE_MS);
+      const box = (await tmux.capture(target).catch(() => '')).split('\n').filter((line) => line.startsWith('❯')).at(-1);
+      return { typed: false, reason: 'no-command', pasted: box === undefined || box.slice(1).trim() !== '', offered: menu };
+    }
+  }
   await tmux.sendKeys(target, 'Enter');
   return { typed: true };
 }

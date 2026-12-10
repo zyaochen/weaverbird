@@ -242,6 +242,49 @@ describe('/keys', () => {
     }
   }, 60_000);
 
+  it.skipIf(!hasTmux())('clears a key pressed with no dialog up before the next message goes in, and runs no other command for a mistyped one', async () => {
+    const dataDir = tempDir('wb-res-keys-idle-');
+    const claudeDir = join(dataDir, 'claude-config');
+    process.env['CLAUDE_CONFIG_DIR'] = claudeDir;
+    process.env['WB_CLAUDE_COMMAND'] = `${process.execPath} ${FAKE_TUI}`;
+    const { store, handler, cards } = makeHandler(dataDir);
+    const text = () => cards.map((entry) => entry.card).join('\n');
+    const idle = () => !(handler as unknown as { activeSessions: Map<string, unknown> }).activeSessions.size;
+    const say = (id: string, message: string) => handler.handleMessage({ eventId: `e-${id}`, userOpenId: 'u1', threadId: 't1', messageId: `m-${id}`, text: message });
+    try {
+      await say('1', 'hello');
+      await waitFor(() => text().includes('echo: hello') && idle());
+      const token = store.getContinuation(botId, 'u1', 't1', 'claude-code');
+
+      // claude sits at its input box: the key is typed into it.
+      await say('2', '/keys');
+      const keypad = cards.at(-1)!;
+      expect(keypad.card).toContain('按键会落进它的输入框');
+      const one = /"requestId":"(1:\d+)"/.exec(keypad.card)?.[1];
+      expect(one).toBeDefined();
+      expect(JSON.stringify(await handler.handleCardAction({ eventId: '', userOpenId: 'u1', threadId: 't1', messageId: keypad.id, action: 'resident_key', requestId: one! }))).toContain('已按 1');
+      await say('3', 'after the key');
+      await waitFor(() => text().includes('echo: after the key') && idle());
+      expect(text()).not.toContain('echo: 1');
+
+      // The fake, like claude, would run the first command of its list (/clear) on Enter.
+      await say('4', '/adop');
+      await waitFor(() => text().includes('claude 没有 /adop 这条命令') && idle());
+      expect(text()).toContain('想发的如果是 /adopt, 请重发');
+      await say('5', 'still the same session');
+      await waitFor(() => text().includes('echo: still the same session') && idle());
+      expect(store.getContinuation(botId, 'u1', 't1', 'claude-code')).toBe(token);
+      expect(readFileSync(join(claudeDir, 'launches.log'), 'utf8').trim().split('\n')).toHaveLength(1);
+
+      // A command claude runs itself answers with what it printed, not with an empty card.
+      await say('6', '/reload-plugins');
+      await waitFor(() => text().includes('Reloaded: 0 plugins') && idle());
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  }, 90_000);
+
   it('is the owner\'s alone', async () => {
     const dataDir = tempDir('wb-res-keys-guest-');
     process.env['CLAUDE_CONFIG_DIR'] = join(dataDir, 'claude-config');

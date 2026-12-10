@@ -5,7 +5,7 @@ import { residentAheadPath, residentPaneTarget, updateResidentRecord, type Resid
 import { realClock, type ResidentClock } from './session.js';
 import { apiErrorCode, TranscriptReader, TurnTracker } from './transcript.js';
 import type { Tmux } from './tmux.js';
-import { inputBlocked, typeIntoClaude, waitingOnDialog, type InputBlock } from './typing.js';
+import { bareSlashCommand, inputBlocked, typeIntoClaude, waitingOnDialog, type InputBlock } from './typing.js';
 
 /** How often the transcript and claude's state are read. */
 const POLL_MS = 250;
@@ -26,6 +26,8 @@ const AHEAD_GIVE_UP_MS = 12_000;
 const OWN_DIALOG_MS = 1500;
 /** After turn_duration, read on this long for the turn's last records (claude may write them after it). */
 const END_GRACE_MS = 1000;
+/** How far back on the screen an "Unknown command" answer of claude is counted. */
+const UNKNOWN_HISTORY = 200;
 /** Ctrl+C clears the input box once; a second one soon after would quit claude. */
 const CLEAR_WAIT_MS = 400;
 
@@ -47,6 +49,11 @@ export type TurnOptions = {
 };
 
 export type TurnResult = 'done' | 'error' | 'interrupted' | 'stopped';
+
+/** What claude prints, in its terminal only, for a slash command it does not have. */
+function unknownCommandLines(screen: string): string[] {
+  return screen.split('\n').map((line) => line.replace(/^[^A-Za-z]*/, '').trimEnd()).filter((line) => line.startsWith('Unknown command: /'));
+}
 
 function screenTail(screen: string, lines = 15): string {
   return screen.split('\n').map((line) => line.trimEnd()).filter(Boolean).slice(-lines).join('\n');
@@ -113,12 +120,19 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
   // claude busy with something of its own (a /compact, a background task's report): the prompt
   // queues behind it, and that turn's end is not ours.
   if (readState(pid)?.status === 'busy') tracker.expectBehind(options.prompt);
+  const slash = options.prompt.trimStart().startsWith('/');
+  const unknownBefore = slash ? unknownCommandLines(await tmux.capture(target, { history: UNKNOWN_HISTORY }).catch(() => '')).length : 0;
   const typed = await typeIntoClaude({ tmux, target, text: options.prompt, readState: () => readState(pid), sleep: (ms) => clock.sleep(ms) });
   if (!typed.typed) {
     if (typed.pasted) updateResidentRecord(dir, record.key, { dirty: true });
-    return refuse(typed.reason);
+    if (typed.reason !== 'no-command') return refuse(typed.reason);
+    const command = bareSlashCommand(options.prompt) ?? options.prompt.trim();
+    const instead = typed.offered[0]
+      ? `: 在终端里回车的话, claude 会改成执行它列在最前面的 ${typed.offered[0]}。它列出的相近命令: ${typed.offered.slice(0, 5).join(' ')}`
+      : '';
+    emit({ type: 'error', message: `claude 没有 ${command} 这条命令, 没有发出${instead}`, code: 'crashed', recoverable: false });
+    return finish('error');
   }
-  const slash = options.prompt.trimStart().startsWith('/');
   let lastEnter = clock.now();
   let enters = 0;
   let aheadEnters = 0;
@@ -208,6 +222,14 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
         emit({ type: 'text', delta: `这条命令在终端里打开了一个面板或选择框, 这里操作不了, 已经关掉。当时的画面:\n\`\`\`\n${screenTail(screen, 30)}\n\`\`\`` });
         emit({ type: 'done', continuationToken: sessionId });
         return finish('done');
+      }
+      if (slash) {
+        // With arguments claude completes nothing and answers on its screen, with no record of it.
+        const unknown = unknownCommandLines(await tmux.capture(target, { history: UNKNOWN_HISTORY }).catch(() => ''));
+        if (unknown.length > unknownBefore) {
+          emit({ type: 'error', message: `claude 没有这条命令, 它在终端里的答复: ${unknown.at(-1)}`, code: 'crashed', recoverable: false });
+          return finish('error');
+        }
       }
       if (now - startedAt > SUBMIT_TIMEOUT_MS) {
         const screen = await tmux.capture(target).catch(() => '');

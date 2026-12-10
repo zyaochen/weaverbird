@@ -28,6 +28,7 @@ import { handleWbApproval } from './wb-approval.js';
 import { handleWbMute, handleWbUnmute } from './wb-mute.js';
 import type { MuteRegistry } from '../../../../packages/core/src/reverse-channel/index.js';
 import { renderTasks } from './tasks.js';
+import { BOT_COMMANDS, nearBotCommand } from './near-miss.js';
 import { validateCwd, CWD_DENYLIST } from '../security/cwd-guard.js';
 
 export type CommandContext = {
@@ -401,5 +402,6 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   }
   // claude runs its own slash commands (/compact, /context, skills, .claude/commands) in print mode.
   if (isClaudeConversation(ctx)) return null;
-  return `未知命令 ${command}, 支持的命令: /use /list-agents /agents /now /whoami /reset-context /mode /model /effort /new /sessions /switch /fork /rewind /btw /idlecompact /adopt /keys /cron /quote /summary /stop /stop-all /follow /cwd /cwd-add /cwd-list /cwd-rm /worktree /status /logs /health /tasks /queue-metrics /list-bots /upgrade /help`;
+  const near = nearBotCommand(command);
+  return `未知命令 ${command}${near ? ` (是不是想发 ${near}?)` : ''}, 支持的命令: ${BOT_COMMANDS.join(' ')}`;
 }

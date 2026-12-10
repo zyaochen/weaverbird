@@ -299,6 +299,43 @@ describe.skipIf(!hasTmux())('resident claude in tmux (fake claude)', () => {
     expect(approvals()).toBe('');
   }, 30_000);
 
+  it('does not submit a slash command claude would complete to another one, and leaves the input box empty', async () => {
+    const first = await turn('before');
+    // The fake lists /clear first for /adop, as claude lists whatever it finds closest.
+    const typo = await turn('/adop', { token: first.record.sessionId! });
+    expect(typo.result).toBe('error');
+    const error = typo.events.find((event) => event.type === 'error');
+    expect(error).toMatchObject({ recoverable: false });
+    expect(error && 'message' in error ? error.message : '').toMatch(/claude 没有 \/adop 这条命令, 没有发出.*最前面的 \/clear/);
+    expect(typo.record.dirty ?? false).toBe(false);
+    // /clear did not run: the session is the one it was, and the next prompt goes in alone.
+    expect(readClaudeProcessState(typo.state.pid)?.sessionId).toBe(first.record.sessionId);
+    const after = await turn('after the typo', { token: first.record.sessionId! });
+    expect(texts(after.events)).toEqual(['echo: after the typo']);
+    expect(launches()).toHaveLength(1);
+  }, 30_000);
+
+  it('does not submit a slash command claude has none like', async () => {
+    const { result, events } = await turn('/zzqq');
+    expect(result).toBe('error');
+    expect(events.find((event) => event.type === 'error')).toMatchObject({ message: 'claude 没有 /zzqq 这条命令, 没有发出' });
+  }, 30_000);
+
+  it('shows what a command claude runs itself printed', async () => {
+    const { result, events } = await turn('/reload-plugins');
+    expect(result).toBe('done');
+    expect(texts(events)).toEqual(['Reloaded: 0 plugins']);
+  }, 30_000);
+
+  it('reports the answer claude gives on its screen to an unknown command with arguments', async () => {
+    const started = Date.now();
+    const { result, events } = await turn('/nosuch with arguments');
+    expect(result).toBe('error');
+    expect(events.find((event) => event.type === 'error')).toMatchObject({ message: 'claude 没有这条命令, 它在终端里的答复: Unknown command: /nosuch', recoverable: false });
+    // Not the 20s it waits for a prompt claude never takes.
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 30_000);
+
   it('stops waiting for a prompt typed ahead that claude never takes', async () => {
     const { result, events, record } = await turn('SLOW first', {
       // Announced to the turn, never typed.
