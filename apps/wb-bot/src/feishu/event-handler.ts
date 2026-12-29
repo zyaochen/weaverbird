@@ -30,7 +30,7 @@ import { EventsFileReader } from './events-file-reader.js';
 import { runnerEventMapper } from './events-file-reader.js';
 import { spawnWbRunner, generateRunId, buildRunSpec } from './wb-runner-spawner.js';
 import { acpPassthroughKeys, buildFilteredEnv, type FilteredEnv } from '../security/env-whitelist.js';
-import { buildApprovalHookEnv } from '../approval-gate/hook-env.js';
+import { buildApprovalHookEnv, planExitModeForConsent } from '../approval-gate/hook-env.js';
 import { sendAdminAlert, type AlertSink } from './admin-alert.js';
 import { shouldPushOnDone, parsePushThresholdMs, formatCompletionMessage } from './completion-push.js';
 import {
@@ -1227,6 +1227,7 @@ export class EventHandler {
       replyMessageId,
       agentId: agent.id,
       codeOwnerConfigPath: process.env['WB_APPROVAL_CODE_OWNER_CONFIG_PATH'],
+      planExitMode: planExitModeForConsent(consentLevel),
     });
 
     const spec = buildRunSpec({

@@ -131,6 +131,9 @@ function runPreToolUseHook(env: NodeJS.ProcessEnv, payload: HookPayload, options
   const toolName = payload.tool_name ?? '';
   const toolInput = payload.tool_input;
   if (toolName === ASK_TOOL_NAME) {
+    // In a resident tmux session, let PreToolUse pass so Claude draws its terminal dialog;
+    // PermissionRequest follows ~60ms later and posts the Feishu card so either side can answer.
+    if (residentTurnRunning(env)) process.exit(0);
     const output = answerAskUserQuestion(dataDir, { runId, botId, userOpenId, threadId, replyMessageId, agentId }, toolInput, { skipWait: options.skipWait });
     if (output) process.stdout.write(JSON.stringify(output));
     process.exit(0);
@@ -211,7 +214,24 @@ function waitForResolution(
 /** Why a permission prompt was refused without asking: a plan-mode conversation only reads. */
 export const PLAN_MODE_REASON = 'This conversation is in plan mode and only reads. Do not run this; give the plan or the answer as your reply.';
 
-function decide(decision: { behavior: 'allow' } | { behavior: 'deny'; message: string }): never {
+type PermissionRequestDecision =
+  | {
+      behavior: 'allow';
+      updatedInput?: unknown;
+      updatedPermissions?: Array<{ type: 'setMode'; mode: string; destination: 'session' }>;
+    }
+  | { behavior: 'deny'; message: string };
+
+const VALID_PLAN_EXIT_MODES = new Set(['default', 'acceptEdits', 'bypassPermissions']);
+
+export function resolvePlanExitMode(env: NodeJS.ProcessEnv, currentPermissionMode?: string): string {
+  const fromEnv = env['WB_APPROVAL_PLAN_EXIT_MODE']?.trim();
+  if (fromEnv && VALID_PLAN_EXIT_MODES.has(fromEnv)) return fromEnv;
+  if (currentPermissionMode && VALID_PLAN_EXIT_MODES.has(currentPermissionMode)) return currentPermissionMode;
+  return 'default';
+}
+
+function decide(decision: PermissionRequestDecision): never {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } }));
   process.exit(0);
 }
@@ -224,13 +244,16 @@ function residentTurnRunning(env: NodeJS.ProcessEnv): boolean {
 }
 
 /**
- * claude's own permission prompt. In plan mode it is refused, as `claude -p` would. Inside a
- * claude the bot keeps running, with a turn running, it becomes a card the conversation's owner
- * answers; claude shows its prompt in the terminal meanwhile, and when it is answered there the
- * hook gives up. Anywhere else the hook says nothing and claude asks in its terminal.
+ * claude's own permission prompt. In plan mode mutating tools and ExitPlanMode are refused, as
+ * `claude -p` would; AskUserQuestion is read-only and still allowed. Inside a claude the bot keeps
+ * running, with a turn running, it becomes a card the conversation's owner answers; claude shows
+ * its prompt in the terminal meanwhile, and when it is answered there the hook gives up. Anywhere
+ * else the hook says nothing and claude asks in its terminal.
  */
 function runPermissionRequestHook(env: NodeJS.ProcessEnv, payload: HookPayload, options: HookOptions): void {
-  if (payload.permission_mode === 'plan') decide({ behavior: 'deny', message: PLAN_MODE_REASON });
+  if (payload.permission_mode === 'plan' && payload.tool_name !== ASK_TOOL_NAME) {
+    decide({ behavior: 'deny', message: PLAN_MODE_REASON });
+  }
   if (!residentTurnRunning(env)) process.exit(0);
   const dataDir = env['WB_DATA_DIR'];
   const runId = env['WB_APPROVAL_RUN_ID'];
@@ -242,6 +265,21 @@ function runPermissionRequestHook(env: NodeJS.ProcessEnv, payload: HookPayload, 
   const replyMessageId = env['WB_APPROVAL_REPLY_MESSAGE_ID'];
   const agentId = env['WB_APPROVAL_AGENT_ID'];
   if (!dataDir || !runId || !botId || !sessionId || !userOpenId || !threadId || !sourceMessageId || !replyMessageId || !agentId) {
+    process.exit(0);
+  }
+  const watch = payload.transcript_path ? new PermissionPromptWatch(payload.transcript_path, payload.tool_name ?? '', payload.tool_input) : null;
+  if (payload.tool_name === ASK_TOOL_NAME) {
+    const output = answerAskUserQuestion(
+      dataDir,
+      { runId, botId, userOpenId, threadId, replyMessageId, agentId, hookPid: process.pid },
+      payload.tool_input,
+      {
+        skipWait: options.skipWait,
+        hookEventName: 'PermissionRequest',
+        answeredElsewhere: () => watch?.answered() ?? false,
+      },
+    );
+    if (output) process.stdout.write(JSON.stringify(output));
     process.exit(0);
   }
   const store = new ApprovalRequestStore(dataDir);
@@ -261,9 +299,19 @@ function runPermissionRequestHook(env: NodeJS.ProcessEnv, payload: HookPayload, 
   });
   writeApprovalAudit({ dataDir, request, phase: 'created' });
   if (options.skipWait) return;
-  const watch = payload.transcript_path ? new PermissionPromptWatch(payload.transcript_path, payload.tool_name ?? '', payload.tool_input) : null;
   const outcome = waitForResolution(dataDir, store, request, () => watch?.answered() ?? false);
-  if (outcome.approved) decide({ behavior: 'allow' });
+  if (outcome.approved) {
+    // ExitPlanMode needs updatedInput + setMode or Claude's TUI keeps asking to proceed;
+    // ordinary tool allows MUST omit unmodified updatedInput so Claude does not re-run safetyCheck.
+    if (payload.tool_name === 'ExitPlanMode') {
+      decide({
+        behavior: 'allow',
+        updatedInput: payload.tool_input ?? {},
+        updatedPermissions: [{ type: 'setMode', mode: resolvePlanExitMode(env, payload.permission_mode), destination: 'session' }],
+      });
+    }
+    decide({ behavior: 'allow' });
+  }
   decide({ behavior: 'deny', message: outcome.reason === 'approval timeout' ? 'Nobody answered in the chat in time; this was not run.' : 'Refused in the chat; this was not run.' });
 }
 

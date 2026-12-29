@@ -76,6 +76,9 @@ export function renderAskCard(request: AskRequestRecord): Record<string, unknown
   };
 }
 
+/** resolutionReason of a question whose hook stopped waiting: answered or cancelled in the terminal. */
+export const ASK_HOOK_GONE_REASON = 'no longer awaited';
+
 const RESOLVED_HEADER: Record<string, { label: string; template: string }> = {
   answered: { label: '✅ 已回答', template: 'green' },
   expired: { label: '⌛ 没等到回答', template: 'grey' },
@@ -88,11 +91,13 @@ export function renderAskResolvedCard(request: AskRequestRecord): Record<string,
     const answer = request.answers?.[question.question];
     return answer ? `**${question.question}**\n→ ${answer}` : `**${question.question}**`;
   });
-  const footnote = request.status === 'expired'
-    ? '30 分钟内没收到回答, 已让它把问题写进回复'
-    : request.status === 'cancelled'
-      ? '任务已经结束, 这个问题不用再回答'
-      : request.answeredBy ? `由 <at id="${request.answeredBy}"></at> 回答` : null;
+  const footnote = request.resolutionReason === ASK_HOOK_GONE_REASON
+    ? '已经在电脑上回答或取消了, 这张卡不用再管'
+    : request.status === 'expired'
+      ? '30 分钟内没收到回答, 已让它把问题写进回复'
+      : request.status === 'cancelled'
+        ? '任务已经结束, 这个问题不用再回答'
+        : request.answeredBy ? `由 <at id="${request.answeredBy}"></at> 回答` : null;
   return {
     schema: '2.0',
     config: { wide_screen_mode: true },

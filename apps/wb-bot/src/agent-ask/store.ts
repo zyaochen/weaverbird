@@ -33,9 +33,12 @@ export type AskRequestRecord = {
   questions: AskQuestion[];
   status: AskStatus;
   carrierMessageId?: string;
+  /** The hook process waiting on it; once it is gone nobody is waiting (answered in the terminal). */
+  hookPid?: number;
   /** Question text → answer, as AskUserQuestion takes them: chosen labels joined by ", ". */
   answers?: Record<string, string>;
   answeredBy?: string;
+  resolutionReason?: string;
   resolvedAt?: string;
 };
 
@@ -80,6 +83,7 @@ function writeJsonAtomic(path: string, value: unknown): void {
 }
 
 export type AskRequestCreateInput = Pick<AskRequestRecord, 'runId' | 'botId' | 'userOpenId' | 'threadId' | 'replyMessageId' | 'agentId' | 'questions'> & {
+  hookPid?: number;
   nowMs?: number;
   timeoutMs?: number;
 };
@@ -101,6 +105,7 @@ export class AskRequestStore {
       deadlineAt: new Date(now + (input.timeoutMs ?? ASK_TIMEOUT_MS)).toISOString(),
       questions: input.questions,
       status: 'pending_dispatch',
+      ...(input.hookPid ? { hookPid: input.hookPid } : {}),
     };
     writeJsonAtomic(agentAskRequestPath(this.dataDir, request.requestId), request);
     return request;
@@ -136,7 +141,7 @@ export class AskRequestStore {
   }
 
   /** Writes the resolution the hook waits for. Returns null if the request was already resolved. */
-  resolve(requestId: string, status: AskResolutionStatus, extra: { answers?: Record<string, string>; answeredBy?: string; nowMs?: number } = {}): AskRequestRecord | null {
+  resolve(requestId: string, status: AskResolutionStatus, extra: { answers?: Record<string, string>; answeredBy?: string; reason?: string; nowMs?: number } = {}): AskRequestRecord | null {
     const request = this.require(requestId);
     if (request.status !== 'pending_dispatch' && request.status !== 'pending_answer') return null;
     const resolvedAt = new Date(extra.nowMs ?? this.nowFn()).toISOString();
@@ -146,6 +151,7 @@ export class AskRequestStore {
       resolvedAt,
       ...(extra.answers ? { answers: extra.answers } : {}),
       ...(extra.answeredBy ? { answeredBy: extra.answeredBy } : {}),
+      ...(extra.reason ? { resolutionReason: extra.reason } : {}),
     };
     writeJsonAtomic(agentAskResolutionPath(this.dataDir, requestId), {
       requestId,
