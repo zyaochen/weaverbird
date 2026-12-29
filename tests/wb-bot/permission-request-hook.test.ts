@@ -9,6 +9,7 @@ import { PLAN_MODE_REASON } from '../../apps/wb-bot/src/approval-gate/hook-main.
 import { prepareApprovalHookFiles } from '../../apps/wb-bot/src/approval-gate/hook-files.js';
 import { ApprovalRequestStore } from '../../apps/wb-bot/src/approval-gate/store.js';
 import { renderApprovalRequestCard } from '../../apps/wb-bot/src/approval-gate/cards.js';
+import { AskRequestStore } from '../../apps/wb-bot/src/agent-ask/store.js';
 
 let root = '';
 let dataDir = '';
@@ -147,6 +148,72 @@ describe('PermissionRequest hook', () => {
     expect(card).toContain('方案写好了');
     expect(card).toContain('"content":"1. **Add** hello.txt"');
   });
+
+  it('returns updatedInput and setMode when approving ExitPlanMode', async () => {
+    writeTurn();
+    const planInput = { plan: '1. Edit a.ts' };
+    const hook = runHook(
+      { ...bash, tool_name: 'ExitPlanMode', tool_input: planInput },
+      { ...hookEnv(true), WB_APPROVAL_PLAN_EXIT_MODE: 'acceptEdits' },
+    );
+    const request = await pendingRequest();
+    expect(request.toolName).toBe('ExitPlanMode');
+    answer(request, true);
+    expect(JSON.parse(await hook.done)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: {
+          behavior: 'allow',
+          updatedInput: planInput,
+          updatedPermissions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }],
+        },
+      },
+    });
+  }, 30_000);
+
+  it('lets resident AskUserQuestion pass PreToolUse and answers through PermissionRequest on either side', async () => {
+    writeTurn();
+    const askInput = { questions: [{ question: 'Which color?', multiSelect: false, options: [{ label: 'Red' }, { label: 'Blue' }] }] };
+
+    // PreToolUse passes in resident mode so Claude draws its terminal dialog.
+    const preOut = await runHook({ hook_event_name: 'PreToolUse', cwd: root, tool_name: 'AskUserQuestion', tool_input: askInput }, hookEnv(true)).done;
+    expect(preOut).toBe('');
+    expect(new AskRequestStore(dataDir).listPending()).toEqual([]);
+
+    // PermissionRequest posts the Feishu question card and hands back answers on allow.
+    const askHook = runHook({ hook_event_name: 'PermissionRequest', permission_mode: 'default', cwd: root, tool_name: 'AskUserQuestion', tool_input: askInput }, hookEnv(true));
+    const deadline = Date.now() + 20_000;
+    let askReq = new AskRequestStore(dataDir).listPending()[0];
+    while (!askReq && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      askReq = new AskRequestStore(dataDir).listPending()[0];
+    }
+    expect(askReq).toBeDefined();
+    expect(askReq!.hookPid).toBeGreaterThan(0);
+    new AskRequestStore(dataDir).resolve(askReq!.requestId, 'answered', { answers: { 'Which color?': 'Blue' }, answeredBy: 'ou_a' });
+    expect(JSON.parse(await askHook.done)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: { behavior: 'allow', updatedInput: { ...askInput, answers: { 'Which color?': 'Blue' } } },
+      },
+    });
+
+    // When answered in the terminal first, the PermissionRequest AskUserQuestion hook exits silently.
+    const transcript = join(root, 'ask.jsonl');
+    const toolUse = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'ask-1', name: 'AskUserQuestion', input: askInput }] } });
+    const toolResult = JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'ask-1', content: 'Red' }] } });
+    writeFileSync(transcript, `${toolUse}\n`);
+    const terminalHook = runHook(
+      { hook_event_name: 'PermissionRequest', permission_mode: 'plan', cwd: root, transcript_path: transcript, tool_name: 'AskUserQuestion', tool_input: askInput },
+      hookEnv(true),
+    );
+    const deadline2 = Date.now() + 20_000;
+    while (new AskRequestStore(dataDir).listPending().length === 0 && Date.now() < deadline2) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    appendFileSync(transcript, `${toolResult}\n`);
+    expect(await terminalHook.done).toBe('');
+  }, 30_000);
 });
 
 describe('PreToolUse approval', () => {

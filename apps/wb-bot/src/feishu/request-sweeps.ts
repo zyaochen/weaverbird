@@ -1,5 +1,5 @@
 import { APPROVAL_GATE_ANCHORS, APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
-import { answersFromForm, answersFromOption, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
+import { answersFromForm, answersFromOption, ASK_HOOK_GONE_REASON, renderAskCard, renderAskResolvedCard } from '../agent-ask/cards.js';
 import type { AskRequestRecord } from '../agent-ask/store.js';
 import { CRON_REQUESTS_PER_RUN, type CronRequest, takeCronRequests } from '../agent-cron/requests.js';
 import { SEND_MAX_PER_RUN, type SendRequest, sendRequestProblem, takeSendRequests } from '../agent-send/outbox.js';
@@ -24,11 +24,13 @@ import type { ActiveSession, CardActionEvent } from './handler-types.js';
 export async function voidRunApprovals(h: EventHandler, runId: string): Promise<void> {
   for (const pending of h.approvalRequests.listPending()) {
     if (pending.runId !== runId) continue;
-    const request = h.approvalRequests.resolve(pending.requestId, {
+    const attempt = h.approvalRequests.tryResolve(pending.requestId, {
       status: APPROVAL_REQUEST_STATUS.EXPIRED,
       reason: RUN_ENDED_REASON,
       resolvedAt: new Date().toISOString(),
     });
+    if (!attempt.changed) continue;
+    const request = attempt.request;
     writeApprovalAudit({ dataDir: h.alertDataDir, request, phase: 'resolved', nowIso: request.resolvedAt });
     if (!request.carrierMessageId) continue;
     try {
@@ -46,11 +48,13 @@ export async function voidRunApprovals(h: EventHandler, runId: string): Promise<
 export async function closeUnawaitedApprovals(h: EventHandler): Promise<void> {
   for (const pending of h.approvalRequests.listPending()) {
     if (!pending.hookPid || !h.isRunnerProcessStopped(pending.hookPid)) continue;
-    const request = h.approvalRequests.resolve(pending.requestId, {
+    const attempt = h.approvalRequests.tryResolve(pending.requestId, {
       status: APPROVAL_REQUEST_STATUS.EXPIRED,
       reason: HOOK_GONE_REASON,
       resolvedAt: new Date().toISOString(),
     });
+    if (!attempt.changed) continue;
+    const request = attempt.request;
     writeApprovalAudit({ dataDir: h.alertDataDir, request, phase: 'resolved', nowIso: request.resolvedAt });
     if (!request.carrierMessageId) continue;
     await h.feishu.updateCard(request.carrierMessageId, renderApprovalResolvedCard(request)).catch((error: unknown) => {
@@ -306,6 +310,14 @@ export async function sweepAskRequests(h: EventHandler): Promise<void> {
       h.askRequests.resolve(request.requestId, 'expired');
       logger.error({ requestId: request.requestId, error }, 'question card dispatch failed');
     }
+  }
+  for (const pending of h.askRequests.listPending()) {
+    if (!pending.hookPid || !h.isRunnerProcessStopped(pending.hookPid)) continue;
+    const closed = h.askRequests.resolve(pending.requestId, 'cancelled', { reason: ASK_HOOK_GONE_REASON });
+    if (!closed?.carrierMessageId) continue;
+    await h.feishu.updateCard(closed.carrierMessageId, renderAskResolvedCard(closed)).catch((error: unknown) => {
+      logger.warn({ requestId: closed.requestId, error }, 'unawaited question card refresh failed');
+    });
   }
   for (const request of h.askRequests.expireOverdue()) {
     if (!request.carrierMessageId) continue;

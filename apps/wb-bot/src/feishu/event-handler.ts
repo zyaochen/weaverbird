@@ -30,7 +30,7 @@ import { EventsFileReader } from './events-file-reader.js';
 import { runnerEventMapper } from './events-file-reader.js';
 import { spawnWbRunner, generateRunId, buildRunSpec } from './wb-runner-spawner.js';
 import { acpPassthroughKeys, buildFilteredEnv, type FilteredEnv } from '../security/env-whitelist.js';
-import { buildApprovalHookEnv } from '../approval-gate/hook-env.js';
+import { buildApprovalHookEnv, planExitModeForConsent } from '../approval-gate/hook-env.js';
 import { sendAdminAlert, type AlertSink } from './admin-alert.js';
 import { shouldPushOnDone, parsePushThresholdMs, formatCompletionMessage } from './completion-push.js';
 import {
@@ -51,7 +51,7 @@ import { ApprovalRequestStore } from '../approval-gate/store.js';
 import { renderApprovalRequestCard, renderApprovalResolvedCard, renderApprovalCountdownText } from '../approval-gate/cards.js';
 import { approverNotifyChatId, createCardApprovalNotifier, type ApprovalNotifier } from '../approval-gate/notifier.js';
 import { writeApprovalAudit } from '../approval-gate/audit.js';
-import { APPROVAL_GATE_ANCHORS, APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
+import { APPROVAL_GATE_ANCHORS, APPROVAL_REQUEST_STATUS, isApprovalPending } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
 import { dropSendRequests, SEND_MAX_PER_RUN } from '../agent-send/outbox.js';
@@ -155,6 +155,8 @@ export class EventHandler {
   private readonly staleRunSweepMs: number;
   /** How long after a deny the run is stopped; the approval hook polls its answer every second. */
   private denyStopDelayMs = 1_500;
+  /** How long after approving a tool permission we re-check whether Claude's safety check kept the terminal dialog open. */
+  private allowVerifyDelayMs = 2_500;
   /** The run card notes a run gone quiet after this long; the thread gets one reminder at three times it. */
   readonly quietNoticeMs = parseQuietNoticeMs(process.env['WB_QUIET_NOTICE_MS']);
   readonly approvalRequests: ApprovalRequestStore;
@@ -1227,6 +1229,7 @@ export class EventHandler {
       replyMessageId,
       agentId: agent.id,
       codeOwnerConfigPath: process.env['WB_APPROVAL_CODE_OWNER_CONFIG_PATH'],
+      planExitMode: planExitModeForConsent(consentLevel),
     });
 
     const spec = buildRunSpec({
@@ -2476,12 +2479,29 @@ export class EventHandler {
       if (!request.allowedApproverOpenIds.includes(event.userOpenId)) {
         return { toast: { type: 'error', content: '你无权处理该审批' } };
       }
-      const resolved = this.approvalRequests.resolve(event.requestId, {
-        status: event.action === 'approval_gate_approve' ? APPROVAL_REQUEST_STATUS.APPROVED : APPROVAL_REQUEST_STATUS.DENIED,
-        reason: event.action === 'approval_gate_approve' ? 'approved by configured approver' : 'denied by configured approver',
-        resolvedAt: new Date().toISOString(),
-        resolvedBy: event.userOpenId,
-      });
+      const attempt = this.approvalRequests.tryResolve(
+        event.requestId,
+        {
+          status: event.action === 'approval_gate_approve' ? APPROVAL_REQUEST_STATUS.APPROVED : APPROVAL_REQUEST_STATUS.DENIED,
+          reason: event.action === 'approval_gate_approve' ? 'approved by configured approver' : 'denied by configured approver',
+          resolvedAt: new Date().toISOString(),
+          resolvedBy: event.userOpenId,
+        },
+        { expectedRevision: event.revision },
+      );
+      if (!attempt.changed) {
+        if (attempt.reason === 'revision_mismatch') {
+          const staleToast = { type: 'info', content: '审批已更新，请操作最新卡片' };
+          const currentCard = renderApprovalRequestCard(attempt.request);
+          if (attempt.request.carrierMessageId === event.messageId) return { toast: staleToast, card: { type: 'raw', data: currentCard } };
+          return { toast: staleToast };
+        }
+        const alreadyToast = { type: 'info', content: '这条审批已经处理过了' };
+        const resolvedCard = renderApprovalResolvedCard(attempt.request);
+        if (attempt.request.carrierMessageId === event.messageId) return { toast: alreadyToast, card: { type: 'raw', data: resolvedCard } };
+        return { toast: alreadyToast };
+      }
+      const resolved = attempt.request;
       writeApprovalAudit({ dataDir: this.alertDataDir, request: resolved, phase: 'resolved', nowIso: resolved.resolvedAt });
       // A refused permission prompt only skips that step; claude goes on without it.
       if (resolved.status === APPROVAL_REQUEST_STATUS.DENIED && resolved.anchor !== APPROVAL_GATE_ANCHORS.TOOL_PERMISSION) {
@@ -2494,6 +2514,26 @@ export class EventHandler {
             logger.warn({ requestId: resolved.requestId, error }, 'ending the run after an approval deny failed');
           });
         }, this.denyStopDelayMs).unref?.();
+      } else if (resolved.status === APPROVAL_REQUEST_STATUS.APPROVED && resolved.anchor === APPROVAL_GATE_ANCHORS.TOOL_PERMISSION) {
+        // Claude's built-in safety checks (e.g. dangerous rm) can ignore a PermissionRequest allow
+        // and leave a countdown dialog in the terminal; check shortly after and point the owner to /keys.
+        setTimeout(() => {
+          const session = this.findActiveSessionByRunId(resolved.runId);
+          if (!session || session.state.terminalState !== 'running' || session.waitReminded) return;
+          const hasPendingCard = [...this.approvalRequests.listPending(), ...this.askRequests.listPending()]
+            .some((entry) => entry.runId === resolved.runId);
+          if (hasPendingCard) return;
+          const stillWaiting = this.residentWaitingFor(session);
+          if (!stillWaiting) return;
+          session.waitReminded = true;
+          const ownerOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
+          void this.feishu.replyText(
+            session.replyMessageId,
+            `<at user_id="${ownerOpenId}"></at> ⚠️ 刚刚已批准 ${resolved.toolName}，但 claude 终端仍停在安全确认框（${stillWaiting}），可能是内置安全检查未放行。主人请发 /keys 按键确认，或到电脑终端里确认。`,
+          ).catch((error: unknown) => {
+            logger.warn({ requestId: resolved.requestId, error }, 'post-allow terminal wait reminder failed');
+          });
+        }, this.allowVerifyDelayMs).unref?.();
       }
       const toast = { type: 'success', content: event.action === 'approval_gate_approve' ? '已批准' : '已拒绝' };
       const resolvedCard = renderApprovalResolvedCard(resolved);
@@ -2515,6 +2555,20 @@ export class EventHandler {
       if (!request) return { toast: { type: 'info', content: '没有可转派的审批' } };
       if (!request.allowedApproverOpenIds.includes(event.userOpenId)) {
         return { toast: { type: 'error', content: '你无权转派该审批' } };
+      }
+      if (!isApprovalPending(request.status)) {
+        const alreadyToast = { type: 'info', content: '这条审批已经处理过了' };
+        if (request.carrierMessageId === event.messageId) {
+          return { toast: alreadyToast, card: { type: 'raw', data: renderApprovalResolvedCard(request) } };
+        }
+        return { toast: alreadyToast };
+      }
+      if (event.revision !== undefined && event.revision !== (request.revision ?? 1)) {
+        const staleToast = { type: 'info', content: '审批已更新，请操作最新卡片' };
+        if (request.carrierMessageId === event.messageId) {
+          return { toast: staleToast, card: { type: 'raw', data: renderApprovalRequestCard(request) } };
+        }
+        return { toast: staleToast };
       }
       // 选择面板未落(W3.4 范围之外); 让 transfer 退化为 @全员重发 (发起者被本轮排除,
       // 其他审批人会被 allow-list 重新编辑).

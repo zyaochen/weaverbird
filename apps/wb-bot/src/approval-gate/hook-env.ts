@@ -1,5 +1,13 @@
 import type { FilteredEnv } from '../security/env-whitelist.js';
 
+export type PlanExitMode = 'default' | 'acceptEdits' | 'bypassPermissions';
+
+export function planExitModeForConsent(consentLevel?: string): PlanExitMode {
+  if (consentLevel === 'auto') return 'bypassPermissions';
+  if (consentLevel === 'relaxed') return 'acceptEdits';
+  return 'default';
+}
+
 export type ApprovalHookEnvOptions = {
   dataDir: string;
   runId: string;
@@ -11,6 +19,7 @@ export type ApprovalHookEnvOptions = {
   replyMessageId: string;
   agentId: string;
   codeOwnerConfigPath?: string;
+  planExitMode?: PlanExitMode;
 };
 
 export function buildApprovalHookEnv(
@@ -31,5 +40,6 @@ export function buildApprovalHookEnv(
     WB_APPROVAL_REPLY_MESSAGE_ID: options.replyMessageId,
     WB_APPROVAL_AGENT_ID: options.agentId,
     ...(options.codeOwnerConfigPath ? { WB_APPROVAL_CODE_OWNER_CONFIG_PATH: options.codeOwnerConfigPath } : {}),
+    ...(options.planExitMode ? { WB_APPROVAL_PLAN_EXIT_MODE: options.planExitMode } : {}),
   } as FilteredEnv<'agent-cli'>;
 }

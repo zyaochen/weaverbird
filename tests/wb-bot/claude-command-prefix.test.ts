@@ -42,22 +42,24 @@ function invocationFor(command: string): Invocation {
 }
 
 describe('WB_CLAUDE_COMMAND with extra words', () => {
-  it('keeps a launcher subcommand in front of the approval settings', () => {
+  it('keeps a launcher subcommand in front of the approval hook flag', () => {
     const { command, args } = invocationFor('llm-relay run my-preset');
     expect(command).toBe('llm-relay');
-    expect(args.slice(0, 3)).toEqual(['run', 'my-preset', '--settings']);
+    expect(args.slice(0, 2)).toEqual(['run', 'my-preset']);
+    expect(['--plugin-dir', '--settings']).toContain(args[2]);
   });
 
   it('still passes a wrapper flag such as --model before the claude args', () => {
     const { command, args } = invocationFor('claude-w --model some-model');
     expect(command).toBe('claude-w');
-    expect(args.slice(0, 3)).toEqual(['--model', 'some-model', '--settings']);
+    expect(args.slice(0, 2)).toEqual(['--model', 'some-model']);
+    expect(['--plugin-dir', '--settings']).toContain(args[2]);
   });
 
-  it("runs claude with the user's own config: the approval hook comes from --settings, not a separate config dir", () => {
+  it("runs claude with the user's own config: the approval hook comes from --plugin-dir or --settings, not a separate config dir", () => {
     delete process.env['CLAUDE_CONFIG_DIR'];
     const { args, env } = invocationFor('claude');
-    expect(args[0]).toBe('--settings');
+    expect(['--plugin-dir', '--settings']).toContain(args[0]);
     expect(env['CLAUDE_CONFIG_DIR']).toBeUndefined();
   });
 });

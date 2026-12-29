@@ -28,8 +28,20 @@ export function launchHash(command: readonly string[], cwd: string, env: NodeJS.
 
 export type StartupDialog = 'trust' | 'bypass';
 const DIALOG_RETRY_MS = 3000;
+const MAX_BYPASS_CONFIRM_ATTEMPTS = 3;
 /** tmux before 3.7 cannot tell when the input box is up; claude idle this long stands in for it. */
 const READY_SETTLE_MS = 2000;
+
+/** Whether the launch command itself asked Claude Code for Bypass Permissions mode. */
+export function commandRequestsBypass(command: readonly string[]): boolean {
+  for (let i = 0; i < command.length; i++) {
+    const arg = command[i];
+    if (arg === '--dangerously-skip-permissions' || arg === '--allow-dangerously-skip-permissions') return true;
+    if (arg === '--permission-mode=bypassPermissions') return true;
+    if (arg === '--permission-mode' && command[i + 1] === 'bypassPermissions') return true;
+  }
+  return false;
+}
 
 /**
  * Screens claude shows before it takes input. The trust prompt and the bypass-permissions warning
@@ -188,7 +200,9 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
   }
   const startedAt = clock.now();
   const timeout = options.startupTimeoutMs ?? 60_000;
+  const allowBypassConfirm = commandRequestsBypass(options.command);
   let answered = null as { dialog: StartupDialog; at: number } | null;
+  let bypassAttempts = 0;
   let idleSince: number | null = null;
   let setupSince: number | null = null;
   while (true) {
@@ -201,11 +215,24 @@ export async function ensureResidentSession(options: EnsureOptions): Promise<Ens
     const dialog = detectStartupDialog(screen);
     if (dialog) {
       setupSince = null;
+      if (dialog === 'bypass' && !allowBypassConfirm) {
+        await tmux.killSession(name);
+        throw new ResidentStartError('claude asked for Bypass Permissions confirmation, which this launch did not request', screen);
+      }
       // Answer again if the same prompt is still up after a while.
       if (answered?.dialog !== dialog || clock.now() - answered.at > DIALOG_RETRY_MS) {
-        options.log?.(`answering claude startup prompt: ${dialog}`);
-        if (dialog === 'bypass') await tmux.sendKeys(target, 'Down', 'Enter');
-        else await tmux.sendKeys(target, 'Enter');
+        if (dialog === 'bypass') {
+          if (bypassAttempts >= MAX_BYPASS_CONFIRM_ATTEMPTS) {
+            await tmux.killSession(name);
+            throw new ResidentStartError(`claude stayed on Bypass Permissions confirmation after ${MAX_BYPASS_CONFIRM_ATTEMPTS} attempts`, screen);
+          }
+          bypassAttempts += 1;
+          options.log?.(`answering claude startup prompt: ${dialog} (attempt ${bypassAttempts}/${MAX_BYPASS_CONFIRM_ATTEMPTS})`);
+          await tmux.sendKeys(target, 'Down', 'Enter');
+        } else {
+          options.log?.(`answering claude startup prompt: ${dialog}`);
+          await tmux.sendKeys(target, 'Enter');
+        }
         answered = { dialog, at: clock.now() };
       }
     } else {

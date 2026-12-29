@@ -1,4 +1,6 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { approvalGateDir } from '../../../../packages/core/src/paths.js';
@@ -43,6 +45,8 @@ export function buildNodeInvocation(scriptPath: string): string {
 export type ApprovalHookFiles = {
   wrapperScriptPath: string;
   claudeSettingsPath: string;
+  claudePluginDir: string;
+  claudeSupportsPluginDir: boolean;
   codexHome: string;
   codexRuntimeArgs: string[];
   /** `-c` overrides for `codex app-server` (WB_CODEX_TRANSPORT=app-server). */
@@ -316,24 +320,78 @@ function buildCodexConfig(wrapperScriptPath: string, sourceConfigRaw: string): s
 /** A permission card waits 15 minutes; the hook gets a minute more to hand the answer back. */
 const PERMISSION_HOOK_TIMEOUT_S = APPROVAL_GATE_TIMEOUT_MS.toolPermission / 1000 + 60;
 
+/** Claude Code >= 2.1 composes multiple `--plugin-dir` flags alongside a launcher's `--settings`. */
+export function parseClaudeVersion(raw: string): [number, number, number] | null {
+  const match = /\b(\d+)\.(\d+)\.(\d+)\b/.exec(raw);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export function versionSupportsPluginDir(raw: string): boolean {
+  const parsed = parseClaudeVersion(raw);
+  if (!parsed) return false;
+  const [major, minor] = parsed;
+  return major > 2 || (major === 2 && minor >= 1);
+}
+
+let cachedDefaultPluginDirSupport: boolean | null = null;
+
+function probeClaudePluginDirSupport(claudeCommand?: string): boolean {
+  if (!claudeCommand && cachedDefaultPluginDirSupport !== null) {
+    return cachedDefaultPluginDirSupport;
+  }
+  const raw = (claudeCommand ?? 'claude').trim();
+  const words = raw.split(/\s+/).filter(Boolean);
+  const head = words[0];
+  if (!head) return false;
+  let supported = false;
+  try {
+    const result = spawnSync(head, [...words.slice(1), '--version'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (result.status === 0) {
+      supported = versionSupportsPluginDir(`${result.stdout ?? ''}\n${result.stderr ?? ''}`);
+    }
+  } catch {
+    supported = false;
+  }
+  if (!claudeCommand) cachedDefaultPluginDirSupport = supported;
+  return supported;
+}
+
 /**
- * Claude CLI args that load the approval hook. Never add `--bare`: it makes Claude Code skip
- * hooks, which silently turns the whole approval gate off.
+ * Claude CLI args that load the approval hook. Prefers `--plugin-dir` on Claude Code >= 2.1 so
+ * launcher-supplied `--settings` (gateway, model, personal hooks) are preserved rather than
+ * replaced; falls back to `--settings` on older or unreadable CLIs. Never add `--bare`: it makes
+ * Claude Code skip hooks, which silently turns the whole approval gate off.
  */
 export function claudeApprovalArgs(files: ApprovalHookFiles): string[] {
+  if (files.claudeSupportsPluginDir && existsSync(join(files.claudePluginDir, 'hooks', 'hooks.json'))) {
+    return ['--plugin-dir', files.claudePluginDir];
+  }
   return ['--settings', files.claudeSettingsPath];
 }
 
 export function prepareApprovalHookFiles(options: {
   dataDir: string;
   hookScriptPath: string;
+  claudeCommand?: string;
+  /** Override version probe (used by tests to exercise both `--plugin-dir` and `--settings` paths). */
+  supportsPluginDir?: boolean;
 }): ApprovalHookFiles {
   const root = approvalGateDir(options.dataDir);
   const hooksDir = join(root, 'hooks');
   const claudeDir = join(root, 'claude');
+  const claudePluginDir = join(root, 'claude-plugin');
+  const claudePluginMetaDir = join(claudePluginDir, '.claude-plugin');
+  const claudePluginHooksDir = join(claudePluginDir, 'hooks');
   const codexHome = join(root, 'codex-home');
   mkdirSync(hooksDir, { recursive: true });
   mkdirSync(claudeDir, { recursive: true });
+  mkdirSync(claudePluginMetaDir, { recursive: true });
+  mkdirSync(claudePluginHooksDir, { recursive: true });
   mkdirSync(codexHome, { recursive: true });
 
   const wrapperScriptPath = join(hooksDir, 'approval-gate-hook.sh');
@@ -341,38 +399,49 @@ export function prepareApprovalHookFiles(options: {
   writeFileSync(wrapperScriptPath, `#!/bin/sh\nexec ${invocation} "$@"\n`, { mode: 0o755 });
   chmodSync(wrapperScriptPath, 0o755);
 
+  const claudeHooks = {
+    PreToolUse: [
+      {
+        matcher: '*',
+        hooks: [
+          {
+            type: 'command',
+            command: wrapperScriptPath,
+            timeout: 3605,
+            statusMessage: 'Checking approval gate',
+          },
+        ],
+      },
+    ],
+    // claude's own permission prompts, asked on a card (a claude kept running in tmux).
+    PermissionRequest: [
+      {
+        matcher: '*',
+        hooks: [
+          {
+            type: 'command',
+            command: wrapperScriptPath,
+            timeout: PERMISSION_HOOK_TIMEOUT_S,
+            statusMessage: 'Asking in the chat',
+          },
+        ],
+      },
+    ],
+  };
+
+  const hooksPayload = JSON.stringify({ hooks: claudeHooks }, null, 2);
   const claudeSettingsPath = join(claudeDir, 'settings.json');
-  writeFileSync(claudeSettingsPath, JSON.stringify({
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: '*',
-          hooks: [
-            {
-              type: 'command',
-              command: wrapperScriptPath,
-              timeout: 3605,
-              statusMessage: 'Checking approval gate',
-            },
-          ],
-        },
-      ],
-      // claude's own permission prompts, asked on a card (a claude kept running in tmux).
-      PermissionRequest: [
-        {
-          matcher: '*',
-          hooks: [
-            {
-              type: 'command',
-              command: wrapperScriptPath,
-              timeout: PERMISSION_HOOK_TIMEOUT_S,
-              statusMessage: 'Asking in the chat',
-            },
-          ],
-        },
-      ],
-    },
+  writeFileSync(claudeSettingsPath, hooksPayload);
+
+  const digest = createHash('sha256').update(hooksPayload).digest('hex').slice(0, 12);
+  writeFileSync(join(claudePluginMetaDir, 'plugin.json'), JSON.stringify({
+    name: 'weaverbird-approval-hooks',
+    version: `1.0.0-${digest}`,
+    description: 'Weaverbird approval gate, question cards, and resident permission prompts',
   }, null, 2));
+  writeFileSync(join(claudePluginHooksDir, 'hooks.json'), hooksPayload);
+
+  const claudeSupportsPluginDir = options.supportsPluginDir ?? probeClaudePluginDirSupport(options.claudeCommand);
 
   const sourceCodexHome = resolveSourceCodexHome();
   syncCodexHome(sourceCodexHome, codexHome);
@@ -386,5 +455,13 @@ export function prepareApprovalHookFiles(options: {
   const codexRuntimeArgs = buildCodexRuntimeArgs(wrapperScriptPath, sourceConfigRaw);
   const codexAppServerArgs = buildCodexAppServerArgs(wrapperScriptPath);
 
-  return { wrapperScriptPath, claudeSettingsPath, codexHome, codexRuntimeArgs, codexAppServerArgs };
+  return {
+    wrapperScriptPath,
+    claudeSettingsPath,
+    claudePluginDir,
+    claudeSupportsPluginDir,
+    codexHome,
+    codexRuntimeArgs,
+    codexAppServerArgs,
+  };
 }
