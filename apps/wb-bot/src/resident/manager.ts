@@ -453,8 +453,12 @@ export class ResidentClaudes {
       const turn = record.turn;
       let watch = this.watches.get(record.key);
       if (!watch || watch.path !== path) {
-        // From what is written from now on; what was there before is not news.
-        watch = { path, reader: new TranscriptReader(path, TranscriptReader.sizeOf(path)), collector: new SideTurnCollector(), afterRun: turn?.runId ?? null };
+        // Start from where the bot's last completed turn stopped so a fast turn followed
+        // immediately by terminal input before the first sideTurns() tick is never skipped.
+        const startOffset = turn?.endedAt && turn.transcriptEnd?.path === path
+          ? turn.transcriptEnd.offset
+          : TranscriptReader.sizeOf(path);
+        watch = { path, reader: new TranscriptReader(path, startOffset), collector: new SideTurnCollector(), afterRun: turn?.runId ?? null };
         this.watches.set(record.key, watch);
       }
       if (turn && !turn.endedAt) {
