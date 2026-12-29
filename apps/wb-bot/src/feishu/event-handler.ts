@@ -51,7 +51,7 @@ import { ApprovalRequestStore } from '../approval-gate/store.js';
 import { renderApprovalRequestCard, renderApprovalResolvedCard, renderApprovalCountdownText } from '../approval-gate/cards.js';
 import { approverNotifyChatId, createCardApprovalNotifier, type ApprovalNotifier } from '../approval-gate/notifier.js';
 import { writeApprovalAudit } from '../approval-gate/audit.js';
-import { APPROVAL_GATE_ANCHORS, APPROVAL_REQUEST_STATUS } from '../../../../packages/core/src/approval-gate/contracts.js';
+import { APPROVAL_GATE_ANCHORS, APPROVAL_REQUEST_STATUS, isApprovalPending } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { claudeApprovalArgs, prepareApprovalHookFiles, type ApprovalHookFiles } from '../approval-gate/hook-files.js';
 import { AskRequestStore, type AskRequestRecord } from '../agent-ask/store.js';
 import { dropSendRequests, SEND_MAX_PER_RUN } from '../agent-send/outbox.js';
@@ -2476,12 +2476,29 @@ export class EventHandler {
       if (!request.allowedApproverOpenIds.includes(event.userOpenId)) {
         return { toast: { type: 'error', content: '你无权处理该审批' } };
       }
-      const resolved = this.approvalRequests.resolve(event.requestId, {
-        status: event.action === 'approval_gate_approve' ? APPROVAL_REQUEST_STATUS.APPROVED : APPROVAL_REQUEST_STATUS.DENIED,
-        reason: event.action === 'approval_gate_approve' ? 'approved by configured approver' : 'denied by configured approver',
-        resolvedAt: new Date().toISOString(),
-        resolvedBy: event.userOpenId,
-      });
+      const attempt = this.approvalRequests.tryResolve(
+        event.requestId,
+        {
+          status: event.action === 'approval_gate_approve' ? APPROVAL_REQUEST_STATUS.APPROVED : APPROVAL_REQUEST_STATUS.DENIED,
+          reason: event.action === 'approval_gate_approve' ? 'approved by configured approver' : 'denied by configured approver',
+          resolvedAt: new Date().toISOString(),
+          resolvedBy: event.userOpenId,
+        },
+        { expectedRevision: event.revision },
+      );
+      if (!attempt.changed) {
+        if (attempt.reason === 'revision_mismatch') {
+          const staleToast = { type: 'info', content: '审批已更新，请操作最新卡片' };
+          const currentCard = renderApprovalRequestCard(attempt.request);
+          if (attempt.request.carrierMessageId === event.messageId) return { toast: staleToast, card: { type: 'raw', data: currentCard } };
+          return { toast: staleToast };
+        }
+        const alreadyToast = { type: 'info', content: '这条审批已经处理过了' };
+        const resolvedCard = renderApprovalResolvedCard(attempt.request);
+        if (attempt.request.carrierMessageId === event.messageId) return { toast: alreadyToast, card: { type: 'raw', data: resolvedCard } };
+        return { toast: alreadyToast };
+      }
+      const resolved = attempt.request;
       writeApprovalAudit({ dataDir: this.alertDataDir, request: resolved, phase: 'resolved', nowIso: resolved.resolvedAt });
       // A refused permission prompt only skips that step; claude goes on without it.
       if (resolved.status === APPROVAL_REQUEST_STATUS.DENIED && resolved.anchor !== APPROVAL_GATE_ANCHORS.TOOL_PERMISSION) {
@@ -2515,6 +2532,20 @@ export class EventHandler {
       if (!request) return { toast: { type: 'info', content: '没有可转派的审批' } };
       if (!request.allowedApproverOpenIds.includes(event.userOpenId)) {
         return { toast: { type: 'error', content: '你无权转派该审批' } };
+      }
+      if (!isApprovalPending(request.status)) {
+        const alreadyToast = { type: 'info', content: '这条审批已经处理过了' };
+        if (request.carrierMessageId === event.messageId) {
+          return { toast: alreadyToast, card: { type: 'raw', data: renderApprovalResolvedCard(request) } };
+        }
+        return { toast: alreadyToast };
+      }
+      if (event.revision !== undefined && event.revision !== (request.revision ?? 1)) {
+        const staleToast = { type: 'info', content: '审批已更新，请操作最新卡片' };
+        if (request.carrierMessageId === event.messageId) {
+          return { toast: staleToast, card: { type: 'raw', data: renderApprovalRequestCard(request) } };
+        }
+        return { toast: staleToast };
       }
       // 选择面板未落(W3.4 范围之外); 让 transfer 退化为 @全员重发 (发起者被本轮排除,
       // 其他审批人会被 allow-list 重新编辑).

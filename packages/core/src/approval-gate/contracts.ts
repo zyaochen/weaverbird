@@ -45,6 +45,10 @@ export const APPROVAL_REQUEST_STATUS = {
 
 export type ApprovalRequestStatus = typeof APPROVAL_REQUEST_STATUS[keyof typeof APPROVAL_REQUEST_STATUS];
 
+export function isApprovalPending(status: ApprovalRequestStatus): boolean {
+  return status === APPROVAL_REQUEST_STATUS.PENDING_DISPATCH || status === APPROVAL_REQUEST_STATUS.PENDING_APPROVAL;
+}
+
 export const APPROVAL_CARRIER = {
   APPROVAL_APP: 'approval_app',
   GROUP_CARD: 'group_card',
@@ -74,6 +78,8 @@ export type ApprovalRequestRecord = {
   resource: string;
   summary: string;
   allowedApproverOpenIds: string[];
+  /** Monotonic revision of the approval preview/approver list; incremented on transfer. */
+  revision?: number;
   carrier?: ApprovalCarrier;
   carrierMessageId?: string;
   /** The hook process waiting on it; once it is gone nobody is waiting (answered in the terminal). */

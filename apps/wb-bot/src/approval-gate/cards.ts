@@ -62,9 +62,9 @@ export function renderApprovalRequestCard(request: ApprovalRequestRecord): Recor
         operationElement(request),
         { tag: 'markdown', content: runLine(request), text_size: 'notation' },
         buttonRow([
-          callbackButton('批准', { action: 'approval_gate_approve', requestId: request.requestId }, 'primary_filled'),
-          callbackButton('拒绝', { action: 'approval_gate_deny', requestId: request.requestId }),
-          callbackButton('转派', { action: 'approval_gate_transfer', requestId: request.requestId }),
+          callbackButton('批准', { action: 'approval_gate_approve', requestId: request.requestId, revision: request.revision ?? 1 }, 'primary_filled'),
+          callbackButton('拒绝', { action: 'approval_gate_deny', requestId: request.requestId, revision: request.revision ?? 1 }),
+          callbackButton('转派', { action: 'approval_gate_transfer', requestId: request.requestId, revision: request.revision ?? 1 }),
         ]),
       ],
     },

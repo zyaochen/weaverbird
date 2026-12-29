@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { appendNdjsonLine, readNdjsonSegments } from '../../../../packages/core/src/util/ndjson-rotation.js';
@@ -6,12 +6,17 @@ import { approvalRequestsPath, approvalResolutionPath } from '../../../../packag
 import {
   APPROVAL_CARRIER,
   APPROVAL_REQUEST_STATUS,
+  isApprovalPending,
   type ApprovalCarrier,
   type ApprovalGateMatch,
   type ApprovalMirrorEntry,
   type ApprovalRequestRecord,
   type ApprovalResolutionRecord,
 } from '../../../../packages/core/src/approval-gate/contracts.js';
+
+export type ResolveApprovalResult =
+  | { changed: true; request: ApprovalRequestRecord }
+  | { changed: false; request: ApprovalRequestRecord; reason: 'already_resolved' | 'revision_mismatch' };
 
 export type ApprovalRequestCreateInput = {
   runId: string;
@@ -65,6 +70,7 @@ export class ApprovalRequestStore {
       resource: input.match.resource,
       summary: input.match.summary,
       allowedApproverOpenIds: [...new Set(input.allowedApproverOpenIds ?? [input.userOpenId])].sort(),
+      revision: 1,
       carrier: input.carrier,
       ...(input.hookPid ? { hookPid: input.hookPid } : {}),
     };
@@ -86,8 +92,25 @@ export class ApprovalRequestStore {
     return next;
   }
 
-  resolve(requestId: string, resolution: Omit<ApprovalResolutionRecord, 'requestId' | 'runId'>): ApprovalRequestRecord {
+  /**
+   * Resolves a pending request once (fail-closed on terminal state or stale card revision).
+   * Returns `changed: false` without overwriting the resolution file when already resolved
+   * or when `expectedRevision` does not match the current revision.
+   */
+  tryResolve(
+    requestId: string,
+    resolution: Omit<ApprovalResolutionRecord, 'requestId' | 'runId'>,
+    options: { expectedRevision?: number } = {},
+  ): ResolveApprovalResult {
+    this.replay();
     const request = this.requireRequest(requestId);
+    if (!isApprovalPending(request.status)) {
+      return { changed: false, request: { ...request }, reason: 'already_resolved' };
+    }
+    const currentRevision = request.revision ?? 1;
+    if (options.expectedRevision !== undefined && options.expectedRevision !== currentRevision) {
+      return { changed: false, request: { ...request }, reason: 'revision_mismatch' };
+    }
     const next: ApprovalRequestRecord = {
       ...request,
       status: resolution.status,
@@ -105,7 +128,11 @@ export class ApprovalRequestStore {
       resolvedBy: resolution.resolvedBy,
     });
     this.writeMirror({ ts: resolution.resolvedAt, op: 'request_resolved', request: next });
-    return next;
+    return { changed: true, request: { ...next } };
+  }
+
+  resolve(requestId: string, resolution: Omit<ApprovalResolutionRecord, 'requestId' | 'runId'>): ApprovalRequestRecord {
+    return this.tryResolve(requestId, resolution).request;
   }
 
   /**
@@ -115,13 +142,15 @@ export class ApprovalRequestStore {
    * audit 上以一次"request_dispatched (re-targeted)" 镜像登记 (含 approver 列表 diff).
    */
   transferInPlace(requestId: string, newApproverOpenIds: string[], nowIso = this.nowFn()): ApprovalRequestRecord {
+    this.replay();
     const previous = this.requireRequest(requestId);
-    if (previous.status !== APPROVAL_REQUEST_STATUS.PENDING_DISPATCH && previous.status !== APPROVAL_REQUEST_STATUS.PENDING_APPROVAL) {
+    if (!isApprovalPending(previous.status)) {
       throw new Error(`approval request ${requestId} is not pending (status=${previous.status})`);
     }
     const next: ApprovalRequestRecord = {
       ...previous,
       allowedApproverOpenIds: [...new Set(newApproverOpenIds)].sort(),
+      revision: (previous.revision ?? 1) + 1,
     };
     this.requests.set(requestId, next);
     this.writeMirror({ ts: nowIso, op: 'request_dispatched', request: next });
@@ -137,20 +166,22 @@ export class ApprovalRequestStore {
   listPending(): ApprovalRequestRecord[] {
     this.replay();
     return [...this.requests.values()]
-      .filter((request) => request.status === APPROVAL_REQUEST_STATUS.PENDING_DISPATCH || request.status === APPROVAL_REQUEST_STATUS.PENDING_APPROVAL)
+      .filter((request) => isApprovalPending(request.status))
       .map((request) => ({ ...request }));
   }
 
   expireOverdue(nowIso = this.nowFn()): ApprovalRequestRecord[] {
+    this.replay();
     const expired: ApprovalRequestRecord[] = [];
     for (const request of this.requests.values()) {
-      if (request.status !== APPROVAL_REQUEST_STATUS.PENDING_DISPATCH && request.status !== APPROVAL_REQUEST_STATUS.PENDING_APPROVAL) continue;
+      if (!isApprovalPending(request.status)) continue;
       if (Date.parse(request.deadlineAt) > Date.parse(nowIso)) continue;
-      expired.push(this.resolve(request.requestId, {
+      const result = this.tryResolve(request.requestId, {
         status: APPROVAL_REQUEST_STATUS.EXPIRED,
         reason: 'approval timeout',
         resolvedAt: nowIso,
-      }));
+      });
+      if (result.changed) expired.push(result.request);
     }
     return expired;
   }
@@ -177,7 +208,9 @@ export class ApprovalRequestStore {
   private writeResolution(entry: ApprovalResolutionRecord): void {
     const path = approvalResolutionPath(this.dataDir, entry.requestId);
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(entry, null, 2));
+    const temp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(temp, JSON.stringify(entry, null, 2));
+    renameSync(temp, path);
   }
 }
 
@@ -188,5 +221,9 @@ export function defaultApprovalCarrier(isApprovalAppAvailable: boolean): Approva
 export function readApprovalResolution(dataDir: string, requestId: string): ApprovalResolutionRecord | null {
   const path = approvalResolutionPath(dataDir, requestId);
   if (!existsSync(path)) return null;
-  return JSON.parse(readFileSync(path, 'utf8')) as ApprovalResolutionRecord;
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) as ApprovalResolutionRecord;
+  } catch {
+    return null;
+  }
 }

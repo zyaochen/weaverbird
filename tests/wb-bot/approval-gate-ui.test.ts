@@ -150,4 +150,90 @@ describe('approval gate card actions', () => {
 
     store.close();
   });
+
+  it('refuses to overwrite a terminal approval or accept a stale card revision', async () => {
+    const dataDir = mkRoot();
+    process.env['WB_DATA_DIR'] = dataDir;
+    const store = new BindingStore(join(dataDir, 'wb-bot.db'));
+    const handler = new EventHandler({
+      register() {},
+      lookup() { return null; },
+      list() { return []; },
+      async isAvailable() { return null; },
+    }, store, {
+      async replyCard() { return 'reply-approval'; },
+      async updateCard() {},
+      async replyText() { return 'msg-1'; },
+    });
+
+    const approvalStore = new ApprovalRequestStore(dataDir, () => '2026-06-26T00:00:00.000Z');
+    const request = approvalStore.create({
+      runId: 'run-rev-1',
+      botId: 'default',
+      sessionId: 'default:ou_owner:grp',
+      userOpenId: 'ou_owner',
+      threadId: 'grp',
+      sourceMessageId: 'm1',
+      replyMessageId: 'reply-1',
+      agentId: 'claude-code',
+      cwd: '/repo',
+      match: {
+        anchor: 'envVarChange',
+        approverPolicy: 'owner',
+        timeoutMs: 30 * 60 * 1000,
+        toolName: 'Edit',
+        toolInput: { file_path: '/repo/.env' },
+        summary: '/repo/.env',
+        resource: '/repo/.env',
+      },
+      allowedApproverOpenIds: ['ou_owner', 'ou_admin'],
+      carrier: 'group_card',
+    });
+    approvalStore.markDispatched(request.requestId, 'group_card', 'card-rev');
+    expect(request.revision).toBe(1);
+
+    // Transfer increments revision to 2 and removes ou_owner; clicking an old rev-1 card by ou_admin fails closed.
+    const transferred = approvalStore.transferInPlace(request.requestId, ['ou_admin']);
+    expect(transferred.revision).toBe(2);
+
+    const staleClick = await handler.handleCardAction({
+      eventId: 'evt-stale',
+      userOpenId: 'ou_admin',
+      threadId: 'grp',
+      messageId: 'card-rev',
+      action: 'approval_gate_approve',
+      requestId: request.requestId,
+      revision: 1,
+    });
+    expect((staleClick as { toast?: { content?: string } }).toast?.content).toBe('审批已更新，请操作最新卡片');
+    expect(new ApprovalRequestStore(dataDir).get(request.requestId)?.status).toBe(APPROVAL_REQUEST_STATUS.PENDING_APPROVAL);
+
+    // Deny with current revision 2 succeeds.
+    const denied = await handler.handleCardAction({
+      eventId: 'evt-deny-v2',
+      userOpenId: 'ou_admin',
+      threadId: 'grp',
+      messageId: 'card-rev',
+      action: 'approval_gate_deny',
+      requestId: request.requestId,
+      revision: 2,
+    });
+    expect((denied as { toast?: { content?: string } }).toast?.content).toBe('已拒绝');
+
+    // A later approve click on the already-denied card must not flip it to APPROVED.
+    const replayApprove = await handler.handleCardAction({
+      eventId: 'evt-replay-approve',
+      userOpenId: 'ou_admin',
+      threadId: 'grp',
+      messageId: 'card-rev',
+      action: 'approval_gate_approve',
+      requestId: request.requestId,
+      revision: 2,
+    });
+    expect((replayApprove as { toast?: { content?: string } }).toast?.content).toBe('这条审批已经处理过了');
+    expect(replayApprove).toMatchObject({ card: { type: 'raw', data: { header: { title: { content: expect.stringContaining('已拒绝') } } } } });
+    expect(new ApprovalRequestStore(dataDir).get(request.requestId)?.status).toBe(APPROVAL_REQUEST_STATUS.DENIED);
+
+    store.close();
+  });
 });

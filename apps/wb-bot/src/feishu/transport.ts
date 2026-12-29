@@ -104,6 +104,7 @@ const ActionValueSchema = z.object({
   action: z.string().optional(),
   shortId: z.string().optional(),
   requestId: z.string().optional(),
+  revision: z.number().optional(),
   index: z.number().optional(),
 }).passthrough();
 const ActionSchema = z.object({ value: ActionValueSchema.optional(), form_value: z.record(z.string(), z.unknown()).optional() }).optional();
@@ -249,7 +250,7 @@ export async function readSender(
   };
 }
 
-function readCardAction(data: LarkCardActionPayload): { openId: string; messageId: string; threadId: string; chatId: string; action: string; shortId: string; requestId: string; index?: number; formValue?: Record<string, unknown> } {
+function readCardAction(data: LarkCardActionPayload): { openId: string; messageId: string; threadId: string; chatId: string; action: string; shortId: string; requestId: string; revision?: number; index?: number; formValue?: Record<string, unknown> } {
   const operator = data.operator ?? data.event?.operator;
   const context = data.context ?? data.event?.context;
   const action = data.action ?? data.event?.action;
@@ -262,6 +263,7 @@ function readCardAction(data: LarkCardActionPayload): { openId: string; messageI
     action: asString(action?.value?.action),
     shortId: asString(action?.value?.shortId),
     requestId: asString(action?.value?.requestId),
+    ...(typeof action?.value?.revision === 'number' ? { revision: action.value.revision } : {}),
     ...(typeof action?.value?.index === 'number' ? { index: action.value.index } : {}),
     ...(action?.form_value ? { formValue: action.form_value } : {}),
   };
@@ -852,6 +854,7 @@ export async function startTransport(
         action: parsed.action,
         shortId: parsed.shortId || undefined,
         requestId: parsed.requestId || undefined,
+        ...(parsed.revision !== undefined ? { revision: parsed.revision } : {}),
         chatId: parsed.chatId || undefined,
         ...(parsed.index !== undefined ? { artifactIndex: parsed.index } : {}),
         ...(parsed.formValue ? { formValue: parsed.formValue } : {}),

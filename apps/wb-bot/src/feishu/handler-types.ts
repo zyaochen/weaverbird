@@ -74,6 +74,7 @@ export type CardActionEvent = {
   action: string;
   shortId?: string;
   requestId?: string;
+  revision?: number;
   chatId?: string;
   /** send_artifact 按钮的产物序号; 提问卡选项按钮的选项序号. */
   artifactIndex?: number;

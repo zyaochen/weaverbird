@@ -24,11 +24,13 @@ import type { ActiveSession, CardActionEvent } from './handler-types.js';
 export async function voidRunApprovals(h: EventHandler, runId: string): Promise<void> {
   for (const pending of h.approvalRequests.listPending()) {
     if (pending.runId !== runId) continue;
-    const request = h.approvalRequests.resolve(pending.requestId, {
+    const attempt = h.approvalRequests.tryResolve(pending.requestId, {
       status: APPROVAL_REQUEST_STATUS.EXPIRED,
       reason: RUN_ENDED_REASON,
       resolvedAt: new Date().toISOString(),
     });
+    if (!attempt.changed) continue;
+    const request = attempt.request;
     writeApprovalAudit({ dataDir: h.alertDataDir, request, phase: 'resolved', nowIso: request.resolvedAt });
     if (!request.carrierMessageId) continue;
     try {
@@ -46,11 +48,13 @@ export async function voidRunApprovals(h: EventHandler, runId: string): Promise<
 export async function closeUnawaitedApprovals(h: EventHandler): Promise<void> {
   for (const pending of h.approvalRequests.listPending()) {
     if (!pending.hookPid || !h.isRunnerProcessStopped(pending.hookPid)) continue;
-    const request = h.approvalRequests.resolve(pending.requestId, {
+    const attempt = h.approvalRequests.tryResolve(pending.requestId, {
       status: APPROVAL_REQUEST_STATUS.EXPIRED,
       reason: HOOK_GONE_REASON,
       resolvedAt: new Date().toISOString(),
     });
+    if (!attempt.changed) continue;
+    const request = attempt.request;
     writeApprovalAudit({ dataDir: h.alertDataDir, request, phase: 'resolved', nowIso: request.resolvedAt });
     if (!request.carrierMessageId) continue;
     await h.feishu.updateCard(request.carrierMessageId, renderApprovalResolvedCard(request)).catch((error: unknown) => {
