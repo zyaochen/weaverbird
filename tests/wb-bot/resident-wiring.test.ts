@@ -119,7 +119,9 @@ describe.skipIf(!hasTmux())('resident claude through the bot', () => {
       expect(inv.command).toBe(bridge.command);
       const parsed = parseResidentTurnArgs(inv.args.slice(bridge.args.length));
       expect(parsed).toMatchObject({ runId: 'r1', replyId: 'card-1', sourceId: 'm1', token: 'sess-1', socket: residentSocket(botId), max: 8, model: 'opus' });
-      expect(parsed.command.slice(0, 5)).toEqual(['claude-w', '--model', 'opus', '--settings', expect.stringMatching(/settings\.json$/)]);
+      expect(parsed.command.slice(0, 3)).toEqual(['claude-w', '--model', 'opus']);
+      expect(['--plugin-dir', '--settings']).toContain(parsed.command[3]);
+      expect(parsed.command[4]).toMatch(/(?:claude-plugin|settings\.json)$/);
       expect(parsed.command).toEqual(expect.arrayContaining(['--effort', 'high', '--permission-mode', 'bypassPermissions']));
       expect(parsed.command).not.toContain('--print');
       expect(parsed.command).not.toContain('hi');
