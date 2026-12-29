@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { apiErrorCode, contextWindowOf, localCommandOutput, TranscriptReader, TurnTracker, type TranscriptRecord } from '../../packages/core/src/resident/transcript.js';
-import { detectSetupPage, detectStartupDialog, launchHash } from '../../packages/core/src/resident/session.js';
+import { commandRequestsBypass, detectSetupPage, detectStartupDialog, ensureResidentSession, launchHash, ResidentStartError } from '../../packages/core/src/resident/session.js';
+import type { Tmux } from '../../packages/core/src/resident/tmux.js';
 import { parseResidentTurnArgs, residentTurnArgs } from '../../packages/core/src/resident/resident-turn-main.js';
 import {
   readResidentRecord,
@@ -334,6 +335,72 @@ describe('startup dialogs', () => {
     expect(detectSetupPage(' Security notes:\n 1. Claude can make mistakes\n Press Enter to continue…')).toBe('security-notes');
     expect(detectSetupPage('❯ \n  ? for shortcuts')).toBeNull();
     expect(detectSetupPage('Quick safety check: Is this a project you created or one you trust?')).toBeNull();
+  });
+
+  it('detects when a launch command explicitly requested bypass permissions', () => {
+    expect(commandRequestsBypass(['claude', '--dangerously-skip-permissions'])).toBe(true);
+    expect(commandRequestsBypass(['claude', '--allow-dangerously-skip-permissions'])).toBe(true);
+    expect(commandRequestsBypass(['claude', '--permission-mode', 'bypassPermissions'])).toBe(true);
+    expect(commandRequestsBypass(['claude', '--permission-mode=bypassPermissions'])).toBe(true);
+    expect(commandRequestsBypass(['claude', '--permission-mode', 'default'])).toBe(false);
+    expect(commandRequestsBypass(['claude', '--permission-mode', 'plan'])).toBe(false);
+  });
+
+  it('refuses an unsolicited Bypass Permissions dialog and caps retries at 3 when requested', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-bypass-guard-'));
+    try {
+      const bypassScreen = 'WARNING: Claude Code running in Bypass Permissions mode\n❯ 1. No, exit\n  2. Yes, I accept';
+      const makeFakeTmux = (sentKeys: string[][], killed: string[]) => ({
+        async hasSession() { return false; },
+        async listSessions() { return []; },
+        async killSession(name: string) { killed.push(name); },
+        async newSession() {},
+        async paneInfo() { return { pid: 123, dead: false, deadStatus: null }; },
+        async capture() { return bypassScreen; },
+        async sendKeys(_target: string, ...keys: string[]) { sentKeys.push(keys); },
+        async bracketedPaste() { return false; },
+      }) as unknown as Tmux;
+
+      let now = 0;
+      const fakeClock = {
+        now: () => now,
+        sleep: async (ms: number) => { now += ms; },
+      };
+
+      const sent1: string[][] = [];
+      const killed1: string[] = [];
+      await expect(ensureResidentSession({
+        tmux: makeFakeTmux(sent1, killed1),
+        dir,
+        key: 'k-unsolicited',
+        name: 'wb-k-unsolicited',
+        cwd: dir,
+        command: ['claude', '--permission-mode', 'default'],
+        env: {},
+        clock: fakeClock,
+        findClaude: () => null,
+      })).rejects.toThrow(/did not request/i);
+      expect(sent1).toEqual([]);
+      expect(killed1).toContain('wb-k-unsolicited');
+
+      const sent2: string[][] = [];
+      const killed2: string[] = [];
+      await expect(ensureResidentSession({
+        tmux: makeFakeTmux(sent2, killed2),
+        dir,
+        key: 'k-stuck',
+        name: 'wb-k-stuck',
+        cwd: dir,
+        command: ['claude', '--permission-mode', 'bypassPermissions'],
+        env: {},
+        clock: fakeClock,
+        findClaude: () => null,
+      })).rejects.toThrow(ResidentStartError);
+      expect(sent2).toEqual([['Down', 'Enter'], ['Down', 'Enter'], ['Down', 'Enter']]);
+      expect(killed2).toContain('wb-k-stuck');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

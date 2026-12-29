@@ -236,4 +236,87 @@ describe('approval gate card actions', () => {
 
     store.close();
   });
+
+  it('reminds the owner to use /keys when Claude still sits on a safety dialog after a toolPermission allow', async () => {
+    const dataDir = mkRoot();
+    process.env['WB_DATA_DIR'] = dataDir;
+    const store = new BindingStore(join(dataDir, 'wb-bot.db'));
+    const replyText = vi.fn(async () => 'msg-warn');
+    const handler = new EventHandler({
+      register() {},
+      lookup() { return null; },
+      list() { return []; },
+      async isAvailable() { return null; },
+    }, store, {
+      async replyCard() { return 'card-perm'; },
+      async updateCard() {},
+      replyText,
+    });
+    (handler as any).allowVerifyDelayMs = 20;
+    (handler as any).residentClaudes = {
+      keyFor: () => 'k1',
+      waitingFor: () => 'permission prompt',
+    };
+
+    const approvalStore = new ApprovalRequestStore(dataDir, () => '2026-06-26T00:00:00.000Z');
+    const request = approvalStore.create({
+      runId: 'run-safety-1',
+      botId: 'default',
+      sessionId: 'default:ou_owner:grp',
+      userOpenId: 'ou_owner',
+      threadId: 'grp',
+      sourceMessageId: 'm1',
+      replyMessageId: 'reply-run-1',
+      agentId: 'claude-code',
+      cwd: '/repo',
+      match: {
+        anchor: 'toolPermission',
+        approverPolicy: 'owner',
+        timeoutMs: 15 * 60 * 1000,
+        toolName: 'Bash',
+        toolInput: { command: 'rm -rf ./*' },
+        summary: 'rm -rf ./*',
+        resource: 'rm -rf ./*',
+      },
+      allowedApproverOpenIds: ['ou_owner'],
+      carrier: 'group_card',
+    });
+    approvalStore.markDispatched(request.requestId, 'group_card', 'card-perm');
+
+    const scopeKey = 'ou_owner:grp:claude-code';
+    const session = {
+      scopeKey,
+      threadId: 'grp',
+      homeGroupId: null,
+      sourceMessageId: 'm1',
+      replyMessageId: 'reply-run-1',
+      run: null,
+      runId: 'run-safety-1',
+      pipeline: { force: vi.fn(async () => undefined), flush: vi.fn(async () => undefined) },
+      state: { ...createInitialState('claude-code', 'Claude Code', 'Claude Code'), cwd: '/repo', terminalState: 'running' },
+      extraMessageIds: [],
+      startedAt: Date.now(),
+      agentId: 'claude-code',
+    };
+    (handler as any).activeSessions.set(scopeKey, session);
+    (handler as any).activeSessionsByMessageId.set('reply-run-1', session);
+
+    const res = await handler.handleCardAction({
+      eventId: 'evt-safety-allow',
+      userOpenId: 'ou_owner',
+      threadId: 'grp',
+      messageId: 'card-perm',
+      action: 'approval_gate_approve',
+      requestId: request.requestId,
+      revision: 1,
+    });
+    expect((res as { toast?: { content?: string } }).toast?.content).toBe('已批准');
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(replyText).toHaveBeenCalledTimes(1);
+    expect(replyText).toHaveBeenCalledWith('reply-run-1', expect.stringContaining('/keys'));
+    expect((session as { waitReminded?: boolean }).waitReminded).toBe(true);
+
+    store.close();
+  });
 });

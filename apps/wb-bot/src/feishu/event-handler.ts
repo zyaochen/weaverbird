@@ -155,6 +155,8 @@ export class EventHandler {
   private readonly staleRunSweepMs: number;
   /** How long after a deny the run is stopped; the approval hook polls its answer every second. */
   private denyStopDelayMs = 1_500;
+  /** How long after approving a tool permission we re-check whether Claude's safety check kept the terminal dialog open. */
+  private allowVerifyDelayMs = 2_500;
   /** The run card notes a run gone quiet after this long; the thread gets one reminder at three times it. */
   readonly quietNoticeMs = parseQuietNoticeMs(process.env['WB_QUIET_NOTICE_MS']);
   readonly approvalRequests: ApprovalRequestStore;
@@ -2512,6 +2514,26 @@ export class EventHandler {
             logger.warn({ requestId: resolved.requestId, error }, 'ending the run after an approval deny failed');
           });
         }, this.denyStopDelayMs).unref?.();
+      } else if (resolved.status === APPROVAL_REQUEST_STATUS.APPROVED && resolved.anchor === APPROVAL_GATE_ANCHORS.TOOL_PERMISSION) {
+        // Claude's built-in safety checks (e.g. dangerous rm) can ignore a PermissionRequest allow
+        // and leave a countdown dialog in the terminal; check shortly after and point the owner to /keys.
+        setTimeout(() => {
+          const session = this.findActiveSessionByRunId(resolved.runId);
+          if (!session || session.state.terminalState !== 'running' || session.waitReminded) return;
+          const hasPendingCard = [...this.approvalRequests.listPending(), ...this.askRequests.listPending()]
+            .some((entry) => entry.runId === resolved.runId);
+          if (hasPendingCard) return;
+          const stillWaiting = this.residentWaitingFor(session);
+          if (!stillWaiting) return;
+          session.waitReminded = true;
+          const ownerOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
+          void this.feishu.replyText(
+            session.replyMessageId,
+            `<at user_id="${ownerOpenId}"></at> ⚠️ 刚刚已批准 ${resolved.toolName}，但 claude 终端仍停在安全确认框（${stillWaiting}），可能是内置安全检查未放行。主人请发 /keys 按键确认，或到电脑终端里确认。`,
+          ).catch((error: unknown) => {
+            logger.warn({ requestId: resolved.requestId, error }, 'post-allow terminal wait reminder failed');
+          });
+        }, this.allowVerifyDelayMs).unref?.();
       }
       const toast = { type: 'success', content: event.action === 'approval_gate_approve' ? '已批准' : '已拒绝' };
       const resolvedCard = renderApprovalResolvedCard(resolved);
