@@ -69,6 +69,26 @@ export type ResidentPaths = { dir: string; socket: string; tmuxConfig: string; t
 /** A claude running in one of the user's own tmux panes, that /adopt can take over. */
 export type LivePane = { pane: string; where: string; state: ClaudeProcessState };
 
+/** Snapshot of one live resident claude session for /status and /resident. */
+export type ResidentSessionSnapshot = {
+  key: string;
+  name: string;
+  cwd: string;
+  status: 'running' | 'waiting' | 'idle';
+  waitingFor?: string;
+  idleMs: number;
+  adopted: boolean;
+  version?: string;
+  sessionId: string | null;
+};
+
+export type ResidentCloseResult = {
+  closed: string[];
+  detached: string[];
+  skippedBusy: string[];
+  notFound?: boolean;
+};
+
 /** The bot side of resident claudes: where they are kept, and what the bot does to them between turns. */
 export class ResidentClaudes {
   readonly paths: ResidentPaths;
@@ -298,6 +318,78 @@ export class ResidentClaudes {
   async stop(key: string): Promise<void> {
     if (!this.record(key)?.adopted) await this.tmux.killSession(residentSessionName(key));
     removeResidentRecord(this.paths.dir, key);
+  }
+
+  /** Every live resident claude (bot-managed or adopted), most recently used first. */
+  async listLive(now = Date.now()): Promise<ResidentSessionSnapshot[]> {
+    const live = new Set(await this.tmux.listSessions());
+    const records = listResidentRecords(this.paths.dir).sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+    const result: ResidentSessionSnapshot[] = [];
+    for (const record of records) {
+      const ok = record.adopted ? await this.alive(record) : live.has(record.name);
+      if (!ok) continue;
+      const state = record.claudePid ? readClaudeProcessState(record.claudePid) : null;
+      const turnActive = Boolean(record.turn && !record.turn.endedAt);
+      let status: ResidentSessionSnapshot['status'] = 'idle';
+      let waitingFor: string | undefined;
+      if (state?.status === 'waiting') {
+        status = 'waiting';
+        waitingFor = state.waitingFor ?? 'dialog open';
+      } else if (turnActive || state?.status === 'busy') {
+        status = 'running';
+      }
+      result.push({
+        key: record.key,
+        name: record.name,
+        cwd: state?.cwd ?? record.cwd,
+        status,
+        ...(waitingFor ? { waitingFor } : {}),
+        idleMs: Math.max(0, now - record.lastUsedAt),
+        adopted: Boolean(record.adopted),
+        ...(state?.version ? { version: state.version } : {}),
+        sessionId: state?.sessionId ?? record.sessionId,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * Closes idle bot-managed resident sessions (`target === 'idle'`) or one targeted session by key
+   * prefix / session name. Running turns are never killed; adopted sessions are only detached.
+   */
+  async closeTarget(target: string): Promise<ResidentCloseResult> {
+    const live = await this.listLive();
+    const closed: string[] = [];
+    const detached: string[] = [];
+    const skippedBusy: string[] = [];
+    const normalized = target.trim();
+    if (normalized === 'idle' || normalized === 'all-idle') {
+      for (const entry of live) {
+        if (entry.adopted) continue;
+        if (entry.status !== 'idle') {
+          skippedBusy.push(entry.key);
+          continue;
+        }
+        await this.stop(entry.key);
+        closed.push(entry.key);
+      }
+      return { closed, detached, skippedBusy };
+    }
+    const matches = live.filter((entry) => entry.key === normalized || entry.key.startsWith(normalized) || entry.name === normalized);
+    if (matches.length !== 1) return { closed, detached, skippedBusy, notFound: true };
+    const chosen = matches[0]!;
+    if (chosen.status !== 'idle') {
+      skippedBusy.push(chosen.key);
+      return { closed, detached, skippedBusy };
+    }
+    if (chosen.adopted) {
+      this.detach(chosen.key);
+      detached.push(chosen.key);
+    } else {
+      await this.stop(chosen.key);
+      closed.push(chosen.key);
+    }
+    return { closed, detached, skippedBusy };
   }
 
   /** The claudes running in the user's own tmux panes, other than ones already adopted by this bot. */

@@ -9,7 +9,8 @@ import { renderCaptainStatusCard } from '../captain/captain-status.js';
 import { captainStopAll, renderCaptainStopAllCard } from '../captain/captain-stop-all.js';
 import type { ActiveSessionSnapshot, ControlPlaneConfig } from '../feishu/event-handler.js';
 import { parseCommand } from './parser.js';
-import { renderStatus } from './status.js';
+import { renderResidentList, renderStatus, type ResidentStatusEntry } from './status.js';
+import type { ResidentCloseResult } from '../resident/manager.js';
 import { renderLogs } from './logs.js';
 import { renderHealth } from './health.js';
 import { handleHistory } from './history.js';
@@ -64,6 +65,10 @@ export type CommandContext = {
   upgrade?: ChatUpgradeContext;
   /** A line /status adds when a newer version is out (update-notice.ts). */
   updateNotice?: () => string | null;
+  /** Live resident claude tmux sessions for /status and /resident. */
+  residentSessions?: () => Promise<ResidentStatusEntry[]>;
+  /** Stops an idle resident session (or all idle ones) via /resident close. */
+  closeResident?: (target: string) => Promise<ResidentCloseResult>;
 };
 
 /**
@@ -71,7 +76,7 @@ export type CommandContext = {
  * agent works, or run things unattended.
  */
 const OWNER_ONLY_COMMANDS = new Set([
-  '/status', '/stop-all', '/logs', '/health', '/tasks', '/queue-metrics', '/wb', '/list-bots',
+  '/status', '/resident', '/stop-all', '/logs', '/health', '/tasks', '/queue-metrics', '/wb', '/list-bots',
   '/cwd', '/cwd-add', '/cwd-list', '/cwd-rm', '/worktree', '/mode', '/cron', '/model', '/effort',
   '/idlecompact', '/upgrade', '/send-now',
 ]);
@@ -164,7 +169,8 @@ function renderHelp(ctx: CommandContext): string {
   const localControl = [
     '',
     '[本 bot 控制]',
-    '/status — 本 bot active run 摘要',
+    '/status — 本 bot active run 与常驻终端摘要',
+    '/resident [list|close <id|idle>] — 查看或清理常驻 claude 终端 (仅主人)',
     '/stop-all — 给本 bot 所有 active run 发 stop 信号',
     '/logs [tail=N] — 本 bot 最近日志',
     '/health — 本 bot 控制面 + WAL 健康',
@@ -236,11 +242,32 @@ export async function runCommand(input: string, ctx: CommandContext): Promise<st
   }
   if (command === '/status') {
     const captain = resolveCaptainContext({ botId: ctx.botId });
+    const residents = !captain.enabled && ctx.residentSessions ? await ctx.residentSessions().catch(() => []) : [];
     const status = captain.enabled
       ? renderCaptainStatusCard({ bots: captain.bots, store: ctx.store, dataDir: captain.dataDir, captainBotId: ctx.botId })
-      : renderStatus(ctx.activeSessions ? ctx.activeSessions() : [], ctx.controlPlane);
+      : renderStatus(ctx.activeSessions ? ctx.activeSessions() : [], ctx.controlPlane, residents);
     const notice = ctx.updateNotice?.();
     return notice ? `${status}\n\n${notice}` : status;
+  }
+  if (command === '/resident') {
+    if (!ctx.residentSessions) return '当前未启用常驻 claude 终端 (WB_CLAUDE_BACKEND=print 或没有 tmux)';
+    const sub = (args[0] ?? 'list').toLowerCase();
+    if (sub === 'list' || sub === 'ls') {
+      return renderResidentList(await ctx.residentSessions());
+    }
+    if (sub === 'close' || sub === 'rm' || sub === 'stop') {
+      const target = args[1];
+      if (!target) return '用法: `/resident close <id|idle>`';
+      if (!ctx.closeResident) return '当前环境不支持关闭常驻终端';
+      const result = await ctx.closeResident(target);
+      if (result.notFound) return `没有找到唯一匹配的常驻终端: ${target}。先发 /resident 查看编号`;
+      const parts: string[] = [];
+      if (result.closed.length > 0) parts.push(`已关闭 ${result.closed.length} 个空闲常驻终端 (${result.closed.map((id) => id.slice(0, 8)).join(', ')})`);
+      if (result.detached.length > 0) parts.push(`已断开 ${result.detached.length} 个接管终端 (${result.detached.map((id) => id.slice(0, 8)).join(', ')})`);
+      if (result.skippedBusy.length > 0) parts.push(`跳过 ${result.skippedBusy.length} 个正在运行或等待确认的终端 (${result.skippedBusy.map((id) => id.slice(0, 8)).join(', ')})`);
+      return parts.length > 0 ? parts.join('；') : '没有可关闭的空闲常驻终端';
+    }
+    return '用法: `/resident` 查看列表，`/resident close <id|idle>` 关闭空闲终端';
   }
   if (command === '/stop-all') {
     const captain = resolveCaptainContext({ botId: ctx.botId });

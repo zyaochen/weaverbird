@@ -8,7 +8,7 @@ export const BOT_COMMANDS: readonly string[] = [
   '/use', '/list-agents', '/agents', '/agent', '/now', '/whoami', '/reset-context', '/mode', '/model', '/effort',
   '/new', '/sessions', '/switch', '/fork', '/rewind', '/btw', '/idlecompact', '/adopt', '/detach', '/keys', '/send-now', '/cron',
   '/quote', '/summary', '/stop', '/stop-all', '/follow', '/cwd', '/cwd-add', '/cwd-list', '/cwd-rm', '/worktree',
-  '/status', '/logs', '/health', '/tasks', '/queue-metrics', '/list-bots', '/upgrade', '/require-mention', '/wb', '/help',
+  '/status', '/resident', '/logs', '/health', '/tasks', '/queue-metrics', '/list-bots', '/upgrade', '/require-mention', '/wb', '/help',
 ];
 
 /** Commands of claude's own that are one edit away from a bot command. */

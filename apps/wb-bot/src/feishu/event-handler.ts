@@ -577,6 +577,10 @@ export class EventHandler {
         ? () => this.captainConcurrency!.metrics.snapshot({ session_id: `${this.botId}:${command.userOpenId}:${command.threadId}` })
         : undefined,
       muteRegistry: this.muteRegistry,
+      ...(this.residentClaudes ? {
+        residentSessions: () => this.listResidentStatus(),
+        closeResident: (target: string) => this.residentClaudes!.closeTarget(target),
+      } : {}),
     });
     if (commandResult !== null) {
       await this.feishu.replyCard(command.messageId, renderCard({
@@ -841,6 +845,10 @@ export class EventHandler {
           progress: (text) => this.replySystemCard(event.messageId, text),
         },
         updateNotice: () => pendingUpdateNotice(this.alertDataDir, this.botId, runningVersion()),
+        ...(this.residentClaudes ? {
+          residentSessions: () => this.listResidentStatus(),
+          closeResident: (target: string) => this.residentClaudes!.closeTarget(target),
+        } : {}),
       });
       if (commandResult !== null) {
         await this.feishu.replyCard(event.messageId, renderCard({
@@ -2364,6 +2372,15 @@ export class EventHandler {
   }
 
   private handleDetach(event: MessageEvent): Promise<void> { return residentCommands.handleDetach(this, event); }
+
+  private async listResidentStatus() {
+    if (!this.residentClaudes) return [];
+    const entries = await this.residentClaudes.listLive();
+    return entries.map((entry) => {
+      const terminalUrl = this.terminal?.link(entry.key) ?? undefined;
+      return terminalUrl ? { ...entry, terminalUrl } : entry;
+    });
+  }
 
   private handleKeys(event: MessageEvent): Promise<void> { return residentCommands.handleKeys(this, event); }
 
