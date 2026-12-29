@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ActiveSessionSnapshot, ControlPlaneConfig } from '../feishu/event-handler.js';
+import { shortCwd } from '../feishu/card-renderer.js';
+import type { ResidentSessionSnapshot } from '../resident/manager.js';
+
+export type ResidentStatusEntry = ResidentSessionSnapshot & { terminalUrl?: string };
 
 function formatElapsed(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
@@ -34,7 +38,38 @@ function readStatusFile(runDir: string): string | null {
   }
 }
 
-export function renderStatus(sessions: ActiveSessionSnapshot[], cp?: ControlPlaneConfig): string {
+function formatResidentLine(entry: ResidentStatusEntry): string {
+  const icon = entry.status === 'waiting' ? '⚠️' : entry.status === 'running' ? '▶️' : '💤';
+  const stateLabel = entry.status === 'waiting'
+    ? `等待确认 (${entry.waitingFor ?? 'dialog'})`
+    : entry.status === 'running'
+      ? '运行中'
+      : `空闲 ${formatElapsed(entry.idleMs)}`;
+  const parts = [
+    `- ${icon} \`${entry.key.slice(0, 8)}\` · ${shortCwd(entry.cwd)} · ${stateLabel}`,
+  ];
+  if (entry.adopted) parts.push('接管');
+  if (entry.terminalUrl) parts.push(`[看终端](${entry.terminalUrl})`);
+  return parts.join(' · ');
+}
+
+export function renderResidentList(residents: ResidentStatusEntry[]): string {
+  if (residents.length === 0) return '当前没有活着的常驻 claude 终端';
+  const lines = [
+    `🖥️ 常驻 claude 终端 (${residents.length} 个)`,
+    '─────────────────────────────────────',
+    ...residents.map(formatResidentLine),
+    '─────────────────────────────────────',
+    '关闭空闲终端: `/resident close <id>` 或 `/resident close idle` (运行中的不会强杀, 接管的只断开)',
+  ];
+  return lines.join('\n');
+}
+
+export function renderStatus(
+  sessions: ActiveSessionSnapshot[],
+  cp?: ControlPlaneConfig,
+  residents: ResidentStatusEntry[] = [],
+): string {
   const now = Date.now();
   const ts = new Date(now).toISOString().replace('T', ' ').slice(0, 19);
   const lines: string[] = [];
@@ -68,6 +103,12 @@ export function renderStatus(sessions: ActiveSessionSnapshot[], cp?: ControlPlan
       parts.push(`state=${session.terminalState}/${session.stopState}`);
       lines.push(parts.join(' · '));
     }
+  }
+  if (residents.length > 0) {
+    lines.push('─────────────────────────────────────');
+    lines.push(`常驻 claude 终端: ${residents.length}`);
+    for (const entry of residents) lines.push(formatResidentLine(entry));
+    lines.push('清理空闲: `/resident close <id>` 或 `/resident close idle`');
   }
   lines.push('─────────────────────────────────────');
   lines.push('(single-bot 模式: 仅显示本进程 active runs)');

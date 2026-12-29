@@ -1,6 +1,6 @@
 import type { ApprovalRequestRecord } from '../../../../packages/core/src/approval-gate/contracts.js';
 import { getAgentDisplay } from '../agent-display.js';
-import { buttonRow, callbackButton, shortCwd } from '../feishu/card-renderer.js';
+import { buttonRow, callbackButton, collapsiblePanel, shortCwd } from '../feishu/card-renderer.js';
 
 function mentionApproversContent(request: ApprovalRequestRecord): string | null {
   if (!request.allowedApproverOpenIds.length) return null;
@@ -33,11 +33,42 @@ function anchorCallout(request: ApprovalRequestRecord): { emoji: string; verb: s
   return ANCHOR_HEADLINE[request.anchor] ?? { emoji: '⚠️', verb: '准备动敏感操作', explanation: '批准或拒绝即可, 可以转派' };
 }
 
-/** The command or path being approved, as a code block. */
-function operationElement(request: ApprovalRequestRecord): Record<string, unknown> {
-  // A plan is markdown claude wrote for people to read.
-  if (request.anchor === 'toolPermission' && request.toolName === 'ExitPlanMode') return { tag: 'markdown', content: request.summary };
-  return { tag: 'markdown', content: `\`\`\`\n${request.summary.replace(/```/g, "'''")}\n\`\`\`` };
+const INLINE_SUMMARY_MAX_CHARS = 240;
+const INLINE_SUMMARY_MAX_LINES = 5;
+const PREVIEW_MAX_CHARS = 200;
+const PREVIEW_MAX_LINES = 3;
+
+function escapeCodeBlock(text: string): string {
+  return text.replace(/```/g, "'''");
+}
+
+function previewText(text: string, maxLines: number, maxChars: number): string {
+  const lines = text.split('\n');
+  let snippet = lines.slice(0, maxLines).join('\n');
+  if (snippet.length > maxChars) snippet = `${snippet.slice(0, maxChars).trimEnd()}…`;
+  else if (lines.length > maxLines) snippet = `${snippet.trimEnd()}\n…`;
+  return snippet;
+}
+
+/** The command, diff, or plan being approved; long payloads show a compact preview plus a collapsible full text panel. */
+function operationElements(request: ApprovalRequestRecord): Array<Record<string, unknown>> {
+  const isPlan = request.anchor === 'toolPermission' && request.toolName === 'ExitPlanMode';
+  const summary = request.summary;
+  const lineCount = summary.split('\n').length;
+  const needsCollapse = summary.length > INLINE_SUMMARY_MAX_CHARS || lineCount > INLINE_SUMMARY_MAX_LINES;
+  if (!needsCollapse) {
+    if (isPlan) return [{ tag: 'markdown', content: summary }];
+    return [{ tag: 'markdown', content: `\`\`\`\n${escapeCodeBlock(summary)}\n\`\`\`` }];
+  }
+  const preview = previewText(summary, isPlan ? 4 : PREVIEW_MAX_LINES, isPlan ? 280 : PREVIEW_MAX_CHARS);
+  const fullContent = isPlan ? summary : `\`\`\`\n${escapeCodeBlock(summary)}\n\`\`\``;
+  const panelTitle = isPlan
+    ? `📋 查看完整方案 (${lineCount} 行 · ${summary.length} 字)`
+    : `📄 查看完整内容 (${lineCount} 行 · ${summary.length} 字)`;
+  return [
+    { tag: 'markdown', content: isPlan ? preview : `\`\`\`\n${escapeCodeBlock(preview)}\n\`\`\`` },
+    collapsiblePanel(panelTitle, fullContent),
+  ];
 }
 
 function runLine(request: ApprovalRequestRecord): string {
@@ -59,7 +90,7 @@ export function renderApprovalRequestCard(request: ApprovalRequestRecord): Recor
       elements: [
         // 为什么 @ 你 + 下一步: PRD §2.7。
         { tag: 'markdown', content: mentions ? `${mentions} ${headline.explanation}` : headline.explanation },
-        operationElement(request),
+        ...operationElements(request),
         { tag: 'markdown', content: runLine(request), text_size: 'notation' },
         buttonRow([
           callbackButton('批准', { action: 'approval_gate_approve', requestId: request.requestId, revision: request.revision ?? 1 }, 'primary_filled'),
@@ -110,7 +141,7 @@ export function renderApprovalResolvedCard(request: ApprovalRequestRecord): Reco
     },
     body: {
       elements: [
-        operationElement(request),
+        ...operationElements(request),
         { tag: 'markdown', content: [resolution, runLine(request)].filter(Boolean).join(' · '), text_size: 'notation' },
       ],
     },

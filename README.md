@@ -279,9 +279,11 @@ echo 'WB_ACP_AGENTS="claude-acp=claude-agent-acp; gemini=gemini --acp"' >> ~/.we
 | `/upgrade [now]` | 查看或安装新版本 |
 | `/adopt [all\|会话 id]` | 接管电脑上 tmux 里正在跑的 `claude`，或接上电脑上的 Claude Code 会话（`all` 列所有目录的），也给出回电脑接着用的命令 |
 | `/detach` | 断开 `/adopt` 接管的 `claude`，它在电脑上继续跑 |
-| `/keys` | 给这个对话的 `claude` 终端按键（数字、方向键、Enter、Esc），答它在终端里弹出的选择框（`claude` 常驻时，仅主人） |
+| `/keys` | 给这个对话的 `claude` 终端按键（按画面自动精简确认/菜单键位，可点「完整键位」展开），答它在终端里弹出的选择框（`claude` 常驻时，仅主人） |
+| `/send-now [内容]` | 向运行中的常驻 `claude` 发 `Ctrl+X Ctrl+S`，把当前耗时命令转后台并立刻处理排队或新发的消息（`claude` 常驻时，仅主人） |
 | `/cron add <时间> <内容>` | 登记定时任务；`/cron once` 只跑一次，`--if '<命令>'` 先检查；`/cron list`、`run`、`pause`、`resume`、`rm <编号>` 管理 |
-| `/status` | 正在跑的任务 |
+| `/status` | 正在跑的任务和活着的常驻 `claude` 终端 |
+| `/resident [list\|close <编号\|idle>]` | 查看活着的常驻 `claude` 终端，或关闭指定 / 全部空闲终端（仅主人） |
 | `/tasks [N]` | 最近的任务记录 |
 | `/health` | 长连接、数据库等状态 |
 
@@ -327,11 +329,11 @@ ACP agent 拿到的环境变量是一份白名单：`PATH`、`HOME` 这类基础
 - **不设 `WB_ALLOWED_OPEN_IDS` 时，谁能发消息，谁就能用你的电脑。** 设了以后，名单外的人发消息、点按钮、在评论里 @ 机器人都不会被处理；没设时，只要能私聊机器人或在群里 @ 它，就能让 agent 在你的电脑上执行命令。另外也请把飞书应用的「可用范围」限制在你自己或可信的人。
 - **访客只读，但读得到 agent 读得到的东西。** 设了 `WB_OWNER_OPEN_IDS` 后，使用名单里不是主人的人是访客：他们发起的任务里，`claude` 和 ACP agent 按 plan 模式跑，`codex` 在它的只读沙箱里跑，`WB_CLAUDE_COMMAND` / `WB_CODEX_COMMAND` 里放宽权限的参数对访客不生效，卡片上会写「你不是这个机器人的主人, agent 只读不改」。`/cwd`、`/mode`、`/cron`、`/adopt`、`/status`、`/stop-all`、`/logs` 这类会碰到别人的对话或这台电脑设置的命令，访客发了只收到「这个命令只有机器人的主人能用」。只读拦的是写，不拦读：访客能问到工作目录里的代码，也可能让 agent 读出这台电脑上它读得到的其他文件。所以名单里只放可信的人。名单里不止一个人又没设 `WB_OWNER_OPEN_IDS` 时，启动日志和 `wb-bot doctor` 会提醒。
 - **agent 默认不逐步确认。** `WB_CLAUDE_CONSENT_LEVEL` 默认是 `auto`，`claude` 以 `bypassPermissions` 运行，读写文件、执行命令都不会停下来问。只有上面说的四类操作会弹审批卡，而且是按命令文本判断的：删除只认直接写出来的 `rm`，`find -delete` 或脚本里的删除拦不住。想让它每步先问，在对话里发 `/mode ask`（要 `claude` 常驻在 tmux 里）；想让它只出方案不动手，设为 `plan-only`，或者只在某个对话里发 `/mode plan`。`codex` 通过 `codex exec` 调用，沙箱和审批按 `codex` 自己的配置。
-- **bot 里的 `claude` 用你自己的配置。** 它读你的 `~/.claude`：CLAUDE.md、rules、skills、hooks 和 `permissions` 里的规则都生效，审批卡用的 hook 通过 `--settings` 叠加在上面。不想让 bot 读这些，在配置文件里设 `CLAUDE_CONFIG_DIR` 指向另一个目录。
+- **bot 里的 `claude` 用你自己的配置。** 它读你的 `~/.claude`：CLAUDE.md、rules、skills、hooks 和 `permissions` 里的规则都生效，审批卡用的 hook 在 Claude Code 2.1 起通过 `--plugin-dir` 叠加在上面（旧版回退 `--settings`）。不想让 bot 读这些，在配置文件里设 `CLAUDE_CONFIG_DIR` 指向另一个目录。
 - **ACP agent 的审批靠它自己来问。** bot 只有在 agent 发来权限请求时才能拦，所以每一轮开始时会把 agent 切到它的「先问再做」模式（模式 id 是 `default`、`ask` 或 `manual` 的那个），请求再交给审批卡同一套规则判断。没有这种模式、或者自己不发权限请求的 agent，审批卡拦不住它。bot 不向 ACP agent 提供文件读写、终端和 MCP 服务，agent 用自己的工具；图片附件只把本地路径写进消息。实测过 `claude-agent-acp`（续接、`/mode plan`、审批拒绝和放行）；Gemini CLI、OpenCode 只按协议对接，没有实机跑过。`codex-acp` 0.16 在我的电脑上读不了 `~/.codex` 的配置，没跑起来。卡片页脚的费用是 agent 自己报的（只显示美元），通过网关换了模型时可能不准。
 - **提问卡对 `claude` 有效，`codex` 要开 `WB_CODEX_TRANSPORT=app-server`。** `codex exec` 会替用户回一个空答案；ACP agent 的提问不会弹卡。app-server 通道是 `codex` 自己标的实验功能，提问工具还在开发中（按 codex-cli 0.142.5 核对），只在本机用模拟的模型接口实测过，没在飞书里跑过；以后 `codex` 改了协议，这条通道可能失效，去掉这个配置就回到 `codex exec`。只有发起这一轮的人能回答；直接回复文字时，同一句话会作为每个问题的答案。
 - **常驻的 `claude` 靠读它的会话文件工作。** 一轮何时结束、回复是什么，都从 `~/.claude/projects` 下的会话文件里读；这个格式 Claude Code 没有公开说明，我按 2.1.162 核对过，以后的版本改了格式，常驻模式可能读不出回复或判断不了结束，那时设 `WB_CLAUDE_BACKEND=print` 回到 `claude -p`。消息用 tmux 的粘贴打进输入框，多行、`@`、`;` 都按原文进去。`claude` 停在权限确认或选择框上时，回车会选中框里的第一项，所以 bot 打字前先看 `claude` 写的状态文件，停在框上就不打；状态文件比画面晚一点，确认框正好在粘贴和回车之间弹出时仍可能按到。旧版 `claude` 不写这个状态，bot 改成打字前看一眼屏幕上有没有选项菜单。tmux 3.7 起 bot 能看出 `claude` 的输入框什么时候就绪；更早的版本（比如 Ubuntu 24.04 的 3.4）看不出来，改成等 `claude` 空闲 2 秒再打字，3.4 和 3.8 都实测过；`claude` 刚启动时的「信任这个目录」和 bypass 模式确认框由 bot 代为回答，和 `claude -p` 的行为一致。云文档评论和 `/btw` 仍然跑 `claude -p`。bot 重启时常驻的 `claude` 不受影响，下一条消息接着用；电脑重启后它们没了，下一条消息用 `--resume` 重新起。以上在本机用真实的 `claude` 跑过（续接、运行中追加消息、权限卡的批准 / 拒绝 / 在终端里回答、权限框和 `/model` 面板出现时不打字、网页终端、接管和 `/detach`），飞书里还没有真机测过。
-- **`/keys` 按下去的键，`claude` 当场就收。** 它能答选择框，也能答权限确认框：在权限框上按 Enter 等于批准。所以只有主人能发，也只有发的人能按。卡片上的终端画面会发到对话里，群里的人都看得到，画面上有不想给别人看的内容时在私聊里用。按键卡在 bot 重启后失效，重新发 `/keys`。卡上没有 Ctrl+C：连按两次会让 `claude` 退出，要打断这一轮用 `/stop`。对 `/adopt` 接管的 `claude`，键按在你自己 tmux 的那个窗格里。这个命令只在本机用模拟的 `claude` 在真实 tmux 里测过，飞书里还没有真机测过。
+- **`/keys` 按下去的键，`claude` 当场就收。** 它能答选择框，也能答权限确认框：在权限框上按 Enter 等于批准。所以只有主人能发，也只有发的人能按。卡片上的终端画面会发到对话里，群里的人都看得到，画面上有不想给别人看的内容时在私聊里用。按键卡在 bot 重启后失效，重新发 `/keys`。卡上没有 Ctrl+C：连按两次会让 `claude` 退出，要打断这一轮用 `/stop`。对 `/adopt` 接管的 `claude`，键按在你自己 tmux 的那个窗格里。`/keys` 场景精简键位、批准后终端仍停安全确认框时自动弹按键卡、`/send-now` 与 `/resident` 目前只在单元测试和本机模拟终端里测过，飞书里还没有真机测过。
 - **上下文比例不一定显示，订阅额度不显示。** 「上下文 45.2k」后面的百分比要知道窗口有多大才算得出：用 `/model`、`WB_CLAUDE_COMMAND` 里的 `--model` 或环境变量 `ANTHROPIC_MODEL` 指定了模型时按 200k 算，模型名以 `[1m]` 结尾或上下文已经超过 200k 时按 1M 算；模型由 `claude` 自己或包装脚本选时两种都有可能，只显示 token 数。5 小时和 7 天的订阅额度还剩多少，卡片上不显示；额度用完时卡片会写「⏳ 额度用完了」，下面是 `claude` 的原话，有恢复时间的话在里面。`claude -p` 的回合没有上下文这一项。
 - **命令名的核对，读的是终端画面。** bot 认的是 `claude` 2.1.162 的候选列表样式；读不出列表时照原样发出。带参数的命令 `claude` 不出候选列表，打错时 bot 把它在终端里答的那行 `Unknown command` 放到卡片上。`claude` 不在候选列表里显示的命令，不能单独发。这部分用真实的 `claude` 在 tmux 里核对过，飞书里还没有真机测过。
 

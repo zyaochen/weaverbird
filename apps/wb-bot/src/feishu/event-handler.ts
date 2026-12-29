@@ -65,7 +65,7 @@ import { botResidentProbe } from '../resident/self-check-run.js';
 import { loadTerminalSecret, TerminalServer, terminalSecretPath, terminalSettings } from '../terminal/server.js';
 import type { ResidentRecord } from '../../../../packages/core/src/resident/registry.js';
 import type { SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
-import { RESIDENT_KEY_ACTION } from '../commands/keys.js';
+import { RESIDENT_KEY_ACTION, renderKeypadCard } from '../commands/keys.js';
 import { nearBotCommand } from '../commands/near-miss.js';
 import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, type LiveSession } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromText } from '../agent-ask/cards.js';
@@ -180,6 +180,8 @@ export class EventHandler {
   readonly adoptCards = new Map<string, { userOpenId: string; threadId: string; cwd: string }>();
   /** /keys cards by message id: whose conversation they press keys in. */
   readonly keypadCards = new Map<string, { userOpenId: string; threadId: string }>();
+  /** Type-ahead notice cards with a Send Now button. */
+  readonly sendNowCards = new Map<string, { userOpenId: string; threadId: string }>();
   private readonly headlessScopes = new Set<string>();
   private staleRunSweepTimer: ReturnType<typeof setInterval> | null = null;
   /** Claudes kept running in tmux (WB_CLAUDE_BACKEND, default); absent when claude runs as `claude -p`. */
@@ -575,6 +577,10 @@ export class EventHandler {
         ? () => this.captainConcurrency!.metrics.snapshot({ session_id: `${this.botId}:${command.userOpenId}:${command.threadId}` })
         : undefined,
       muteRegistry: this.muteRegistry,
+      ...(this.residentClaudes ? {
+        residentSessions: () => this.listResidentStatus(),
+        closeResident: (target: string) => this.residentClaudes!.closeTarget(target),
+      } : {}),
     });
     if (commandResult !== null) {
       await this.feishu.replyCard(command.messageId, renderCard({
@@ -742,6 +748,12 @@ export class EventHandler {
       return;
     }
 
+    const sendNowMatch = trimmedText.match(/^\/send-now(?:\s+([\s\S]*))?$/);
+    if (sendNowMatch) {
+      await this.handleSendNow(event, sendNowMatch[1]);
+      return;
+    }
+
     const adoptMatch = trimmedText.match(/^\/adopt(?:\s+(\S+))?\s*$/);
     if (adoptMatch) {
       await this.handleAdopt(event, adoptMatch[1]);
@@ -833,6 +845,10 @@ export class EventHandler {
           progress: (text) => this.replySystemCard(event.messageId, text),
         },
         updateNotice: () => pendingUpdateNotice(this.alertDataDir, this.botId, runningVersion()),
+        ...(this.residentClaudes ? {
+          residentSessions: () => this.listResidentStatus(),
+          closeResident: (target: string) => this.residentClaudes!.closeTarget(target),
+        } : {}),
       });
       if (commandResult !== null) {
         await this.feishu.replyCard(event.messageId, renderCard({
@@ -1149,7 +1165,19 @@ export class EventHandler {
       return false;
     }
     this.ackReactions.add(event.messageId);
-    await this.replySystemCard(event.messageId, '✉️ 已送进正在跑的会话: claude 做完手上这一步就会看到, 回复接在上面那张卡里').catch((error: unknown) => {
+    const noticeCard = this.owners.isOwner(event.userOpenId)
+      ? residentCommands.renderTypeAheadNoticeCard(false)
+      : renderCard({
+        ...createInitialState('system', 'Weaverbird', 'bot'),
+        text: '✉️ 已送进正在跑的会话: claude 做完手上这一步就会看到, 回复接在上面那张卡里',
+        includeMeta: false,
+        terminalState: 'done',
+      });
+    await this.feishu.replyCard(event.messageId, noticeCard).then((cardId) => {
+      if (this.owners.isOwner(event.userOpenId)) {
+        rememberBounded(this.sendNowCards, cardId, { userOpenId: event.userOpenId, threadId: event.threadId });
+      }
+    }).catch((error: unknown) => {
       logger.warn({ messageId: event.messageId, error }, 'type-ahead notice failed');
     });
     return true;
@@ -1820,7 +1848,7 @@ export class EventHandler {
   }
 
   /** What the agent is given: the message, with the read-only note in front for a guest. */
-  private agentPrompt(userOpenId: string, text: string): string {
+  agentPrompt(userOpenId: string, text: string): string {
     return this.owners.isOwner(userOpenId) ? text : guestPrompt(text);
   }
 
@@ -2345,7 +2373,20 @@ export class EventHandler {
 
   private handleDetach(event: MessageEvent): Promise<void> { return residentCommands.handleDetach(this, event); }
 
+  private async listResidentStatus() {
+    if (!this.residentClaudes) return [];
+    const entries = await this.residentClaudes.listLive();
+    return entries.map((entry) => {
+      const terminalUrl = this.terminal?.link(entry.key) ?? undefined;
+      return terminalUrl ? { ...entry, terminalUrl } : entry;
+    });
+  }
+
   private handleKeys(event: MessageEvent): Promise<void> { return residentCommands.handleKeys(this, event); }
+
+  private handleSendNow(event: MessageEvent, text: string | undefined): Promise<void> { return residentCommands.handleSendNow(this, event, text); }
+
+  private handleSendNowAction(event: CardActionEvent): Promise<Record<string, unknown>> { return residentCommands.handleSendNowAction(this, event); }
 
   private handleKeyAction(event: CardActionEvent): Promise<Record<string, unknown>> { return residentCommands.handleKeyAction(this, event); }
 
@@ -2440,7 +2481,7 @@ export class EventHandler {
       return { toast: { type: 'info', content: 'duplicate' } };
     }
     // M13-H: 未知 action 提前动手, 给用户真话不是 "duplicate".
-    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, CWD_WAIT_SKIP_ACTION, ADOPT_SESSION_ACTION, ADOPT_PANE_ACTION, RESIDENT_KEY_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
+    const KNOWN_ACTIONS = new Set(['stop', 'admin_cancel', 'approval_gate_approve', 'approval_gate_deny', 'approval_gate_transfer', 'watchdog_retry', 'watchdog_dismiss', SEND_ARTIFACT_ACTION, AGENT_ASK_ANSWER_ACTION, FOLLOW_UP_INTERRUPT_ACTION, CWD_WAIT_SKIP_ACTION, ADOPT_SESSION_ACTION, ADOPT_PANE_ACTION, RESIDENT_KEY_ACTION, residentCommands.RESIDENT_SEND_NOW_ACTION, ...Object.values(RUN_FOLLOW_UP_ACTIONS)]);
     if (!KNOWN_ACTIONS.has(event.action)) {
       logger.warn({ action: event.action, messageId: event.messageId }, 'unknown card action');
       return { toast: { type: 'error', content: `未知操作: ${event.action}, 请联系 owner` } };
@@ -2454,6 +2495,7 @@ export class EventHandler {
     if (event.action === CWD_WAIT_SKIP_ACTION) return this.handleCwdWaitSkip(event);
     if (event.action === ADOPT_SESSION_ACTION || event.action === ADOPT_PANE_ACTION) return this.handleAdoptAction(event);
     if (event.action === RESIDENT_KEY_ACTION) return this.handleKeyAction(event);
+    if (event.action === residentCommands.RESIDENT_SEND_NOW_ACTION) return this.handleSendNowAction(event);
     const reverseAtThreadId = this.reverseAtThreadIdFor(event);
     const clickedSession = this.activeSessionsByMessageId.get(event.messageId);
     logger.info({
@@ -2527,10 +2569,28 @@ export class EventHandler {
           if (!stillWaiting) return;
           session.waitReminded = true;
           const ownerOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
-          void this.feishu.replyText(
-            session.replyMessageId,
-            `<at user_id="${ownerOpenId}"></at> ⚠️ 刚刚已批准 ${resolved.toolName}，但 claude 终端仍停在安全确认框（${stillWaiting}），可能是内置安全检查未放行。主人请发 /keys 按键确认，或到电脑终端里确认。`,
-          ).catch((error: unknown) => {
+          const notice = `<at id="${ownerOpenId}"></at> ⚠️ 刚刚已批准 ${resolved.toolName}，但 claude 终端仍停在安全确认框（${stillWaiting}），可能是内置安全检查未放行。直接点下方按键确认，或到电脑终端里确认（也可发 /keys）。`;
+          void (async () => {
+            const resident = this.residentClaudes;
+            const residentKey = resident && session.threadId ? resident.keyFor(ownerOpenId, session.threadId, this.botId) : null;
+            const screen = resident && residentKey && this.owners.isOwner(ownerOpenId) && typeof resident.screenText === 'function'
+              ? await resident.screenText(residentKey).catch(() => null)
+              : null;
+            if (screen !== null && resident && residentKey && session.threadId) {
+              const card = renderKeypadCard(screen, Date.now(), undefined, resident.onDialog?.(residentKey) ?? true, {
+                banner: notice,
+                title: '⚠️ 安全确认框 · claude 终端按键',
+                headerTemplate: 'orange',
+              });
+              const cardId = await this.feishu.replyCard(session.replyMessageId, card);
+              rememberBounded(this.keypadCards, cardId, { userOpenId: ownerOpenId, threadId: session.threadId });
+              return;
+            }
+            await this.feishu.replyText(
+              session.replyMessageId,
+              `<at user_id="${ownerOpenId}"></at> ⚠️ 刚刚已批准 ${resolved.toolName}，但 claude 终端仍停在安全确认框（${stillWaiting}），可能是内置安全检查未放行。主人请发 /keys 按键确认，或到电脑终端里确认。`,
+            );
+          })().catch((error: unknown) => {
             logger.warn({ requestId: resolved.requestId, error }, 'post-allow terminal wait reminder failed');
           });
         }, this.allowVerifyDelayMs).unref?.();

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import { basename, dirname } from 'node:path';
 import type { AgentEvent } from '../agent/types.js';
 import { readClaudeProcessState, transcriptPath, type ClaudeProcessState } from './claude-files.js';
 import { residentAheadPath, residentPaneTarget, updateResidentRecord, type ResidentRecord, type ResidentTurn } from './registry.js';
@@ -60,6 +61,121 @@ function screenTail(screen: string, lines = 15): string {
 }
 
 /**
+ * Wakes the resident turn loop as soon as Claude appends to its transcript JSONL instead of waiting
+ * for the full POLL_MS interval. Falls back silently to plain timer polling whenever fs.watch is
+ * unavailable (missing directory, platform error, or virtual test clock).
+ */
+export class TranscriptWakeup {
+  private watcher: FSWatcher | null = null;
+  private watchMode: 'none' | 'dir' | 'file' = 'none';
+  private targetPath = '';
+  private targetFile = '';
+  private pending = false;
+  private notify: (() => void) | null = null;
+  private closed = false;
+
+  constructor(path: string, private readonly enabled = true) {
+    if (enabled) this.retarget(path);
+  }
+
+  retarget(path: string): void {
+    if (!this.enabled || this.closed) return;
+    const fileExists = existsSync(path);
+    const desiredMode: 'dir' | 'file' = fileExists ? 'file' : 'dir';
+    if (this.watcher && this.targetPath === path && this.watchMode === desiredMode) return;
+    this.detach();
+    this.targetPath = path;
+    this.targetFile = basename(path);
+    const watchTarget = fileExists ? path : dirname(path);
+    if (!existsSync(watchTarget)) return;
+    try {
+      const watcher = watch(watchTarget, (_eventType, filename) => {
+        if (desiredMode === 'dir' && filename && String(filename) !== this.targetFile) return;
+        this.signal();
+        // Once the file appears under the watched directory, switch to watching the file directly
+        // so macOS kqueue delivers append/write events on it.
+        if (desiredMode === 'dir' && existsSync(this.targetPath)) this.retarget(this.targetPath);
+      });
+      watcher.on('error', () => {
+        this.detach();
+      });
+      watcher.unref?.();
+      this.watcher = watcher;
+      this.watchMode = desiredMode;
+    } catch {
+      this.detach();
+    }
+  }
+
+  private signal(): void {
+    if (this.notify) {
+      const wake = this.notify;
+      this.notify = null;
+      this.pending = false;
+      wake();
+      return;
+    }
+    this.pending = true;
+  }
+
+  private detach(): void {
+    if (!this.watcher) return;
+    try {
+      this.watcher.close();
+    } catch {
+      // already closed
+    }
+    this.watcher = null;
+    this.watchMode = 'none';
+  }
+
+  async wait(ms: number, sleep: (duration: number) => Promise<void>): Promise<void> {
+    if (!this.enabled || this.closed) {
+      await sleep(ms);
+      return;
+    }
+    // Upgrade from directory watch (or no watch) to direct file watch once the file appears.
+    if (this.targetPath && (this.watchMode !== 'file' && existsSync(this.targetPath))) {
+      this.retarget(this.targetPath);
+    } else if (!this.watcher && this.targetPath && existsSync(dirname(this.targetPath))) {
+      this.retarget(this.targetPath);
+    }
+    if (this.pending) {
+      this.pending = false;
+      // Yield once so rapid back-to-back fs events cannot spin the event loop.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return;
+    }
+    if (!this.watcher) {
+      await sleep(ms);
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (this.notify === done) this.notify = null;
+        clearTimeout(timer);
+        resolve();
+      };
+      this.notify = done;
+      const timer = setTimeout(done, ms);
+    });
+  }
+
+  close(): void {
+    this.closed = true;
+    this.detach();
+    if (this.notify) {
+      const wake = this.notify;
+      this.notify = null;
+      wake();
+    }
+  }
+}
+
+/**
  * One turn on a running claude: types the prompt, follows the transcript until the turn ends and
  * emits what claude did as AgentEvents. On stop it sends Esc and leaves claude running.
  */
@@ -83,8 +199,11 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
   const startedAt = clock.now();
   updateResidentRecord(dir, record.key, { turn: { ...options.turn, startedAt }, lastUsedAt: startedAt });
   emit({ type: 'system', continuationToken: sessionId, cwd, ...(options.model ? { model: options.model } : {}) });
+  // Only enable fs.watch on the real clock so fake-clock unit tests stay deterministic.
+  const wakeup = new TranscriptWakeup(reader.path, !options.clock);
 
   const finish = (result: TurnResult): TurnResult => {
+    wakeup.close();
     const now = clock.now();
     const latest = updateResidentRecord(dir, record.key, { lastUsedAt: now, sessionId });
     const offset = nextTurnAt ?? reader.consumed;
@@ -141,6 +260,7 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
   let dialogSince: number | null = null;
   let escSent = false;
 
+  try {
   while (true) {
     // Before the transcript: a prompt typed ahead is announced before it is typed, so its record
     // never comes first.
@@ -208,6 +328,7 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
       // /clear or a new session typed in the terminal: follow the new transcript from its start.
       sessionId = state.sessionId;
       reader = new TranscriptReader(transcriptPath(state.cwd, sessionId, options.env));
+      wakeup.retarget(reader.path);
       emit({ type: 'system', continuationToken: sessionId, cwd: state.cwd });
     }
 
@@ -263,6 +384,9 @@ export async function runResidentTurn(options: TurnOptions): Promise<TurnResult>
     } else {
       idleSince = null;
     }
-    await clock.sleep(POLL_MS);
+    await wakeup.wait(POLL_MS, (ms) => clock.sleep(ms));
+  }
+  } finally {
+    wakeup.close();
   }
 }

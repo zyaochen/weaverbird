@@ -116,6 +116,46 @@ describe('/status command', () => {
     expect(out).toMatch(/heartbeat \d+s 前/);
     expect(out).toContain('status=running');
   });
+
+  it('includes live resident claude terminals in /status and supports /resident list & close', async () => {
+    const residents = [
+      { key: 'aabbccdd1122', name: 'wb-aabbccdd1122', cwd: '/work/app', status: 'idle' as const, idleMs: 185_000, adopted: false, sessionId: 's1', terminalUrl: 'http://127.0.0.1:7690/t/abc' },
+      { key: 'eeff00112233', name: 'wb-eeff00112233', cwd: '/work/api', status: 'waiting' as const, waitingFor: 'permission prompt', idleMs: 5_000, adopted: true, sessionId: 's2' },
+    ];
+    const closedTargets: string[] = [];
+    const residentCtx = () => ({
+      ...ctx(),
+      residentSessions: async () => residents,
+      closeResident: async (target: string) => {
+        closedTargets.push(target);
+        if (target === 'missing') return { closed: [], detached: [], skippedBusy: [], notFound: true };
+        if (target === 'idle') return { closed: ['aabbccdd1122'], detached: [], skippedBusy: ['eeff00112233'] };
+        return { closed: ['aabbccdd1122'], detached: [], skippedBusy: [] };
+      },
+    });
+
+    const statusOut = await runCommand('/status', residentCtx());
+    expect(statusOut).toContain('常驻 claude 终端: 2');
+    expect(statusOut).toContain('aabbccdd');
+    expect(statusOut).toContain('空闲 3m5s');
+    expect(statusOut).toContain('等待确认 (permission prompt)');
+    expect(statusOut).toContain('[看终端](http://127.0.0.1:7690/t/abc)');
+
+    const listOut = await runCommand('/resident', residentCtx());
+    expect(listOut).toContain('常驻 claude 终端 (2 个)');
+    expect(listOut).toContain('接管');
+
+    const closeIdle = await runCommand('/resident close idle', residentCtx());
+    expect(closeIdle).toContain('已关闭 1 个空闲常驻终端');
+    expect(closeIdle).toContain('跳过 1 个正在运行或等待确认的终端');
+
+    const closeMissing = await runCommand('/resident close missing', residentCtx());
+    expect(closeMissing).toContain('没有找到唯一匹配的常驻终端');
+
+    const guestOut = await runCommand('/resident', { ...residentCtx(), isOwner: false });
+    expect(guestOut).toContain('只有机器人的主人能用');
+    expect(closedTargets).toEqual(['idle', 'missing']);
+  });
 });
 
 describe('/stop-all command', () => {

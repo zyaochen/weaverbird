@@ -7,6 +7,7 @@ import { EventHandler } from '../../apps/wb-bot/src/feishu/event-handler.js';
 import { createInitialState } from '../../apps/wb-bot/src/feishu/stream-state.js';
 import { ApprovalRequestStore } from '../../apps/wb-bot/src/approval-gate/store.js';
 import { APPROVAL_REQUEST_STATUS } from '../../packages/core/src/approval-gate/contracts.js';
+import { detectKeypadLayout, renderKeypadCard } from '../../apps/wb-bot/src/commands/keys.js';
 
 const roots: string[] = [];
 
@@ -316,6 +317,119 @@ describe('approval gate card actions', () => {
     expect(replyText).toHaveBeenCalledTimes(1);
     expect(replyText).toHaveBeenCalledWith('reply-run-1', expect.stringContaining('/keys'));
     expect((session as { waitReminded?: boolean }).waitReminded).toBe(true);
+
+    store.close();
+  });
+
+  it('posts a compact /keys keypad card directly when a post-allow safety dialog screen is readable, and expands on request', async () => {
+    const dataDir = mkRoot();
+    process.env['WB_DATA_DIR'] = dataDir;
+    const store = new BindingStore(join(dataDir, 'wb-bot.db'));
+    const postedCards: Array<{ target: string; card: Record<string, unknown> }> = [];
+    const replyText = vi.fn(async () => 'msg-warn');
+    const handler = new EventHandler({
+      register() {},
+      lookup() { return null; },
+      list() { return []; },
+      async isAvailable() { return null; },
+    }, store, {
+      async replyCard(target, card) {
+        postedCards.push({ target, card });
+        return `card-posted-${postedCards.length}`;
+      },
+      async updateCard() {},
+      replyText,
+    });
+    const confirmScreen = 'Bash command\nrm -rf ./*\nDo you want to proceed?\n❯ 1. Yes\n  2. No';
+    (handler as any).allowVerifyDelayMs = 20;
+    (handler as any).residentClaudes = {
+      keyFor: () => 'k1',
+      waitingFor: () => 'permission prompt',
+      screenText: async () => confirmScreen,
+      onDialog: () => true,
+      pressKey: async () => true,
+    };
+
+    const approvalStore = new ApprovalRequestStore(dataDir, () => '2026-06-26T00:00:00.000Z');
+    const request = approvalStore.create({
+      runId: 'run-safety-card',
+      botId: 'default',
+      sessionId: 'default:ou_owner:grp',
+      userOpenId: 'ou_owner',
+      threadId: 'grp',
+      sourceMessageId: 'm1',
+      replyMessageId: 'reply-run-2',
+      agentId: 'claude-code',
+      cwd: '/repo',
+      match: {
+        anchor: 'toolPermission',
+        approverPolicy: 'owner',
+        timeoutMs: 15 * 60 * 1000,
+        toolName: 'Bash',
+        toolInput: { command: 'rm -rf ./*' },
+        summary: 'rm -rf ./*',
+        resource: 'rm -rf ./*',
+      },
+      allowedApproverOpenIds: ['ou_owner'],
+      carrier: 'group_card',
+    });
+    approvalStore.markDispatched(request.requestId, 'group_card', 'card-perm-2');
+
+    const scopeKey = 'ou_owner:grp:claude-code';
+    const session = {
+      scopeKey,
+      threadId: 'grp',
+      homeGroupId: null,
+      sourceMessageId: 'm1',
+      replyMessageId: 'reply-run-2',
+      run: null,
+      runId: 'run-safety-card',
+      pipeline: { force: vi.fn(async () => undefined), flush: vi.fn(async () => undefined) },
+      state: { ...createInitialState('claude-code', 'Claude Code', 'Claude Code'), cwd: '/repo', terminalState: 'running' },
+      extraMessageIds: [],
+      startedAt: Date.now(),
+      agentId: 'claude-code',
+    };
+    (handler as any).activeSessions.set(scopeKey, session);
+    (handler as any).activeSessionsByMessageId.set('reply-run-2', session);
+
+    await handler.handleCardAction({
+      eventId: 'evt-safety-allow-2',
+      userOpenId: 'ou_owner',
+      threadId: 'grp',
+      messageId: 'card-perm-2',
+      action: 'approval_gate_approve',
+      requestId: request.requestId,
+      revision: 1,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(replyText).not.toHaveBeenCalled();
+    expect(postedCards).toHaveLength(1);
+    const postedJson = JSON.stringify(postedCards[0]!.card);
+    expect(postedJson).toContain('Do you want to proceed?');
+    expect(postedJson).toContain('完整键位');
+    expect(postedJson).not.toContain('"requestId":"tab:');
+
+    // Clicking "完整键位" expands the keypad to include all keys.
+    const expandId = /"requestId":"(expand:\d+)"/.exec(postedJson)?.[1];
+    expect(expandId).toBeDefined();
+    const expanded = await handler.handleCardAction({
+      eventId: 'evt-expand-keypad',
+      userOpenId: 'ou_owner',
+      threadId: 'grp',
+      messageId: 'card-posted-1',
+      action: 'resident_key',
+      requestId: expandId!,
+    });
+    expect(JSON.stringify(expanded)).toContain('已展开完整键位');
+    expect(JSON.stringify(expanded)).toContain('"requestId":"tab:');
+
+    // Layout classification sanity checks.
+    expect(detectKeypadLayout(confirmScreen)).toBe('confirm');
+    expect(detectKeypadLayout('Choose option:\n❯ 1. Fast\n  2. Careful')).toBe('menu');
+    expect(detectKeypadLayout('❯ idle prompt')).toBe('full');
+    expect(JSON.stringify(renderKeypadCard('Choose option:\n❯ 1. Fast\n  2. Careful', 1))).toContain('"requestId":"up:1"');
 
     store.close();
   });

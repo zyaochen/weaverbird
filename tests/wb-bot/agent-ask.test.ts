@@ -112,6 +112,21 @@ describe('question cards', () => {
     expect(form).toContain('"tag":"multi_select_static"');
     expect(form).toContain('"name":"q1_other"');
     expect(form).toContain('"form_action_type":"submit"');
+
+    const verbose = createRequest(dataDir, [{
+      question: 'Pick a deployment plan?',
+      header: 'Deploy',
+      multiSelect: false,
+      options: [
+        { label: 'Canary', description: 'Roll out to 5% traffic first, watch p99 latency, error budget burn rate, and saturation metrics for 30 minutes before scaling up.' },
+        { label: 'BlueGreen', description: 'Provision a parallel full-capacity cluster, run synthetic verification probes, flip load balancer weights atomically, and keep rollback warm.' },
+        { label: 'Shadow', description: 'Mirror production requests asynchronously to the new build and compare diffs without affecting any user-visible responses.' },
+      ],
+    }]);
+    const verboseCard = JSON.stringify(renderAskCard(verbose));
+    expect(verboseCard).toContain('"tag":"collapsible_panel"');
+    expect(verboseCard).toContain('查看各选项说明');
+    expect(verboseCard).toContain('synthetic verification probes');
   });
 
   it('turns form values into answers keyed by question text', () => {

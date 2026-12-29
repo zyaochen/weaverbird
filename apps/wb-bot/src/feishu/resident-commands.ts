@@ -4,7 +4,7 @@ import { claudeHooksInstalled } from '../cli/hooks.js';
 import { ADOPT_PANE_ACTION, adoptListing, adoptLiveSession, adoptLocalSession, type LiveSession, renderAdoptCard, sessionTitle } from '../commands/adopt.js';
 import { keypadKey, renderKeypadCard } from '../commands/keys.js';
 import { GUEST_REFUSAL } from '../security/sender-allowlist.js';
-import { renderCard } from './card-renderer.js';
+import { buttonRow, callbackButton, renderCard } from './card-renderer.js';
 import type { EventHandler } from './event-handler.js';
 import { logger, rememberBounded } from './handler-shared.js';
 import type { CardActionEvent, MessageEvent } from './handler-types.js';
@@ -100,6 +100,96 @@ export async function handleDetach(h: EventHandler, event: MessageEvent): Promis
     : '这个对话没有接管电脑上的 claude');
 }
 
+/** Card button action for Claude Code's Send Now chord (Ctrl+X Ctrl+S). */
+export const RESIDENT_SEND_NOW_ACTION = 'resident_send_now';
+
+export function renderTypeAheadNoticeCard(triggered = false): Record<string, unknown> {
+  const elements: Array<Record<string, unknown>> = [
+    {
+      tag: 'markdown',
+      content: triggered
+        ? '⚡ 已触发立即插入 (Ctrl+X Ctrl+S): claude 会把当前耗时命令转到后台并马上处理新消息, 回复接在上面那张卡里'
+        : '✉️ 已送进正在跑的会话: claude 做完手上这一步就会看到, 回复接在上面那张卡里',
+    },
+  ];
+  if (!triggered) {
+    elements.push(buttonRow([
+      callbackButton('⚡ 立即插入 (当前命令转后台)', { action: RESIDENT_SEND_NOW_ACTION }),
+    ]));
+    elements.push({
+      tag: 'markdown',
+      content: '不想等当前耗时命令跑完时点一下, 或直接发 `/send-now` (仅主人)。',
+      text_size: 'notation',
+    });
+  }
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true, summary: { content: triggered ? '已触发立即插入' : '已送进正在跑的会话' } },
+    body: { elements },
+  };
+}
+
+export async function handleSendNow(h: EventHandler, event: MessageEvent, text: string | undefined): Promise<void> {
+  if (!h.owners.isOwner(event.userOpenId)) {
+    await h.replySystemCard(event.messageId, GUEST_REFUSAL);
+    return;
+  }
+  const resident = h.residentClaudes;
+  if (!resident) {
+    await h.replySystemCard(event.messageId, '这个机器人的 claude 不是常驻在终端里的 (WB_CLAUDE_BACKEND=print 或没有 tmux), 无法使用 /send-now');
+    return;
+  }
+  const key = resident.keyFor(event.userOpenId, event.threadId, h.botId);
+  if (!resident.turnRunning(key)) {
+    await h.replySystemCard(event.messageId, '这个对话现在没有正在跑的 claude 回合, 直接发消息即可');
+    return;
+  }
+  const payload = text?.trim();
+  if (payload) {
+    try {
+      await resident.typeAhead(key, h.agentPrompt(event.userOpenId, payload));
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      await h.replySystemCard(event.messageId, `无法把这条消息送进正在跑的会话 (${detail}); 先处理终端里的确认框或等本轮结束再发`);
+      return;
+    }
+  }
+  const outcome = await resident.sendNow(key);
+  if (outcome === 'dialog') {
+    await h.replySystemCard(event.messageId, 'claude 正在等权限或选择框确认, 不能触发立即插入; 先答复确认框或发 /keys');
+    return;
+  }
+  if (outcome === 'not-running') {
+    await h.replySystemCard(event.messageId, '这一轮已经结束, 不需要立即插入');
+    return;
+  }
+  await h.replySystemCard(event.messageId, payload
+    ? '⚡ 已送入并触发立即插入 (Ctrl+X Ctrl+S): claude 会把当前耗时命令转到后台并立刻处理这条消息, 回复接在上面那张卡里'
+    : '⚡ 已触发立即插入 (Ctrl+X Ctrl+S): claude 会把当前耗时命令转到后台并立刻处理排队中的消息');
+}
+
+export async function handleSendNowAction(h: EventHandler, event: CardActionEvent): Promise<Record<string, unknown>> {
+  const origin = h.sendNowCards.get(event.messageId);
+  if (!origin) return { toast: { type: 'info', content: '这张卡已经过期, 可以直接发 /send-now' } };
+  if (origin.userOpenId !== event.userOpenId) return { toast: { type: 'error', content: '只有发这条消息的人能触发立即插入' } };
+  if (!h.owners.isOwner(event.userOpenId)) return { toast: { type: 'error', content: GUEST_REFUSAL } };
+  const resident = h.residentClaudes;
+  if (!resident) return { toast: { type: 'info', content: '当前不是常驻终端模式' } };
+  const key = resident.keyFor(origin.userOpenId, origin.threadId, h.botId);
+  const outcome = await resident.sendNow(key);
+  if (outcome === 'dialog') return { toast: { type: 'info', content: 'claude 正在等确认框, 请先处理确认框或发 /keys' } };
+  if (outcome === 'not-running') {
+    h.sendNowCards.delete(event.messageId);
+    return { toast: { type: 'info', content: '这一轮已经结束, 不需要再插入' } };
+  }
+  h.sendNowCards.delete(event.messageId);
+  logger.info({ userOpenId: event.userOpenId, threadId: origin.threadId }, 'triggered Send Now (Ctrl+X Ctrl+S) on resident claude');
+  return {
+    toast: { type: 'success', content: '已触发立即插入' },
+    card: { type: 'raw', data: renderTypeAheadNoticeCard(true) },
+  };
+}
+
 export async function handleKeys(h: EventHandler, event: MessageEvent): Promise<void> {
   // A key answers a permission prompt as well as a picker.
   if (!h.owners.isOwner(event.userOpenId)) {
@@ -138,8 +228,15 @@ export async function handleKeyAction(h: EventHandler, event: CardActionEvent): 
   }
   const screen = await resident.screenText(residentKey);
   if (screen === null) return { toast: { type: 'info', content: '这个对话的 claude 已经不在跑了' } };
-  const card = renderKeypadCard(screen, Date.now(), key.tmux === null ? undefined : key.label, resident.onDialog(residentKey));
-  return { toast: { type: 'success', content: key.tmux === null ? '已刷新' : `已按 ${key.label}` }, card: { type: 'raw', data: card } };
+  const card = renderKeypadCard(
+    screen,
+    Date.now(),
+    key.tmux === null ? undefined : key.label,
+    resident.onDialog(residentKey),
+    { forceFull: Boolean(key.expand) },
+  );
+  const toastText = key.expand ? '已展开完整键位' : key.tmux === null ? '已刷新' : `已按 ${key.label}`;
+  return { toast: { type: 'success', content: toastText }, card: { type: 'raw', data: card } };
 }
 
 /** A turn of a resident claude that no run started (typed on the computer, a background task's report), posted to its conversation. */

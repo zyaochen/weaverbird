@@ -1,4 +1,4 @@
-import { buttonRow, callbackButton } from '../feishu/card-renderer.js';
+import { buttonRow, callbackButton, collapsiblePanel } from '../feishu/card-renderer.js';
 import { getAgentDisplay } from '../agent-display.js';
 import type { AskQuestion, AskRequestRecord } from './store.js';
 
@@ -13,11 +13,21 @@ function plain(content: string): Record<string, unknown> {
   return { tag: 'plain_text', content };
 }
 
-function questionText(question: AskQuestion): string {
-  const title = question.header ? `**${question.header}** · ${question.question}` : `**${question.question}**`;
+/** Collapse option descriptions into a panel when they would push the buttons off a phone screen. */
+const LONG_OPTION_DESCRIPTIONS_CHARS = 280;
+
+function questionElements(question: AskQuestion, prefix = ''): Array<Record<string, unknown>> {
+  const title = `${prefix}${question.header ? `**${question.header}** · ${question.question}` : `**${question.question}**`}`;
   const described = question.options.filter((option) => option.description);
-  if (described.length === 0) return title;
-  return `${title}\n${described.map((option) => `- ${option.label}: ${option.description}`).join('\n')}`;
+  if (described.length === 0) return [{ tag: 'markdown', content: title }];
+  const detail = described.map((option) => `- **${option.label}**: ${option.description}`).join('\n');
+  if (detail.length <= LONG_OPTION_DESCRIPTIONS_CHARS) {
+    return [{ tag: 'markdown', content: `${title}\n${described.map((option) => `- ${option.label}: ${option.description}`).join('\n')}` }];
+  }
+  return [
+    { tag: 'markdown', content: title },
+    collapsiblePanel(`📖 查看各选项说明 (${described.length} 项)`, detail),
+  ];
 }
 
 export function usesOptionButtons(request: AskRequestRecord): boolean {
@@ -28,7 +38,8 @@ export function usesOptionButtons(request: AskRequestRecord): boolean {
 function questionForm(request: AskRequestRecord): Record<string, unknown> {
   const elements: Array<Record<string, unknown>> = [];
   request.questions.forEach((question, index) => {
-    elements.push({ tag: 'markdown', content: `${request.questions.length > 1 ? `${index + 1}. ` : ''}${questionText(question)}` });
+    const prefix = request.questions.length > 1 ? `${index + 1}. ` : '';
+    elements.push(...questionElements(question, prefix));
     elements.push({
       tag: question.multiSelect ? 'multi_select_static' : 'select_static',
       name: `q${index}`,
@@ -57,7 +68,7 @@ export function renderAskCard(request: AskRequestRecord): Record<string, unknown
   ];
   if (buttons) {
     const question = request.questions[0]!;
-    elements.push({ tag: 'markdown', content: questionText(question) });
+    elements.push(...questionElements(question));
     elements.push(buttonRow(question.options.map((option, index) => (
       callbackButton(option.label, { action: AGENT_ASK_ANSWER_ACTION, requestId: request.requestId, index }, index === 0 ? 'primary_filled' : 'default')
     ))));

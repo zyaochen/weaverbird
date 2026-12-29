@@ -21,13 +21,20 @@ describe('/keys card', () => {
   });
 
   it('carries the stamp of its rendering in every button', () => {
-    const card = JSON.stringify(renderKeypadCard('Do you want to proceed?\n❯ 1. Yes', 42, '↓'));
-    expect(card).toContain('Do you want to proceed?');
-    expect(card).toContain('刚按了 ↓');
-    const values = [...card.matchAll(/"requestId":"([^"]+)"/g)].map((match) => match[1]);
-    expect(values).toHaveLength(14);
-    expect(values.every((value) => value!.endsWith(':42'))).toBe(true);
-    expect(card.match(new RegExp(`"action":"${RESIDENT_KEY_ACTION}"`, 'g'))).toHaveLength(14);
+    const compact = JSON.stringify(renderKeypadCard('Do you want to proceed?\n❯ 1. Yes', 42, '↓'));
+    expect(compact).toContain('Do you want to proceed?');
+    expect(compact).toContain('刚按了 ↓');
+    const compactValues = [...compact.matchAll(/"requestId":"([^"]+)"/g)].map((match) => match[1]);
+    expect(compactValues).toHaveLength(7);
+    expect(compactValues.every((value) => value!.endsWith(':42'))).toBe(true);
+    expect(compactValues).toContain('expand:42');
+    expect(compact.match(new RegExp(`"action":"${RESIDENT_KEY_ACTION}"`, 'g'))).toHaveLength(7);
+
+    const full = JSON.stringify(renderKeypadCard('Do you want to proceed?\n❯ 1. Yes', 42, '↓', null, { forceFull: true }));
+    const fullValues = [...full.matchAll(/"requestId":"([^"]+)"/g)].map((match) => match[1]);
+    expect(fullValues).toHaveLength(14);
+    expect(fullValues.every((value) => value!.endsWith(':42'))).toBe(true);
+    expect(full.match(new RegExp(`"action":"${RESIDENT_KEY_ACTION}"`, 'g'))).toHaveLength(14);
     expect(JSON.stringify(renderKeypadCard('', 1))).toContain('画面是空的');
   });
 
