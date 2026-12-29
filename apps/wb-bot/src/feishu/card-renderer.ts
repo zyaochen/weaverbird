@@ -311,7 +311,7 @@ function buildActionElements(state: StreamState): Array<Record<string, unknown>>
   return [buttonRow(buttons)];
 }
 
-function collapsiblePanel(title: string, content: string, border: 'grey' | 'red' = 'grey'): Record<string, unknown> {
+export function collapsiblePanel(title: string, content: string, border: 'grey' | 'red' = 'grey'): Record<string, unknown> {
   return {
     tag: 'collapsible_panel',
     expanded: false,

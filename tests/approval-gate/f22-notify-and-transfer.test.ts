@@ -80,6 +80,17 @@ describe('approval-gate card rendering', () => {
     expect(JSON.stringify(elements.filter((element) => element.tag === 'markdown'))).not.toContain('req-1');
   });
 
+  it('collapses long commands into a preview plus collapsible_panel while preserving the full text', () => {
+    const longCommand = Array.from({ length: 10 }, (_, i) => `echo "step-${i + 1}-with-detailed-arguments"`).join('\n');
+    const card = renderApprovalRequestCard(makeRequest({ summary: longCommand }));
+    const elements = (card['body'] as { elements: Array<{ tag: string; content?: string; elements?: Array<{ content?: string }> }> }).elements;
+    const panel = elements.find((element) => element.tag === 'collapsible_panel');
+    expect(panel).toBeDefined();
+    expect(JSON.stringify(panel)).toContain('step-10-with-detailed-arguments');
+    const preview = elements.find((element) => element.tag === 'markdown' && (element.content ?? '').includes('step-1-with-detailed-arguments'));
+    expect(preview?.content).not.toContain('step-10-with-detailed-arguments');
+  });
+
   it('countdown shows whole minutes while inside window, "已超时" afterwards', () => {
     const request = makeRequest();
     const inWindow = renderApprovalCountdownText(request, Date.parse(request.createdAt) + 60_000);
