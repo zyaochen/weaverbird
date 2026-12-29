@@ -336,6 +336,62 @@ describe('/keys', () => {
   });
 });
 
+describe('/send-now', () => {
+  beforeEach(() => {
+    process.env['WB_CLAUDE_BACKEND'] = 'resident';
+  });
+
+  it('rejects guests and idle threads, and triggers Send Now via command or notice button only when safe', async () => {
+    const dataDir = tempDir('wb-res-sendnow-');
+    process.env['WB_OWNER_OPEN_IDS'] = 'ou_owner';
+    const { store, handler, cards } = makeHandler(dataDir);
+    try {
+      await handler.handleMessage({ eventId: 'e1', userOpenId: 'ou_guest', threadId: 't1', messageId: 'm1', text: '/send-now' });
+      expect(cards.at(-1)!.card).toContain('这个命令只有机器人的主人能用');
+
+      await handler.handleMessage({ eventId: 'e2', userOpenId: 'ou_owner', threadId: 't1', messageId: 'm2', text: '/send-now' });
+      expect(cards.at(-1)!.card).toContain('没有正在跑的 claude 回合');
+
+      let chordCount = 0;
+      let dialogUp = true;
+      (handler as unknown as { residentClaudes: unknown }).residentClaudes = {
+        keyFor: () => 'k1',
+        turnRunning: () => true,
+        typeAhead: async () => undefined,
+        sendNow: async () => {
+          if (dialogUp) return 'dialog';
+          chordCount += 1;
+          return 'sent';
+        },
+      };
+
+      // Dialog up: refuses to send the chord.
+      await handler.handleMessage({ eventId: 'e3', userOpenId: 'ou_owner', threadId: 't1', messageId: 'm3', text: '/send-now' });
+      expect(cards.at(-1)!.card).toContain('不能触发立即插入');
+      expect(chordCount).toBe(0);
+
+      // Safe running state: /send-now with inline payload sends chord.
+      dialogUp = false;
+      await handler.handleMessage({ eventId: 'e4', userOpenId: 'ou_owner', threadId: 't1', messageId: 'm4', text: '/send-now check logs' });
+      expect(cards.at(-1)!.card).toContain('已送入并触发立即插入');
+      expect(chordCount).toBe(1);
+
+      // Card button enforces sender identity and updates the notice card on success.
+      handler.sendNowCards.set('notice-1', { userOpenId: 'ou_owner', threadId: 't1' });
+      const other = await handler.handleCardAction({ eventId: 'ca1', userOpenId: 'ou_other', threadId: 't1', messageId: 'notice-1', action: 'resident_send_now' });
+      expect(JSON.stringify(other)).toContain('只有发这条消息的人能触发立即插入');
+      expect(chordCount).toBe(1);
+
+      const clicked = await handler.handleCardAction({ eventId: 'ca2', userOpenId: 'ou_owner', threadId: 't1', messageId: 'notice-1', action: 'resident_send_now' });
+      expect(JSON.stringify(clicked)).toContain('已触发立即插入');
+      expect(chordCount).toBe(2);
+    } finally {
+      handler.dispose();
+      store.close();
+    }
+  });
+});
+
 async function waitFor(check: () => boolean, ms = 30_000): Promise<void> {
   const deadline = Date.now() + ms;
   while (!check()) {

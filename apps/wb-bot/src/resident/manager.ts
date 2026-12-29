@@ -22,7 +22,7 @@ import { Tmux, tmuxBinary, tmuxRunner, writeTmuxConfig } from '../../../../packa
 import { findClaudeUnder, readClaudeProcessState, readProcessTable, transcriptPath, type ClaudeProcessState } from '../../../../packages/core/src/resident/claude-files.js';
 import { TranscriptReader } from '../../../../packages/core/src/resident/transcript.js';
 import { SideTurnCollector, type SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
-import { typeIntoClaude } from '../../../../packages/core/src/resident/typing.js';
+import { dialogOnScreen, typeIntoClaude } from '../../../../packages/core/src/resident/typing.js';
 
 /**
  * WB_CLAUDE_BACKEND: `resident` (default) keeps each conversation's claude running in tmux and
@@ -257,6 +257,22 @@ export class ResidentClaudes {
     const pid = this.record(key)?.claudePid;
     const status = pid ? readClaudeProcessState(pid)?.status : undefined;
     return status === undefined ? null : status === 'waiting';
+  }
+
+  /**
+   * Sends Claude Code's Send Now chord (Ctrl+X Ctrl+S) to a running resident turn so Claude moves
+   * a long-running command to the background and absorbs queued input immediately. Refuses when no
+   * turn is running or when a dialog/permission prompt is up.
+   */
+  async sendNow(key: string): Promise<'sent' | 'not-running' | 'dialog'> {
+    const record = this.record(key);
+    if (!record || !record.turn || record.turn.endedAt || !(await this.alive(record))) return 'not-running';
+    const dialog = this.onDialog(key);
+    if (dialog === true) return 'dialog';
+    const { tmux, target } = this.paneOf(record);
+    if (dialog === null && dialogOnScreen(await tmux.capture(target).catch(() => ''))) return 'dialog';
+    await tmux.sendKeys(target, 'C-x', 'C-s');
+    return 'sent';
   }
 
   /**
