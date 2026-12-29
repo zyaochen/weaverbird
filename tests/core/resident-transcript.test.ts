@@ -6,6 +6,7 @@ import { apiErrorCode, contextWindowOf, localCommandOutput, TranscriptReader, Tu
 import { commandRequestsBypass, detectSetupPage, detectStartupDialog, ensureResidentSession, launchHash, ResidentStartError } from '../../packages/core/src/resident/session.js';
 import type { Tmux } from '../../packages/core/src/resident/tmux.js';
 import { parseResidentTurnArgs, residentTurnArgs } from '../../packages/core/src/resident/resident-turn-main.js';
+import { TranscriptWakeup } from '../../packages/core/src/resident/turn.js';
 import {
   readResidentRecord,
   residentKey,
@@ -443,5 +444,32 @@ describe('registry', () => {
     const env = withResidentTurn({ WB_RESIDENT_FILE: path, WB_RUN_ID: 'run-1', WB_APPROVAL_RUN_ID: 'run-1', WB_APPROVAL_REPLY_MESSAGE_ID: 'om_card1', OTHER: 'x' });
     expect(env).toMatchObject({ WB_RUN_ID: 'run-2', WB_APPROVAL_RUN_ID: 'run-2', WB_APPROVAL_REPLY_MESSAGE_ID: 'om_card2', WB_APPROVAL_SOURCE_MESSAGE_ID: 'om_msg2', OTHER: 'x' });
     expect(withResidentTurn({ WB_RUN_ID: 'run-1' })).toEqual({ WB_RUN_ID: 'run-1' });
+  });
+});
+
+describe('TranscriptWakeup', () => {
+  it('wakes up immediately on transcript writes and falls back cleanly when the directory is missing', async () => {
+    const file = join(dir, 'live.jsonl');
+    writeFileSync(file, '');
+    const wakeup = new TranscriptWakeup(file, true);
+    try {
+      const start = Date.now();
+      const waiting = wakeup.wait(1500, (ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+      setTimeout(() => appendFileSync(file, '{"type":"assistant"}\n'), 30);
+      await waiting;
+      expect(Date.now() - start).toBeLessThan(800);
+    } finally {
+      wakeup.close();
+    }
+
+    // Missing directory: falls back to the caller-supplied sleep without throwing.
+    const missing = new TranscriptWakeup(join(dir, 'does-not-exist', 'x.jsonl'), true);
+    let slept = 0;
+    try {
+      await missing.wait(42, async (ms) => { slept = ms; });
+      expect(slept).toBe(42);
+    } finally {
+      missing.close();
+    }
   });
 });
