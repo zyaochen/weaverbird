@@ -161,7 +161,6 @@ export class TranscriptWakeup {
       };
       this.notify = done;
       const timer = setTimeout(done, ms);
-      timer.unref?.();
     });
   }
 
