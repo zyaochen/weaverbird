@@ -228,8 +228,15 @@ export async function handleKeyAction(h: EventHandler, event: CardActionEvent): 
   }
   const screen = await resident.screenText(residentKey);
   if (screen === null) return { toast: { type: 'info', content: '这个对话的 claude 已经不在跑了' } };
-  const card = renderKeypadCard(screen, Date.now(), key.tmux === null ? undefined : key.label, resident.onDialog(residentKey));
-  return { toast: { type: 'success', content: key.tmux === null ? '已刷新' : `已按 ${key.label}` }, card: { type: 'raw', data: card } };
+  const card = renderKeypadCard(
+    screen,
+    Date.now(),
+    key.tmux === null ? undefined : key.label,
+    resident.onDialog(residentKey),
+    { forceFull: Boolean(key.expand) },
+  );
+  const toastText = key.expand ? '已展开完整键位' : key.tmux === null ? '已刷新' : `已按 ${key.label}`;
+  return { toast: { type: 'success', content: toastText }, card: { type: 'raw', data: card } };
 }
 
 /** A turn of a resident claude that no run started (typed on the computer, a background task's report), posted to its conversation. */

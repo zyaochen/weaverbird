@@ -65,7 +65,7 @@ import { botResidentProbe } from '../resident/self-check-run.js';
 import { loadTerminalSecret, TerminalServer, terminalSecretPath, terminalSettings } from '../terminal/server.js';
 import type { ResidentRecord } from '../../../../packages/core/src/resident/registry.js';
 import type { SideTurn } from '../../../../packages/core/src/resident/side-turns.js';
-import { RESIDENT_KEY_ACTION } from '../commands/keys.js';
+import { RESIDENT_KEY_ACTION, renderKeypadCard } from '../commands/keys.js';
 import { nearBotCommand } from '../commands/near-miss.js';
 import { ADOPT_PANE_ACTION, ADOPT_SESSION_ACTION, type LiveSession } from '../commands/adopt.js';
 import { AGENT_ASK_ANSWER_ACTION, answersFromText } from '../agent-ask/cards.js';
@@ -2552,10 +2552,28 @@ export class EventHandler {
           if (!stillWaiting) return;
           session.waitReminded = true;
           const ownerOpenId = session.scopeKey.slice(0, session.scopeKey.indexOf(':'));
-          void this.feishu.replyText(
-            session.replyMessageId,
-            `<at user_id="${ownerOpenId}"></at> ⚠️ 刚刚已批准 ${resolved.toolName}，但 claude 终端仍停在安全确认框（${stillWaiting}），可能是内置安全检查未放行。主人请发 /keys 按键确认，或到电脑终端里确认。`,
-          ).catch((error: unknown) => {
+          const notice = `<at id="${ownerOpenId}"></at> ⚠️ 刚刚已批准 ${resolved.toolName}，但 claude 终端仍停在安全确认框（${stillWaiting}），可能是内置安全检查未放行。直接点下方按键确认，或到电脑终端里确认（也可发 /keys）。`;
+          void (async () => {
+            const resident = this.residentClaudes;
+            const residentKey = resident && session.threadId ? resident.keyFor(ownerOpenId, session.threadId, this.botId) : null;
+            const screen = resident && residentKey && this.owners.isOwner(ownerOpenId) && typeof resident.screenText === 'function'
+              ? await resident.screenText(residentKey).catch(() => null)
+              : null;
+            if (screen !== null && resident && residentKey && session.threadId) {
+              const card = renderKeypadCard(screen, Date.now(), undefined, resident.onDialog?.(residentKey) ?? true, {
+                banner: notice,
+                title: '⚠️ 安全确认框 · claude 终端按键',
+                headerTemplate: 'orange',
+              });
+              const cardId = await this.feishu.replyCard(session.replyMessageId, card);
+              rememberBounded(this.keypadCards, cardId, { userOpenId: ownerOpenId, threadId: session.threadId });
+              return;
+            }
+            await this.feishu.replyText(
+              session.replyMessageId,
+              `<at user_id="${ownerOpenId}"></at> ⚠️ 刚刚已批准 ${resolved.toolName}，但 claude 终端仍停在安全确认框（${stillWaiting}），可能是内置安全检查未放行。主人请发 /keys 按键确认，或到电脑终端里确认。`,
+            );
+          })().catch((error: unknown) => {
             logger.warn({ requestId: resolved.requestId, error }, 'post-allow terminal wait reminder failed');
           });
         }, this.allowVerifyDelayMs).unref?.();
